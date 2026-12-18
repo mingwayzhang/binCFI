@@ -1,0 +1,362 @@
+# binCFI design and plan
+
+> Approved 2026-12-18. This is the reference for design decisions and milestones; update it when a decision changes, and log the reason in PROGRESS.md.
+
+
+## Context
+
+BinCFI (Zhang & Sekar, USENIX Security 2013) adds control-flow integrity (CFI) checks to stripped binaries by rewriting them statically. The paper rewrites *every* module in the process: "we transform all shared libraries, including glibc and ld.so". It also patches ld.so's source code (about 300 lines) for three things:
+
+1. Keeping the global translation table (GTT) up to date as modules are loaded and unloaded (`dlopen`/`dlclose`).
+2. Making up for the changed entry point when ld.so is run directly, as in `ld.so <binary>`.
+3. Replacing the `ret` in the lazy-binding resolver with an indirect `jmp` that is checked under the policy for PLT jumps.
+
+The paper's prototype targets **32-bit x86 only** and is built on 2013-era tools. binCFI is a clean implementation from the paper: it does not follow, port or reuse the 2013 code (GPLv2). The prototype relies on:
+
+- Python 2.7 and Perl that parse objdump's text output.
+- katana, used to read exception-handling data.
+- A patched eglibc 2.13 ld.so.
+- A custom LDT and `%gs` segment used for scratch space.
+- Global tables at fixed 32-bit addresses.
+- `int $0x80` system calls.
+
+**Goal (Phase 1):** a new Python 3 implementation in `/home/mizhang/claude-projects/binCFI` that rewrites **x86-64 ELF** executables (**PIE and non-PIE**), **all their shared libraries, and ld.so**, and enforces the paper's **Bin-CFI policy** on the whole process. It must be **transparent**: original files are never modified, original programs keep working unchanged, and rewritten copies run alongside them. The target system is this machine: Ubuntu 24.04, glibc 2.39, binutils 2.42 and kernel 6.x. No 32-bit support.
+
+**New beyond the paper:**
+- The instrumented ld.so **detects and reports modules that aren't instrumented**.
+- It can **ask a background service to instrument them on the spot** (`wait` mode).
+
+**Phase 2 (deferred):** the performance problems with C++ code.
+
+## CFI policy (paper, Figure 2)
+
+| Target class | RET and indirect JMP | PLT and indirect CALL |
+|---|---|---|
+| Return addresses (RA) | ✓ | |
+| Exception landing pads (EH) | ✓ | |
+| Exported symbols (ES) | | ✓ |
+| Code-pointer constants (CK) | ✓ | ✓ |
+| Computed code pointers (CC, for example jump tables) | ✓ | ✓ |
+
+Each module has two module translation tables (MTTs), one per column. Lookups **keep their class when they cross into another module**. For example, a hijacked `ret` can't reach `system()` in libc unless that address is also a code-pointer constant there.
+
+## Recommended approach (key decisions)
+
+**Pipeline:** `analyze` → `generate instrumented assembly` → `assemble with GNU as` → `write a new ELF file` (the original plus a new `PT_LOAD` segment). The original file is only ever read.
+
+| Paper's prototype (32-bit) | binCFI (x86-64) |
+|---|---|
+| objdump text + Perl | **Capstone 5** linear sweep plus the paper's error correction, in Python |
+| Python 2.7 + Perl | **Python 3.12** only, **uv**, pytest |
+| katana | **pyelftools** for `.eh_frame`, plus a small parser for the C++ landing-pad tables (`.gcc_except_table`) |
+| objcopy + byte patching by hand | **LIEF** to add segments and move the program header table; pyelftools to read |
+| `%gs:0x40…` scratch through the LDT | Save registers **on the stack, below the 128-byte red zone**; flags kept with `lahf/seto` |
+| Absolute 32-bit code pointers | **RIP-relative operands rewritten**; 64-bit pointers found through `RELA`, `RELR` and `IRELATIVE` relocations and, for non-PIE, data scans |
+| GTT: a fixed-address page table | GTT: a **sorted table of module address ranges, stored in ld.so's injected segment**, mapping each module to its RET/JMP and CALL/PLT lookup routines. MTTs hold **base-relative offsets**, so no new relocations are needed. |
+| ld.so **source** patch (eglibc 2.13) | ld.so **binary** instrumented, plus hooks inserted by our own rewriter (below) |
+| Program entry point rewritten | Executables **keep their original entry point**. The instrumented ld.so's jump to it goes through the lookup. Only ld.so's own entry point changes. |
+| `int $0x80`, call/pop program-counter thunks | `syscall`, RIP-relative addressing |
+| Rewritten copies installed in place | **Content-addressed store; original files never touched** (next section) |
+
+### Deployment: transparent, nothing rewritten in place
+- **Store:** `~/.cache/bincfi/store/` (configurable). Each rewritten file is named by its **original's build-id + the binCFI version + a hash of the config**; the layout is under "`wait` mode: the `bincfid` service". Files are written to a temporary name and renamed when complete, so a reader never sees a partial file. Original files are opened read-only and never modified.
+- **Original programs:** keep running exactly as before, with the system ld.so and the original libraries. Nothing system-wide changes and no root is needed.
+- **Running a program protected:**
+  - `bincfi run <prog> [args]` executes `<store>/ld.so <prog> [args]`, using the instrumented ld.so.
+  - Or `bincfi rewrite <prog> -o <out>` produces a standalone rewritten executable whose `PT_INTERP` points at the instrumented ld.so in the store.
+- **How libraries are found (open-time swap):** the instrumented ld.so searches for libraries **exactly as normal** (same paths, `ld.so.cache`, RUNPATH, `LD_LIBRARY_PATH`). Every `syscall` instruction in ld.so (55 sites; 3 of them load the `openat` number as a constant) is wrapped by a check for `openat`.
+  1. When ld.so opens an ELF file that doesn't have `PT_BINCFI`, the hook reads its build-id note with `pread`.
+  2. If the store has a rewritten copy, the hook swaps in a file descriptor for that copy before ld.so reads or maps anything. This covers `bincfi run`, where ld.so opens the program itself.
+  3. ld.so then maps the rewritten copy, so all its internal data is consistent. `l_name` keeps the original path, so `dladdr` and `dl_iterate_phdr` report original names.
+  4. No `RPATH` or `LD_LIBRARY_PATH` changes are needed.
+- **Known gaps:**
+  - `/proc/self/maps` shows the store path.
+  - Under `bincfi run`, `/proc/self/exe` points to ld.so.
+  - Programs started with `execve` by a protected process are originals and would run unprotected. **Handled in M5** (special syscall handling).
+
+### ld.so: instrumented like every other module; loader changes made as binary hooks, not a source patch
+- **ld.so gets the same instrumentation as every other module.** Its code runs before it relocates itself, which is fine because our injected code uses only RIP-relative and base-relative addressing.
+- **GTT maintenance:** a call to `bincfi_gtt_update` is inserted at `_dl_debug_state` (exported, `GLIBC_PRIVATE`; checked). ld.so calls it with `RT_CONSISTENT` after every load or unload, before any new module's relocation, IFUNC resolvers or init code.
+- **Entry-point compensation:** not needed, because executables keep their entry points.
+- **Lazy-binding `ret`:** not needed on x86-64. glibc 2.39's `_dl_runtime_resolve*` already ends in `jmp *%r11` (6 sites); those are put in the **PLT class**, as the paper did after its change.
+- **Code injected into ld.so:**
+  - **Freestanding C** for the hooks (`-ffreestanding -nostdlib -fPIC -fno-stack-protector`, raw system calls, no libc), plus small assembly wrappers that save every register.
+  - The lookup routines that run on every jump stay hand-written assembly.
+- **Fallback:** if the hooks prove fragile, build a patched glibc 2.39 ld.so from source, as the paper did.
+
+### Modules that aren't instrumented: detect, report, and optionally instrument on demand
+**The problem (not covered in the paper).** Instrumentation happens ahead of time. A library that was missed falls back to the original at run time, and **nothing tells you**: CFI is silently gone for it. The usual causes:
+- Libraries loaded with `dlopen` that never show up in a static dependency list: NSS and `gconv` modules, GTK and gdk-pixbuf loaders, perl and python extensions, gimp plugins.
+- `LD_PRELOAD` and `LD_LIBRARY_PATH`.
+- `apt upgrade` making rewritten copies stale.
+
+**Two checkpoints in the instrumented ld.so** (binary hooks only, public interfaces only):
+1. **At open (the open-time swap above):** a store hit uses the rewritten copy. On a miss, the mode decides what happens (below).
+2. **At `RT_CONSISTENT` (the final check):**
+   - It walks `_r_debug` (exported `_r_debug@@GLIBC_2.2.5`, checked) using the public `<link.h>` fields (`r_map`, `r_next` for `dlmopen` namespaces, `l_addr`, `l_name`, `l_ld`, `l_next`). No private `link_map` offsets are used.
+   - Each module is classified through its `PT_BINCFI` program header. For a shared library or PIE, the ELF header is at `l_addr` (after checking the magic bytes). For the main program, it uses `AT_PHDR` from the auxiliary vector, which ld.so's entry stub saves.
+   - Results: **instrumented** goes into the GTT; the **vDSO** is expected and recorded silently; **original** or **stale** gets warned about or denied, according to the mode.
+   - This runs before any code of the new module runs, so `deny` really is a block.
+
+**Modes:** `BINCFI_UNINSTRUMENTED=quiet|warn|deny|wait` (default `warn`), plus `BINCFI_LOG=<file>`.
+
+| Mode | Store hit | Store miss |
+|---|---|---|
+| `quiet` | use the rewritten copy | load the original silently |
+| `warn` | use the rewritten copy | load the original, print **one warning per module** (raw `write(2)`), for example: `binCFI: WARNING: not instrumented, CFI not enforced: /usr/lib/x86_64-linux-gnu/libnss_files.so.2 (dlopen, pid 1234)` |
+| `deny` | use the rewritten copy | stop the process (`exit_group`) before any code of that module runs |
+| **`wait`** | use the rewritten copy | **ask the `bincfid` service to instrument it, block until the reply, then load the rewritten copy.** If the service isn't running, or the request fails or times out, **fall back to `warn`** and say why. |
+
+Also:
+- An instrumented program run under the **system** ld.so warns once, from its first cross-module lookup (its GTT slot is empty).
+- `bincfi audit <prog>` is a static pre-run check: `DT_NEEDED` dependencies plus a manifest of known `dlopen` targets, compared against the store.
+
+### `wait` mode: the `bincfid` service (design)
+**Role.** There is one service per user. It receives "instrument this file" requests from the instrumented ld.so in `wait` mode, and from the CLI (`prewarm`, `run`, `status`). It turns them into rewrite jobs, writes the results into the store, and replies. It never touches original files. While it's running it is the only thing that writes to the store; without it, `bincfi prewarm` writes directly, using the same lock and rename rules.
+
+```
+ instrumented ld.so (waitc.c)                      bincfid (Python, one per user)
+ ────────────────────────────                      ──────────────────────────────────────────────
+ openat → not in store
+   connect() ───────────────────────────────────►  listener (SOCK_SEQPACKET) → handler thread
+   REQUEST + fd of the original ────────────────►    check SO_PEERCRED → snapshot the original
+                                                     (copy via the fd, sha256, build-id) → job manager
+   ◄──────────────────── ACCEPTED, PROGRESS (every 2 s)   key = build-id + sha256 + tool version + config
+                                                          in-flight dedup, failure cache, dependency prefetch
+                                                               │
+                                                     priority queue → pool of worker processes
+                                                     (analyze → emit → as → write to store/tmp → verify → rename)
+   ◄──────────────── OK(store path) + fd of the rewritten file  |  FAIL(reason)
+ validate fd → swap it into ld.so's openat result
+```
+
+**Components**
+1. **Listener:**
+   - Binds `$XDG_RUNTIME_DIR/bincfi/bincfid.sock`. On this machine that's `/run/user/1000`, a tmpfs with mode `0700` (checked).
+   - Uses `SOCK_SEQPACKET | SOCK_CLOEXEC`. Only one instance runs, enforced with `flock` on `bincfid.lock` in the same directory. A leftover socket file is removed only after taking the lock.
+   - Also supports **systemd socket activation** (`LISTEN_FDS`). This WSL2 system runs systemd (`systemd=true` in `/etc/wsl.conf`, checked), so a `bincfid.socket` + `bincfid.service` user-unit pair can start the service on the first request. With activation enabled the service is never "missing"; the fallback to `warn` still covers it being disabled or failing.
+2. **Connection handlers:**
+   - One thread per connection. Connections are few and short, and the heavy work happens in worker processes.
+   - Each handler rejects any peer whose `SO_PEERCRED` uid differs from the service's own. It records the requester's program (`/proc/<pid>/exe`) for the log.
+3. **Snapshot:** before queueing, the handler copies the original through the fd it received into `store/tmp/<job>.orig`, and computes its sha256 and build-id. That fixes the exact bytes ld.so opened, even if `apt` replaces the file in the meantime.
+4. **Job manager:**
+   - The job key is (build-id, or sha256 when there is no build-id; sha256; tool version; config hash). Job states: queued, running, done, failed.
+   - A request for a key that's already in progress **joins** that job; nothing is done twice.
+   - A store hit, for example a job another process finished a moment ago, gets an immediate reply.
+   - Failures go into a **failure cache** (`<key>.fail` with the reason), so a library that can't be rewritten gets an immediate `FAIL` instead of minutes of repeated work in every process. The entry is cleared by a new tool version or by `bincfi store forget`.
+5. **Scheduler and dependency prefetch:**
+   - Priority queue, from high to low: a process blocked in `wait` mode, an exec being followed (M5), prewarm.
+   - When a job is accepted, the service reads that file's `DT_NEEDED` list and resolves the paths the way ld.so would (`ld.so.cache`, RUNPATH, default directories). It queues anything missing at low priority.
+   - ld.so asks for libraries **one at a time**, so prefetching lets libm, libstdc++ and others be rewritten **in parallel** while ld.so is still waiting on the first one. A later real request for a prefetched job raises its priority.
+6. **Workers:**
+   - A pool of separate processes (`ProcessPoolExecutor`), since the pipeline is CPU-bound Python.
+   - Default size: min(cores/2, available memory ÷ estimated memory per job), so roughly 4–6 here (20 cores, 15 GB). Configurable.
+   - Each job runs in its own temporary directory with a clean environment (no `BINCFI_*`, system ld.so), a memory limit (`RLIMIT_AS`) and a wall-clock timeout; going over either fails the job.
+   - Output goes to `store/tmp`. It is **checked before publishing**: re-parsed, `PT_BINCFI` present, build-id matching the original. Then it is `fsync`ed and renamed into place.
+   - If a worker crashes, its job fails. A partial store file can never appear.
+7. **Store layout** (the shared contract between the service, the CLI and ld.so):
+   ```
+   ~/.cache/bincfi/store/
+     v<tool-version>-<config-hash>/   one tree per tool version + config; the instrumented ld.so knows which is its own
+       ab/<build-id>.so               rewritten file (0644, owned by the user)
+       ab/<build-id>.json             original path(s), sha256, rewrite time, number of int3 fallbacks, warnings
+       ab/<build-id>.fail             failure-cache entry
+     tmp/                             jobs in progress; cleaned when the service starts
+   ```
+   ld.so works out the path **from the build-id alone**: no index file, and no request to the service when the file is there. Files without a build-id (rare; every Ubuntu package has one) can only be served through the service, keyed by sha256.
+8. **Protocol:**
+   - `SOCK_SEQPACKET` keeps message boundaries. There is **one request per connection**, and the connection closes after the reply, so no file descriptor is left open in the user's process.
+   - `REQUEST {magic, proto_ver, kind: LIB|MAIN|EXEC|PREFETCH|STATUS, flags, pid, path}`, plus the fd of the original.
+   - The service answers `ACCEPTED {job_id, queue_pos}`, then `PROGRESS {stage, pct}` every 2 s, then either `OK {store_path}` plus the fd of the rewritten file, or `FAIL {code, reason}`.
+   - A protocol version mismatch gets `FAIL {VERSION}`.
+   - ld.so's side: a 30 s heartbeat timeout and an optional overall `BINCFI_WAIT_TIMEOUT`. With `BINCFI_VERBOSE=1` and stderr on a terminal, it prints `binCFI: instrumenting libc.so.6 … 40%`.
+9. **Control and logging:**
+   - `bincfi daemon start|stop|status|log`; `status` shows the queue, running jobs, store size and hit rate.
+   - A JSON-lines log at `~/.cache/bincfi/bincfid.log` with time, requester pid/uid/program, original path, build-id, outcome (hit, miss or joined), duration and result.
+   - `bincfi store ls|verify|gc|forget`.
+10. **What can go wrong:**
+
+| Situation | What ld.so sees | Result |
+|---|---|---|
+| Service not running or disabled | `connect` fails with `ENOENT`/`ECONNREFUSED` | `warn`, with "service unavailable" in the message |
+| Service crashes or is killed during a job | the connection closes, or heartbeats stop | `warn`; `tmp/` cleaned on restart; the next request runs the job again |
+| Rewrite fails (unsupported code, timeout) | `FAIL(reason)` | `warn` with the reason; failure cached |
+| Disk full | `FAIL(ENOSPC)` | `warn` |
+| Protocol version mismatch | `FAIL(VERSION)` | `warn` |
+| Too many requests | heartbeats keep clients waiting; with an optional queue limit, `FAIL(BUSY)` | wait, or `warn` |
+
+11. **Trust:**
+   - Both sides accept only the same uid, so a malicious request can at worst affect processes that already run with that user's rights.
+   - Workers have resource limits and a clean environment. Hostile ELF input is a robustness problem; the ELF reader gets fuzzed in M7.
+   - A system-wide root service for all users would need real sandboxing, and is out of scope for Phase 1.
+12. **The loader itself:** the instrumented ld.so can't be requested *through* ld.so. `bincfi run`, and exec-following in M5, first make sure the store's ld.so exists, by asking the service or rewriting it directly.
+
+### Entry into rewritten code from code that isn't rewritten (only the kernel and the vDSO)
+The paper's prototype used `int3` traps plus a SIGTRAP handler. The new version uses an **original-code overlay**, written into the *rewritten copy's* original `.text`:
+- At every valid target: `jmp rel32` to the translated code, or `jmp rel8` to an "island" where targets are close together.
+- Everywhere else: `int3`.
+- Data inside the code section is left untouched.
+
+This covers signal handlers, `sa_restorer`, vDSO returns (including `time`/`gettimeofday`, which IFUNC resolves directly into the vDSO), and kernel entry. Control flow *between rewritten modules* always goes through the GTT.
+
+**Transparent calls (as in the paper):** calls push the original return address, so unwinding, `dlsym(RTLD_NEXT)` and exception handling keep working with the original `.eh_frame`.
+
+**Modern features to handle:**
+- `-z separate-code`; `.plt`, `.plt.sec` and `.plt.got`; `endbr64`
+- `BIND_NOW`/RELRO; `DT_RELR`; IFUNC; TLS and TLS descriptors
+- Clearing the **IBT/SHSTK** (Intel CET) bits, because transparent calls are incompatible with the hardware shadow stack
+
+## Milestones (Phase 1)
+
+| # | Milestone | Exit criteria |
+|---|---|---|
+| **M0** | Toolchain and test harness | `uv run pytest` works. The corpus builds in a matrix of {gcc, clang} × {PIE, non-PIE} × {-O0, -O2}, for C and C++. |
+| **M1** | Analysis: disassembly and target discovery (RA, EH, ES, CK, CC) | On the corpus, coreutils, libc and ld.so: instruction boundaries 100% correct against ground truth, 100% of real targets found, precision reported. |
+| **M2** | Rewrite executables (PIE and non-PIE): MTTs and the Figure 2 policy within the module | Rewritten corpus and coreutils behave the same as the originals (with original libraries), and coreutils `make check` passes. Hijack tests abort. **The original files are byte-for-byte unchanged** (checked by hash). |
+| **M3** | **ld.so** instrumented: GTT, `_dl_debug_state` hook, store, open-time swap, module check (`quiet`/`warn`/`deny`) | The corpus and coreutils pass under `bincfi run` and with `PT_INTERP`; `ld.so <binary>` works. `dlopen`/`dlclose` tests pass. Every original module gets exactly one warning; `deny` stops before an original module's init code runs; running under the wrong loader and a stale copy are both reported; `bincfi audit` works. |
+| **M4** | All shared libraries (libc, libm, libstdc++, libgcc_s, and so on), plus `bincfi prewarm` | The **whole process except the vDSO** is rewritten. Tests pass for C++ exceptions crossing modules, threads, TLS and TLS descriptors, signals, IFUNC and `dlopen`. **The CLI part of the app suite passes in `deny` mode** (nothing missed). |
+| **M5** | **Special syscall handling** (`execve`/`execveat`, `rt_sigaction`, `mmap`/`mprotect` with execute permission, `munmap`/`mremap`, `/proc/self/exe`) | With `BINCFI_FOLLOW_EXEC=follow`, children started by a protected process through `execve`, `system`, `popen`, `posix_spawn`, `vfork`+`exec` or `#!` scripts run protected. Static and setuid targets are not redirected and are reported. A program's own SIGTRAP handler doesn't break the `int3` fallback. A small JIT (memory made executable, then jumped to) is reported, or blocked in `deny` mode. `/proc/self/exe` gives the original path under `bincfi run`. The CLI app suite passes with `follow` (bash, git, perl and ssh all start child programs). |
+| **M6** | **`bincfid` and `wait` mode** | Starting from an empty store, `BINCFI_UNINSTRUMENTED=wait bincfi run lynx …` instruments everything on demand (including NSS modules loaded with `dlopen`) and passes. With the service stopped, it falls back to `warn` with a clear message. Killing the service mid-rewrite is detected by the heartbeat timeout. Concurrent requests for the same library are done once. Requests from another uid, a tampered store file, a build-id mismatch and a setuid program are all rejected. Exec'd children (M5) also get instrumented on demand. |
+| **M7** | Hardening and evaluation | **The full app suite passes, including gimp, lyx, evince and gedit.** `.eh_frame` generated for translated code, so `pthread_cancel` and unwinding from signal handlers work. Benchmarks: sqlite speedtest1, Lua, Python, nginx with `wrk`. Report of the AIR metric, ROP-gadget reduction, overhead and size. |
+| **P2** | *(deferred)* C++ performance | To be planned after M7. |
+
+## Execution plan
+
+### M0: Toolchain and test harness
+1. You run, since it needs `sudo`: `sudo apt install build-essential clang lld gdb python3-venv libc6-dbg`. I install `uv` in `~/.local/bin`.
+2. `pyproject.toml`: runtime dependencies `capstone>=5`, `pyelftools`, `lief`; a dev group with `pytest`. ROPgadget is not a dependency (see M7). Also a `.gitignore`, and your git identity for this repository.
+3. `tests/corpus/`: one program per feature: function pointers, jump tables, tail calls, `setjmp/longjmp`, `ucontext`, signals, `qsort`, varargs, `alloca`, virtual calls and exceptions, threads with TLS, `dlopen`, IFUNC, `-z lazy`. Ground truth from `--emit-relocs` builds.
+4. `tests/e2e/` runner: compares stdout and exit code of the original and the rewritten version, and checks the original's hash before and after.
+
+### M1: Analysis (`src/bincfi/{elf,disasm,analysis}/`)
+1. `elf/reader.py`: segments, sections, dynamic tags, RELA/RELR, symbols, PLT, GNU properties, build-id.
+2. `disasm/sweep.py` + `disasm/fixup.py`: Capstone linear sweep plus the paper's error correction (`dump2asm.pl` as a design guide only).
+3. `analysis/targets.py`:
+   - **RA:** the instruction after every call.
+   - **EH:** landing pads (`analysis/eh.py`).
+   - **ES:** `.dynsym`.
+   - **CK:** relocations, non-PIE data scans and immediates, RIP-relative `lea`s.
+   - **CC:** PIE jump tables with 32-bit relative entries and non-PIE tables with absolute entries, bounded by the `cmp/ja` check.
+   - **PLT class:** for the ld.so resolver jumps.
+4. `bincfi analyze <elf>` outputs JSON, which tests compare against the ground truth.
+
+### M2: Rewriting executables (`src/bincfi/{rewrite,runtime}/`, `elf/writer.py`, `overlay.py`)
+1. `rewrite/emit.py`: GNU-as assembly, one label per original instruction. Direct branches go to new labels; RIP-relative operands are fixed up; calls are transparent; indirect call/jmp, `ret` and PLT jumps go through the class-specific lookup stubs.
+2. `runtime/lookup.S`: range check → MTT hash → translated target / cross-module path / `violation`. In M2 the cross-module path lets targets through; M3 replaces it with the GTT.
+3. `elf/writer.py` (LIEF): **always writes a new file**, never in place. It adds an R+X `PT_LOAD` (code, MTTs, islands) and an RW page (GTT slot), moves the program header table, and adds **`PT_BINCFI`**, which points at a header holding the version, the original's build-id and the MTT locations. Also `.bincfi.*` sections, and the CET bits cleared.
+4. `overlay.py`: trampolines, islands and `int3` fill, with a report of how many targets fell back to `int3` (goal: 0).
+5. `bincfi rewrite <elf> -o <out>`; e2e across the matrix; coreutils `make check`; `tests/security/`.
+
+### M3: ld.so, GTT, store, module check
+1. Rewrite `ld-linux-x86-64.so.2`; its entry point becomes the translated `_start`, whose stub saves the initial stack pointer (to find the auxiliary vector, the environment and `AT_SECURE`).
+2. `runtime/gtt.S` + `runtime/ldso/*.c` (freestanding C): `bincfi_gtt_update` at the `_dl_debug_state` hook; `bincfi_gtt_lookup` as a binary search plus a one-entry cache that keeps the class.
+3. `src/bincfi/store.py`: naming by build-id, atomic writes, permission checks. `bincfi run`, and `bincfi rewrite` with `PT_INTERP` pointing at the store's ld.so.
+4. `runtime/ldso/opensw.c`: the `openat` wrapper around ld.so's `syscall` sites (ELF check, `PT_BINCFI` check, build-id, store lookup, fd swap).
+5. `runtime/ldso/modcheck.c`: the `RT_CONSISTENT` check, the modes `quiet|warn|deny`, `BINCFI_LOG`, and the wrong-loader warning in every module's cross-module path.
+6. PLT class for the `_dl_runtime_resolve*` `jmp *%r11` sites; update `r_brk` so gdb keeps working.
+7. Tests (`tests/modcheck/`): an original plugin loaded with `dlopen`, NSS through `getpwnam`, `LD_PRELOAD`, a stale copy, the wrong loader, `deny` stopping before a library's constructor runs.
+8. `bincfi audit <prog>`.
+
+### M4: Shared libraries
+`bincfi prewarm <prog>` rewrites the program's dependencies, plus anything listed in a `dlopen` manifest, into the store. Things to handle: IFUNC resolvers (CALL/PLT lookup in ld.so), `__restore_rt`, TLS descriptors (`_dl_tlsdesc_*` are CK in ld.so), `ucontext`, C++ landing pads across modules, vDSO returns through the overlay.
+
+### M5: Special syscall handling (`src/bincfi/rewrite/syscalls.py`, `runtime/sys/*.c`)
+Comes after M4 because its hooks sit at the `syscall` instructions inside the instrumented libc, and redirecting an exec needs the instrumented ld.so and the store (M3).
+1. **Mechanism:** the rewriter wraps `syscall` instructions in every instrumented module.
+   - Sites where `%eax` is a constant outside the special set stay untouched, so there's no cost.
+   - Sites with a special number, or with a number only known at run time (libc's `syscall()`), call a dispatcher written in freestanding C. Every module reaches it through ld.so's runtime (the GTT slot).
+2. **`execve` / `execveat`:** `BINCFI_FOLLOW_EXEC=follow|warn|off` (default `warn`).
+   - `follow`: if the target is a dynamically linked original ELF file, run `<store>/ld.so --argv0 <argv0> <path> <args>` instead (glibc 2.33+ supports `--argv0`).
+   - `#!` scripts: follow the interpreter.
+   - Static binaries and setuid/setgid/capability targets aren't redirected (running them through ld.so would drop their privileges); they're reported instead.
+   - Must be safe in a `vfork` child (no heap, nothing written into the parent's stack frames).
+3. **`rt_sigaction`:** if the program installs its own SIGTRAP handler, keep our `int3`-fallback handler in front of it and pass on traps that aren't ours. Queries still return the program's own handler.
+4. **`mmap` / `mprotect` / `pkey_mprotect` with execute permission** (outside ld.so's own loading): report the new executable region (`quiet`/`warn`/`deny`, as for modules) and mark it in the GTT as untranslated. **`munmap` / `mremap`** of a module's address range keeps the GTT consistent.
+5. **`readlink(at)` of `/proc/self/exe`** under `bincfi run` returns the original program's path. ld.so's start-up also fixes `AT_EXECFN`.
+6. **Documented as out of scope:** forged `rt_sigreturn` frames (SROP), `io_uring`, `ptrace`.
+7. Tests (`tests/syscalls/`): a bash script running coreutils; `system`, `popen`, `posix_spawn`, `vfork`; `#!` scripts; static and setuid targets; a program with its own SIGTRAP handler; a small JIT; `/proc/self/exe`.
+
+### M6: `bincfid` and `wait` mode
+1. `src/bincfi/daemon/`, one module per component of the design above:
+   - `protocol.py`: message encoding and fd passing with `socket.send_fds`/`recv_fds`; Python 3.12 supports `SOCK_SEQPACKET` and `SO_PEERCRED` (checked).
+   - `listener.py`: lock, socket, `LISTEN_FDS`.
+   - `jobs.py`: keys, joining in-flight jobs, failure cache.
+   - `scheduler.py`: priorities and dependency prefetch.
+   - `worker.py`: rlimits, clean environment, verify-then-rename.
+   - `store.py`: shared with the CLI and with the path rule in `opensw.c`.
+   - `cli.py`: `daemon`/`store` subcommands.
+   - `packaging/systemd/bincfid.{socket,service}`.
+2. `runtime/ldso/waitc.c` (freestanding client):
+   - `socket`/`connect`; `ENOENT`/`ECONNREFUSED` means fall back to `warn`.
+   - `sendmsg` with the original's fd.
+   - A `poll` loop with the heartbeat and overall timeouts, and the optional progress line.
+   - Checks on `SO_PEERCRED`, and on the returned fd and its build-id.
+   - On success, swap the fd into ld.so's `openat` result.
+3. Tests (`tests/wait/`):
+   - **Basics:** empty store with the service running (lynx, coreutils).
+   - **Failures:** service stopped; service killed during a job; a leftover socket file after a crash; socket activation.
+   - **Concurrency:** 8 processes at once asking for the same library (rewritten once); dependency prefetch measurably reducing total wait for a program with many libraries; the failure cache answering immediately.
+   - **Consistency:** the original replaced (as `apt` would) during a job, with the snapshot keeping the result consistent.
+   - **Safety:** the attacker cases from the M6 exit criteria; setuid (`AT_SECURE`) ignoring everything.
+4. Optional: `bincfi watch` (inotify) to refresh stale store entries after `apt upgrade`. It would only queue prewarm jobs into the same service.
+
+### M7: Hardening and evaluation
+`.eh_frame` for translated code, made by remapping the original FDEs through the instruction map. Benchmarks and security metrics via `scripts/eval_*.py`, with results in `docs/eval.md`. ROPgadget goes in an **optional `eval` group** (`uv run --group eval scripts/eval_rop.py`), to compare with the paper's §7.3.2 figure of about 93% of gadgets eliminated. The tool itself never imports it.
+
+## Functionality app suite (`tests/apps/`)
+
+Modelled on the paper's §7.1 / Figure 7 (firefox and acroread left out), with modern Ubuntu 24.04 versions. Each scenario runs both the **original** and the **protected** process (`bincfi run`: program + all libraries + ld.so). It compares stdout, the files produced and the exit code, and checks that the original files are unchanged. GUI apps run under `xvfb-run` or in batch mode.
+
+| App | Scripted scenario | Paper equivalent |
+|---|---|---|
+| coreutils, binutils | `make check`; objdump/readelf/nm/as/ld on the corpus | same |
+| **lynx** | `lynx -dump`/`-source` against a local HTTP server, including forms and links | lynx 2.8.8 |
+| perl | a large script plus a subset of perl's `t/` tests | perl |
+| vim | `vim -es`: open, search, copy/paste, substitute, save | vim |
+| ssh / scp | a user-level `sshd` on localhost: log in, run a command, `scp` both ways | ssh 5.8, scp |
+| tshark | dissect sample pcap files | wireshark |
+| gimp | `gimp -i -b` script-fu: load jpg, crop, blur, sharpen, export | gimp 2.6 |
+| mplayer (or mpv) | decode mp3 to wav, compare hash | mplayer |
+| evince / poppler | `evince-thumbnailer`, `pdftotext` on a large PDF | evince |
+| lyx | `lyx -e pdf` on a large report | lyx 2.0 |
+| gedit / gnome-text-editor | scripted open, edit, save under `xvfb-run` (only partly automatic) | gedit |
+| python3, sqlite3, git, curl, openssl, bash | test-suite subsets and CLI scenarios | (added) |
+
+Install: `sudo apt install lynx vim openssh-client openssh-server tshark gimp mplayer evince poppler-utils lyx gedit xvfb …` (run by you; full list in `tests/apps/README.md`).
+
+Schedule:
+- M2: CLI apps, with only the executable rewritten.
+- M3: the same, plus ld.so.
+- M4: the CLI suite with everything rewritten, in `deny` mode.
+- M5: the same with `BINCFI_FOLLOW_EXEC=follow`, so child programs are protected too.
+- M6: the CLI suite from an empty store in `wait` mode.
+- M7: the GUI and C++-heavy apps.
+
+## Repository layout
+```
+binCFI/
+  pyproject.toml  CLAUDE.md  PROGRESS.md  docs/design.md
+  src/bincfi/{cli.py, config.py, policy.py, store.py, elf/, disasm/, analysis/, rewrite/, overlay.py, daemon/}
+  src/bincfi/runtime/{lookup.S, gtt.S, ldso/{opensw.c, modcheck.c, waitc.c}, sys/{dispatch.c, exec.c, sigaction.c, mprot.c}}
+  tests/{unit/, corpus/, e2e/, security/, modcheck/, syscalls/, wait/, apps/<app>/{scenario.sh, inputs/}}
+  scripts/
+```
+`docs/design.md` records these decisions: binary hooks instead of a source patch, the store and open-time swap, the service protocol and its safety checks. After each milestone, update CLAUDE.md and PROGRESS.md.
+
+## Verification
+- **Unit tests:** ELF reading, decoding, jump tables, MTT hashing, RIP-relative fixups, GTT; store naming and permission checks; protocol encoding.
+- **Analysis accuracy (M1):** against `--emit-relocs` ground truth and `libc6-dbg` symbols.
+- **Behaviour:** e2e comparisons; coreutils `make check` at M2, M3 and M4, so a failure narrows to one layer.
+- **Transparency:** every e2e and app test hashes the original files before and after, and also runs the original program alongside the protected one.
+- **Coverage:** `deny` mode across the app suite from M4 on; child programs followed through exec from M5; `wait` from an empty store at M6.
+- **Security:** hijack tests, including ret-to-libc into `system` across modules; the M6 attacker cases; AIR and ROP-gadget numbers.
+- **Debugging:** gdb with `.bincfi.map` and the `r_brk` update; `LD_DEBUG`; the service's request log.
+
+## Risks to watch
+- **Data inside code** (hand-written assembly): the overlay overwrites only bytes classified as code.
+- **Hooks depend on glibc internals:** `_dl_debug_state` and ld.so's `openat` sites. The module check uses only public `<link.h>`, the auxiliary vector and raw system calls. Keep the source-patch fallback.
+- **Long waits in `wait` mode:** rewriting libc takes minutes, and ld.so holds its loader lock while it waits, so other threads calling `dlopen` stall. Mitigation: `bincfi prewarm`, heartbeats, `BINCFI_WAIT_TIMEOUT`.
+- **Trusting the store:** ld.so maps what the store or service gives it. Mitigated by the permission, owner and build-id checks and by ignoring everything under `AT_SECURE`.
+- **Return sites packed too close for a trampoline:** use an island, or `int3` plus a SIGTRAP handler, and report how many.
+- **Cost of transparent calls in PIE code:** accepted for Phase 1.
+- **CET shadow stack** is turned off by clearing the property bits. Documented.
