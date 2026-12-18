@@ -2,6 +2,9 @@
 #include <setjmp.h>
 #include <stdio.h>
 
+/* deep() leaves only through longjmp: the recursion is the point (real frames to unwind). */
+#pragma GCC diagnostic ignored "-Winfinite-recursion"
+
 static jmp_buf env;
 static sigjmp_buf senv;
 
@@ -17,7 +20,7 @@ __attribute__((noinline)) static void deep_sig(int n) {
 }
 
 int main(void) {
-    for (int t = 0; t < 5; t++) {
+    for (volatile int t = 0; t < 5; t++) {
         volatile int rounds = 0;
         int r = setjmp(env);
         rounds++;

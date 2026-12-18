@@ -7,7 +7,7 @@ static int impl_fast(int x) { return x + 1; } /* same result, different code */
 
 typedef int (*impl_fn)(int);
 
-static impl_fn resolve_increment(void) {
+__attribute__((used)) static impl_fn resolve_increment(void) {
     /* Pick by environment so both resolvers paths are exercised by the test harness. */
     return getenv("CORPUS_IFUNC_GENERIC") ? impl_generic : impl_fast;
 }

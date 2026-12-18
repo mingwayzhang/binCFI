@@ -19,7 +19,8 @@ static void on_usr2_info(int sig, siginfo_t *info, void *uctx) {
     /* Only async-signal-safe calls in a handler. */
     char msg[64];
     int n = snprintf(msg, sizeof msg, "usr2 handler: sig=%d code=%d\n", sig, info->si_code);
-    write(STDOUT_FILENO, msg, (size_t)n);
+    ssize_t w = write(STDOUT_FILENO, msg, (size_t)n);
+    (void)w;
 }
 
 static void on_fpe(int sig) {

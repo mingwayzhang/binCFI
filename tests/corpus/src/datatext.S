@@ -4,6 +4,10 @@
  *
  *   long datatext_sum(long n);   returns the sum of the first n (<= 8) table entries
  *   long datatext_pick(long i);  returns table[i & 7], via a jump table stored in .text
+ *
+ * The data is marked with local OBJECT symbols (kept in the .gt build) so the ground-truth
+ * tests know which bytes inside .text are data; a name ending in _jt marks a jump table of
+ * 4-byte offsets relative to its own start.
  */
     .text
     .globl  datatext_sum
@@ -29,6 +33,8 @@ datatext_sum:
     /* 8-byte constants directly after the code, inside .text. Some of these
      * bytes decode as plausible instructions, which is the point. */
     .p2align 3
+    .type   datatext_table, @object
+datatext_table:
 .Ltable:
     .quad   0x0000000000000011
     .quad   0x00000000c3c3c3c3
@@ -38,6 +44,7 @@ datatext_sum:
     .quad   0xffffffffffffffff
     .quad   0x000000000000beef
     .quad   0x0102030405060708
+    .size   datatext_table, .-datatext_table
 
     .globl  datatext_pick
     .type   datatext_pick, @function
@@ -65,10 +72,13 @@ datatext_pick:
 .Lc7: movq $17, %rax
     ret
     /* Relative jump table in .text (gcc puts these in .rodata; hand-written code may not). */
+    .size   datatext_pick, .-datatext_pick
     .p2align 2
+    .type   datatext_jt, @object
+datatext_jt:
 .Ljt:
     .long   .Lc0-.Ljt, .Lc1-.Ljt, .Lc2-.Ljt, .Lc3-.Ljt
     .long   .Lc4-.Ljt, .Lc5-.Ljt, .Lc6-.Ljt, .Lc7-.Ljt
-    .size   datatext_pick, .-datatext_pick
+    .size   datatext_jt, .-datatext_jt
 
     .section .note.GNU-stack,"",@progbits

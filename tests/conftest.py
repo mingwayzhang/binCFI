@@ -43,3 +43,27 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
             )
         else:
             metafunc.parametrize("corpus_program", progs, ids=[program_id(p) for p in progs])
+
+
+@pytest.fixture(scope="session")
+def assemble(tmp_path_factory: pytest.TempPathFactory):
+    """Assemble and link a GNU-as source into a small ELF file, without a C compiler.
+
+    `kind` is "shared" (ET_DYN, -shared) or "exec" (ET_EXEC, static, entry `_start`).
+    The output is only analyzed, never run.
+    """
+    import subprocess
+
+    workdir = tmp_path_factory.mktemp("asm")
+    counter = iter(range(1_000_000))
+
+    def build(source: str, kind: str = "shared") -> Path:
+        n = next(counter)
+        src, obj, out = workdir / f"t{n}.s", workdir / f"t{n}.o", workdir / f"t{n}.elf"
+        src.write_text(source)
+        subprocess.run(["as", "--64", "-o", obj, src], check=True)
+        flags = ["-shared"] if kind == "shared" else ["-static", "-e", "_start"]
+        subprocess.run(["ld", *flags, "--eh-frame-hdr", "-z", "noexecstack", "-o", out, obj], check=True)
+        return out
+
+    return build

@@ -31,6 +31,8 @@ binCFI is a new implementation, written from the published paper and this reposi
 src/bincfi/      the tool: cli.py, elf/, disasm/, analysis/, rewrite/, runtime/, daemon/ (filled in per milestone)
 tests/unit/      unit tests
 tests/e2e/       harness.py (run original vs rewritten, hash originals) and end-to-end tests
+tests/analysis/  ground-truth tests (corpus .gt builds, libc6-dbg, debuginfod symbols); helper in tests/groundtruth.py
+scripts/         maintenance scripts (fetch_debuginfo.py)
 tests/corpus/    small feature programs (src/) and a Makefile building the gcc/clang x PIE/non-PIE x O0/O2 matrix
 docs/design.md   the approved design and milestone plan
 ```
@@ -41,6 +43,7 @@ docs/design.md   the approved design and milestone plan
 - binCFI is a clean implementation (see Provenance): never consult, copy or port the 2013 BinCFI code.
 - Every e2e test checks that original files are unchanged (`compare_programs(..., watched_files=...)`).
 - Corpus programs must be deterministic and exit 0; `tests/e2e/test_corpus_baseline.py` enforces this.
+- Unit tests that need specific code shapes assemble them with the `assemble` fixture (`as` + `ld`, no compiler) rather than depending on the corpus.
 
 ## 常用命令 / Common Commands
 
@@ -51,6 +54,8 @@ uv run pytest                    # all tests (corpus tests skip until the corpus
 make -C tests/corpus -j          # build the test corpus (needs gcc, g++, clang)
 make -C tests/corpus CONFIGS=gcc-pie-O2   # one configuration only
 uv run bincfi --help             # the CLI
+uv run bincfi analyze /usr/bin/ls [-o ls.json]   # M1: disassembly, targets by class, jump tables
+uv run scripts/fetch_debuginfo.py $(dpkg -L coreutils | grep /usr/bin/)   # debug symbols for ground-truth tests
 ```
 
 <!-- 下面的开工流程小节由 init-coding-project skill 生成,请勿删除。

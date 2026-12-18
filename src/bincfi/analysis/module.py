@@ -1,0 +1,102 @@
+"""Whole-module analysis: disassembly, indirect targets by class, and indirect branch sites."""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+
+from bincfi.analysis.eh import EhInfo
+from bincfi.analysis.jumptables import JumpTable, find_jump_tables
+from bincfi.analysis.targets import (
+    BranchKind,
+    Targets,
+    TargetClass,
+    classify_branches,
+    instruction_code_pointers,
+    relocation_code_pointers,
+    scanned_code_pointers,
+)
+from bincfi.disasm import Disassembly, Flow, disassemble
+from bincfi.elf import ElfImage
+
+
+@dataclass
+class Analysis:
+    image: ElfImage
+    eh: EhInfo
+    dis: Disassembly
+    reachable: set[int]  # instructions reachable from anchors and indirect targets
+    targets: Targets
+    branches: dict[int, BranchKind]
+    jump_tables: list[JumpTable]
+    seconds: float
+
+
+def _first_at_or_after(dis: Disassembly, addr: int) -> int:
+    import bisect
+
+    return bisect.bisect_left(dis._addrs, addr)
+
+
+def strong_anchors(image: ElfImage, eh: EhInfo) -> set[int]:
+    """Addresses known to start an instruction."""
+    out = set(eh.function_starts) | {s.value for s in image.exported_functions}
+    out |= set(image.init_array) | set(image.fini_array) | set(image.preinit_array)
+    if image.entry:
+        out.add(image.entry)
+    for tag in ("DT_INIT", "DT_FINI"):
+        v = image.dynamic_value(tag)
+        if v:
+            out.add(v)
+    return {a for a in out if image.in_code(a)}
+
+
+def analyze(image: ElfImage) -> Analysis:
+    t0 = time.monotonic()
+    eh = EhInfo(image)
+    anchors = strong_anchors(image, eh)
+    reloc_ptrs = relocation_code_pointers(image)
+    dis = disassemble(image, anchors, reloc_ptrs)
+
+    targets = Targets()
+    targets.add(dis, (s.value for s in image.exported_functions if image.in_code(s.value)), TargetClass.ES)
+    targets.add(dis, eh.landing_pads, TargetClass.EH)
+    ck = reloc_ptrs | anchors - set(eh.function_starts)  # entry, init/fini, DT_INIT/FINI
+    if not image.is_position_independent:
+        ck |= scanned_code_pointers(image, dis)
+    targets.add(dis, ck, TargetClass.CK)
+
+    branches = classify_branches(image, dis)
+    ij_sites = [i for i in dis if branches.get(i.addr) is BranchKind.IJ]
+
+    # New code pointers make more code reachable, which may hold more `lea`s and tables.
+    tables: list[JumpTable] = []
+    done: set[int] = set()
+    reachable: set[int] = set()
+    # Everything inside an .eh_frame range is code (compilers emit no data inside
+    # functions; measured: no gap byte falls inside an FDE). Treating it as reachable keeps
+    # one missed jump table from hiding the code behind it.
+    fde_code = {
+        i.addr
+        for f in eh.frame_entries
+        if f.end > f.code_start
+        for i in dis.insns[_first_at_or_after(dis, f.code_start) : _first_at_or_after(dis, f.end)]
+    }
+    while True:
+        roots = set(dis.anchors) | set(targets.classes) | fde_code
+        new_reach = dis.reachable_from(roots)
+        if new_reach == reachable:
+            break
+        reachable = new_reach
+        code_ptrs, data_ptrs = instruction_code_pointers(image, dis, reachable)
+        targets.add(dis, code_ptrs, TargetClass.CK)
+        targets.data_refs |= data_ptrs
+        todo = [i for i in ij_sites if i.addr in reachable and i.addr not in done]
+        done.update(i.addr for i in todo)
+        new_tables = find_jump_tables(image, dis, todo)
+        tables += new_tables
+        targets.add(dis, (t for jt in new_tables for t in jt.targets), TargetClass.CC)
+
+    calls = (i for i in dis if i.flow is Flow.CALL and i.addr in reachable)
+    targets.add(dis, (i.end for i in calls), TargetClass.RA)
+    return Analysis(image, eh, dis, reachable, targets, branches, tables, time.monotonic() - t0)
