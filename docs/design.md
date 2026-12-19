@@ -49,7 +49,7 @@ Each module has two module translation tables (MTTs), one per column. Lookups **
 | objdump text + Perl | **Capstone 5** linear sweep plus the paper's error correction, in Python |
 | Python 2.7 + Perl | **Python 3.12** only, **uv**, pytest |
 | katana | **pyelftools** for `.eh_frame`, plus a small parser for the C++ landing-pad tables (`.gcc_except_table`) |
-| objcopy + byte patching by hand | **LIEF** to add segments and move the program header table; pyelftools to read |
+| objcopy + byte patching by hand | A small **append-only ELF writer** (`elf/writer.py`) that adds a segment and moves the program header table without moving any original byte; pyelftools to read. *(Changed in M2: LIEF shifts the contents of ET_DYN files when it adds a segment, which would break every original address.)* |
 | `%gs:0x40…` scratch through the LDT | Save registers **on the stack, below the 128-byte red zone**; flags kept with `lahf/seto` |
 | Absolute 32-bit code pointers | **RIP-relative operands rewritten**; 64-bit pointers found through `RELA`, `RELR` and `IRELATIVE` relocations and, for non-PIE, data scans |
 | GTT: a fixed-address page table | GTT: a **sorted table of module address ranges, stored in ld.so's injected segment**, mapping each module to its RET/JMP and CALL/PLT lookup routines. MTTs hold **base-relative offsets**, so no new relocations are needed. |
@@ -193,9 +193,12 @@ Also:
 
 ### Entry into rewritten code from code that isn't rewritten (only the kernel and the vDSO)
 The paper's prototype used `int3` traps plus a SIGTRAP handler. The new version uses an **original-code overlay**, written into the *rewritten copy's* original `.text`:
-- At every valid target: `jmp rel32` to the translated code, or `jmp rel8` to an "island" where targets are close together.
-- Everywhere else: `int3`.
-- Data inside the code section is left untouched.
+- At every valid target: `jmp rel32` to the translated code, or `jmp rel8` to an "island" where targets are close together. Islands go into nop/int3 padding first. These are always written.
+- Everywhere else, chosen by `--original-code`:
+  - `int3` (default for now): the bytes of reachable instructions and alignment padding become `int3`, so a stray entry traps; data inside code that the analysis recognises is left untouched.
+  - `keep`: every other byte stays as it was, so all data inside code survives, even where the analysis took it for code (kCFI hashes, tables after a noreturn call). This is safe once CFI is enforced everywhere: no checked transfer goes to a non-target original address. The PT_BINCFI header records the mode (flags bit 1).
+- In both modes, bytes the program reads as data are never written: every jump table the analysis found (even one the sweep decoded as reachable code, e.g. right after a call that never returns) and the operands of RIP-relative reads.
+- Default stays `int3` until M4, when every module in the process is rewritten. Until then CFI covers only the rewritten modules, and `int3` makes analysis misses fail loudly.
 
 This covers signal handlers, `sa_restorer`, vDSO returns (including `time`/`gettimeofday`, which IFUNC resolves directly into the vDSO), and kernel entry. Control flow *between rewritten modules* always goes through the GTT.
 
@@ -205,6 +208,7 @@ This covers signal handlers, `sa_restorer`, vDSO returns (including `time`/`gett
 - `-z separate-code`; `.plt`, `.plt.sec` and `.plt.got`; `endbr64`
 - `BIND_NOW`/RELRO; `DT_RELR`; IFUNC; TLS and TLS descriptors
 - Clearing the **IBT/SHSTK** (Intel CET) bits, because transparent calls are incompatible with the hardware shadow stack
+- **Compiler forward-edge CFI:** clang `-fsanitize=cfi-icall`/`cfi-vcall` builds are rewritten and keep their checks. **kCFI** (`-fsanitize=kcfi`) builds are detected (the `mov $-hash,%r10d; add -k(%reg),%r10d; je; ud2` check) and refused: their checks read hashes stored in code before each function, which the overlay may overwrite
 
 ## Milestones (Phase 1)
 
@@ -240,12 +244,23 @@ This covers signal handlers, `sa_restorer`, vDSO returns (including `time`/`gett
    - **PLT class:** for the ld.so resolver jumps.
 4. `bincfi analyze <elf>` outputs JSON, which tests compare against the ground truth.
 
-### M2: Rewriting executables (`src/bincfi/{rewrite,runtime}/`, `elf/writer.py`, `overlay.py`)
-1. `rewrite/emit.py`: GNU-as assembly, one label per original instruction. Direct branches go to new labels; RIP-relative operands are fixed up; calls are transparent; indirect call/jmp, `ret` and PLT jumps go through the class-specific lookup stubs.
-2. `runtime/lookup.S`: range check → MTT hash → translated target / cross-module path / `violation`. In M2 the cross-module path lets targets through; M3 replaces it with the GTT.
-3. `elf/writer.py` (LIEF): **always writes a new file**, never in place. It adds an R+X `PT_LOAD` (code, MTTs, islands) and an RW page (GTT slot), moves the program header table, and adds **`PT_BINCFI`**, which points at a header holding the version, the original's build-id and the MTT locations. Also `.bincfi.*` sections, and the CET bits cleared.
-4. `overlay.py`: trampolines, islands and `int3` fill, with a report of how many targets fell back to `int3` (goal: 0).
-5. `bincfi rewrite <elf> -o <out>`; e2e across the matrix; coreutils `make check`; `tests/security/`.
+### M2: Rewriting executables (`src/bincfi/{rewrite,runtime}/`, `elf/writer.py`)
+*As built (M2 done); see PROGRESS.md for results.*
+1. `rewrite/emit.py`: one GNU as section, one label per original instruction. Original addresses are written as `__bincfi_base + addr`, with `__bincfi_base` defined relative to the section start, so `as` resolves every reference itself: no linker, no relocations, position independent.
+   - Ordinary instructions: original bytes. RIP-relative operands: original bytes with the displacement recomputed.
+   - Direct jmp/jcc retargeted (`as` relaxes them); `loop`/`jrcxz` through a nearby `jmp`.
+   - Calls are transparent: direct calls push the original return address (`push imm32` in non-PIE code; `call next; subq $delta,(%rsp)` in PIE code), then `jmp`.
+   - Branches to non-instructions become `ud2`. Unsupported instructions in unreachable code become `ud2`; in reachable code they are an error.
+   - A `.bincfi.map` section lists the (original, translated) pair for every instruction.
+2. `runtime/lookup.s` (pasted into every module): range check → MTT probe → translated target, cross-module path, or violation. In M2 the cross-module path lets targets through; M3 replaces it with the GTT. Each site ends in `call __bincfi_<kind>` followed by `.long <site>` (the routine never returns there; the pushed address only locates the record):
+   - **ret / plt / icall:** these are function-boundary transfers, so the memory below `%rsp` is dead and flags need not be preserved. The routines save scratch registers just below `%rsp` and finish with `jmp *-8(%rsp)` once `%rsp` is restored.
+   - **ijmp:** this can be a jump table in a leaf function, with live red-zone data and flags. The site first moves below the red zone (`lea -128(%rsp),%rsp`), the routine saves the flags (`lahf`/`seto`), and it finishes with `ret $128`, which pops the target and restores `%rsp` in one instruction.
+   - **Signal safety:** all live state stays within 128 bytes below `%rsp`, which the kernel skips when it builds a signal frame.
+   - **Violation:** prints `binCFI: CFI violation: <kind> at <site> to <target>` and raises `SIGABRT`.
+3. `rewrite/mtt.py`: power-of-two tables of `{u32 original, u32 translated}` with multiplicative hashing and linear probing, at most half full; all offsets are base-relative.
+4. `elf/writer.py`: **always writes a new file**. Everything is appended: a new R+X `PT_LOAD` after the last one (program header table, header, runtime, translated code, MTTs). `PT_PHDR` and `e_phoff` move into it, `PT_BINCFI` (0x62434649) points at the header, the section headers are rewritten at the end (`.bincfi.text`, `.bincfi.map`), and the IBT/SHSTK bits are cleared. Only the ELF header and the property note change among the original bytes. The RW page for the GTT slot moves to M3.
+5. `rewrite/overlay.py`: `jmp rel32` at every target, or `jmp rel8` to an island in free bytes nearby, or `int3` when neither fits (reported). The other bytes of reachable instructions become `int3`, as does alignment padding (nop/int3 runs ending at live code). Unreachable "instructions" (often data the sweep decoded), gaps, and bytes read as data are left untouched.
+6. `bincfi rewrite <elf> -o <out> [--keep-asm DIR]`; e2e across the corpus matrix and system coreutils; `scripts/coreutils_check.py` (coreutils `make check`); `tests/security/`.
 
 ### M3: ld.so, GTT, store, module check
 1. Rewrite `ld-linux-x86-64.so.2`; its entry point becomes the translated `_start`, whose stub saves the initial stack pointer (to find the auxiliary vector, the environment and `AT_SECURE`).
@@ -336,8 +351,8 @@ Schedule:
 ```
 binCFI/
   pyproject.toml  CLAUDE.md  PROGRESS.md  docs/design.md
-  src/bincfi/{cli.py, config.py, policy.py, store.py, elf/, disasm/, analysis/, rewrite/, overlay.py, daemon/}
-  src/bincfi/runtime/{lookup.S, gtt.S, ldso/{opensw.c, modcheck.c, waitc.c}, sys/{dispatch.c, exec.c, sigaction.c, mprot.c}}
+  src/bincfi/{cli.py, config.py, policy.py, store.py, elf/, disasm/, analysis/, rewrite/, daemon/}
+  src/bincfi/runtime/{lookup.s, gtt.S, ldso/{opensw.c, modcheck.c, waitc.c}, sys/{dispatch.c, exec.c, sigaction.c, mprot.c}}
   tests/{unit/, corpus/, e2e/, security/, modcheck/, syscalls/, wait/, apps/<app>/{scenario.sh, inputs/}}
   scripts/
 ```
@@ -353,7 +368,7 @@ binCFI/
 - **Debugging:** gdb with `.bincfi.map` and the `r_brk` update; `LD_DEBUG`; the service's request log.
 
 ## Risks to watch
-- **Data inside code** (hand-written assembly): the overlay overwrites only bytes classified as code.
+- **Data inside code** (hand-written assembly): with `--original-code int3`, the overlay overwrites only bytes classified as code; `--original-code keep` changes only the target jumps and their islands.
 - **Hooks depend on glibc internals:** `_dl_debug_state` and ld.so's `openat` sites. The module check uses only public `<link.h>`, the auxiliary vector and raw system calls. Keep the source-patch fallback.
 - **Long waits in `wait` mode:** rewriting libc takes minutes, and ld.so holds its loader lock while it waits, so other threads calling `dlopen` stall. Mitigation: `bincfi prewarm`, heartbeats, `BINCFI_WAIT_TIMEOUT`.
 - **Trusting the store:** ld.so maps what the store or service gives it. Mitigated by the permission, owner and build-id checks and by ignoring everything under `AT_SECURE`.

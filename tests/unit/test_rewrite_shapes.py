@@ -1,0 +1,441 @@
+"""Rewriting small hand-written programs, one instrumentation shape each.
+
+Each program is freestanding (no libc): it checks its own behaviour, prints a line, and
+exits 0, or exits with a distinct code at the first check that fails. Every test builds a
+position-dependent ("exec") and a position-independent ("static-pie") variant, runs the
+original, rewrites it, and runs the copy.
+"""
+
+from __future__ import annotations
+
+import signal
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from bincfi.rewrite.rewriter import rewrite
+
+KINDS = ["exec", "static-pie"]
+
+PRELUDE = r"""
+    .macro EXIT code
+    mov $\code, %edi
+    mov $60, %eax
+    syscall
+    .endm
+    .macro SAY label
+    mov $1, %edi
+    lea \label(%rip), %rsi
+    mov $(\label\()_end - \label), %edx
+    mov $1, %eax
+    syscall
+    .endm
+    .section .rodata
+ok: .ascii "ok\n"
+ok_end:
+    .text
+"""
+
+
+def run(path: Path, timeout: float = 30) -> subprocess.CompletedProcess:
+    return subprocess.run([str(path)], capture_output=True, timeout=timeout, check=False)
+
+
+def build_and_rewrite(assemble, tmp_path: Path, body: str, kind: str):
+    original = assemble(PRELUDE + body, kind=kind)
+    copy = tmp_path / f"{original.name}.{kind}.cfi"
+    result = rewrite(original, copy)
+    return original, copy, result
+
+
+def check_same(assemble, tmp_path: Path, body: str, kind: str):
+    original, copy, result = build_and_rewrite(assemble, tmp_path, body, kind)
+    before = run(original)
+    assert before.returncode == 0, f"original fails ({before.returncode}): the test program is wrong"
+    after = run(copy)
+    assert (after.returncode, after.stdout) == (before.returncode, before.stdout), after.stderr.decode()
+    return result
+
+
+def check_violation(assemble, tmp_path: Path, body: str, kind: str, branch: str):
+    """The original runs to completion; the rewritten copy stops with a CFI violation."""
+    original, copy, result = build_and_rewrite(assemble, tmp_path, body, kind)
+    assert run(original).returncode == 0
+    after = run(copy)
+    assert after.returncode == -signal.SIGABRT, (after.returncode, after.stdout, after.stderr)
+    assert f"binCFI: CFI violation: {branch} at 0x".encode() in after.stderr
+    assert b"ok" not in after.stdout
+    return result
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_direct_call_pushes_original_return_address(assemble, tmp_path, kind):
+    body = r"""
+    .globl _start
+_start:
+    call f
+after_call:
+    SAY ok
+    EXIT 0
+f:  lea after_call(%rip), %rax
+    cmp %rax, (%rsp)
+    jne 1f
+    ret
+1:  EXIT 3
+"""
+    r = check_same(assemble, tmp_path, body, kind)
+    assert r.stats.kinds["call"] == 1 and r.stats.kinds["ret"] == 1
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_indirect_call_forms(assemble, tmp_path, kind):
+    body = r"""
+    .globl _start
+_start:
+    xor %ebx, %ebx
+    lea f(%rip), %rax
+    call *%rax                      # register
+    mov %rax, slot(%rip)
+    call *slot(%rip)                # RIP-relative memory
+    push %rax
+    call *(%rsp)                    # %rsp-relative memory, evaluated before the push
+    pop %rax
+    lea table(%rip), %rcx
+    mov %rax, 8(%rcx)
+    mov $1, %edx
+    call *(%rcx,%rdx,8)             # base + index
+    cmp $4, %ebx
+    jne 1f
+    SAY ok
+    EXIT 0
+1:  EXIT 3
+f:  lea 0(%rip), %r8                # anything; the return address must be original
+    inc %ebx
+    ret
+    .data
+slot:  .quad 0
+table: .quad 0, 0
+"""
+    r = check_same(assemble, tmp_path, body, kind)
+    assert r.stats.kinds["icall"] == 4
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_jump_table_keeps_red_zone_and_flags(assemble, tmp_path, kind):
+    # A leaf function keeps values in its red zone across an indirect jump, and the jump
+    # target reads flags set just before the jump.
+    body = r"""
+    .globl _start
+_start:
+    xor %r12d, %r12d
+    xor %edi, %edi
+1:  call pick
+    add %rax, %r12
+    inc %edi
+    cmp $4, %edi
+    jb 1b
+    cmp $(10+20+30+40), %r12
+    jne 9f
+    SAY ok
+    EXIT 0
+9:  EXIT 3
+
+    .type pick, @function
+pick:
+    .cfi_startproc
+    movq $0x1111, -8(%rsp)
+    movq $0x2222, -120(%rsp)
+    cmp $3, %rdi
+    ja .Ldefault
+    lea .Ljt(%rip), %rdx
+    movslq (%rdx,%rdi,4), %rax
+    add %rdx, %rax
+    mov $0x7f, %cl
+    add $1, %cl                     # OF=1 SF=1 ZF=0 CF=0
+    jmp *%rax
+.Lc0: mov $10, %eax
+    jmp .Lcheck
+.Lc1: mov $20, %eax
+    jmp .Lcheck
+.Lc2: mov $30, %eax
+    jmp .Lcheck
+.Lc3: mov $40, %eax
+    jmp .Lcheck
+.Lcheck:
+    jno .Lbad
+    jns .Lbad
+    jz .Lbad
+    jc .Lbad
+    cmpq $0x1111, -8(%rsp)
+    jne .Lbad
+    cmpq $0x2222, -120(%rsp)
+    jne .Lbad
+    ret
+.Ldefault:
+.Lbad:
+    EXIT 4
+    .cfi_endproc
+    .size pick, .-pick
+    .section .rodata
+    .p2align 2
+.Ljt: .long .Lc0-.Ljt, .Lc1-.Ljt, .Lc2-.Ljt, .Lc3-.Ljt
+"""
+    r = check_same(assemble, tmp_path, body, kind)
+    assert r.stats.kinds["ijmp"] == 1
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_ret_imm16(assemble, tmp_path, kind):
+    body = r"""
+    .globl _start
+_start:
+    mov %rsp, %rbx
+    push $1
+    push $2
+    call f
+    cmp %rsp, %rbx
+    jne 1f
+    cmp $3, %rax
+    jne 1f
+    SAY ok
+    EXIT 0
+1:  EXIT 3
+f:  mov 8(%rsp), %rax
+    add 16(%rsp), %rax
+    ret $16
+"""
+    check_same(assemble, tmp_path, body, kind)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_loop_and_jrcxz(assemble, tmp_path, kind):
+    body = r"""
+    .globl _start
+_start:
+    xor %eax, %eax
+    mov $5, %ecx
+1:  add $2, %eax
+    loop 1b
+    jrcxz 2f
+    EXIT 3
+2:  cmp $10, %eax
+    jne 3f
+    SAY ok
+    EXIT 0
+3:  EXIT 4
+"""
+    r = check_same(assemble, tmp_path, body, kind)
+    assert r.stats.kinds["loop"] == 2
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_branch_over_lock_prefix(assemble, tmp_path, kind):
+    # glibc's single-threaded fast path: `je 1f; lock; 1: cmpxchg` skips only the prefix.
+    body = r"""
+    .globl _start
+_start:
+    xor %ebx, %ebx
+1:  mov $0, %eax
+    mov $7, %ecx
+    movl $0, var(%rip)
+    cmpb $0, flag(%rip)
+    je 2f
+    lock
+2:  cmpxchg %ecx, var(%rip)
+    cmpl $7, var(%rip)
+    jne 9f
+    inc %ebx
+    movb $1, flag(%rip)
+    cmp $2, %ebx
+    jb 1b
+    SAY ok
+    EXIT 0
+9:  EXIT 3
+    .data
+flag: .byte 0
+var:  .long 0
+"""
+    r = check_same(assemble, tmp_path, body, kind)
+    assert r.stats.kinds["prefix"] == 1
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_violation_ret_into_function_body(assemble, tmp_path, kind):
+    # `victim` overwrites its return address with an address inside `body`, computed so it
+    # is not a code-pointer constant (`lea inside(%rip)` would make it one, and the policy
+    # lets `ret` reach those). The original goes there and exits 0.
+    body = r"""
+    .globl _start
+_start:
+    call victim
+    EXIT 3
+victim:
+    lea body(%rip), %rax
+    inc %rax
+    mov %rax, (%rsp)
+    ret
+    .type body, @function
+body:
+    .cfi_startproc
+    nop
+inside:
+    SAY ok
+    EXIT 0
+    .cfi_endproc
+    .size body, .-body
+"""
+    check_violation(assemble, tmp_path, body, kind, "ret")
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_violation_icall_to_return_address(assemble, tmp_path, kind):
+    # A return address is a valid `ret` target but not a valid indirect-call target. (Taking
+    # it with `lea ra(%rip)` would make it a code-pointer constant, so read it off the stack.)
+    body = r"""
+    .globl _start
+_start:
+    call f
+ra: SAY ok
+    EXIT 0
+f:  mov (%rsp), %rax
+    call *%rax
+    EXIT 3
+"""
+    check_violation(assemble, tmp_path, body, kind, "icall")
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_violation_ijmp_into_function_body(assemble, tmp_path, kind):
+    # body+3 is computed from argc (1), so the analysis cannot fold it into a constant
+    # (which would make it a computed-code-pointer target).
+    body = r"""
+    .globl _start
+_start:
+    mov (%rsp), %rax
+    add $2, %rax
+    lea body(%rip), %rcx
+    add %rax, %rcx
+    jmp *%rcx
+    .type body, @function
+body:
+    .cfi_startproc
+    nop
+    nop
+    nop
+    SAY ok
+    EXIT 0
+    .cfi_endproc
+    .size body, .-body
+"""
+    check_violation(assemble, tmp_path, body, kind, "ijmp")
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_lookups_survive_signals(assemble, tmp_path, kind):
+    # A 20 us interval timer interrupts a loop of indirect calls, returns and jump-table jumps
+    # thousands of times. The handler itself runs instrumented code and dirties the stack
+    # below the interrupted frame. Lookups keep their state within 128 bytes below %rsp,
+    # which the kernel skips when it builds a signal frame.
+    body = r"""
+    .globl _start
+_start:
+    lea handler(%rip), %rax
+    mov %rax, sa(%rip)
+    lea restorer(%rip), %rax
+    mov %rax, sa+16(%rip)
+    mov $14, %edi                   # SIGALRM
+    lea sa(%rip), %rsi
+    xor %edx, %edx
+    mov $8, %r10d
+    mov $13, %eax                   # rt_sigaction
+    syscall
+    test %rax, %rax
+    jnz 9f
+    mov $0, %edi                    # ITIMER_REAL (high resolution)
+    lea timer(%rip), %rsi
+    xor %edx, %edx
+    mov $38, %eax                   # setitimer
+    syscall
+    test %rax, %rax
+    jnz 9f
+    xor %r12d, %r12d                # sum
+    mov $3000000, %r13d
+1:  mov %r13d, %edi
+    and $3, %edi
+    lea step(%rip), %rax
+    call *%rax
+    add %rax, %r12
+    dec %r13d
+    jnz 1b
+    cmp $(750000 * (1+2+3+4)), %r12
+    jne 9f
+    cmpq $10, ticks(%rip)
+    jb 8f
+    SAY ok
+    EXIT 0
+8:  EXIT 4
+9:  EXIT 3
+
+    .type step, @function
+step:
+    .cfi_startproc
+    movq $0x5a5a, -8(%rsp)
+    cmp $3, %rdi
+    ja 9b
+    lea .Ljt(%rip), %rdx
+    movslq (%rdx,%rdi,4), %rax
+    add %rdx, %rax
+    jmp *%rax
+.Ls0: mov $1, %eax
+    jmp .Lchk
+.Ls1: mov $2, %eax
+    jmp .Lchk
+.Ls2: mov $3, %eax
+    jmp .Lchk
+.Ls3: mov $4, %eax
+.Lchk:
+    cmpq $0x5a5a, -8(%rsp)
+    jne 9b
+    ret
+    .cfi_endproc
+    .size step, .-step
+
+handler:
+    incq ticks(%rip)
+    lea scribble(%rip), %rax
+    call *%rax
+    ret
+scribble:                           # fill the 128 bytes below %rsp
+    lea -128(%rsp), %rdx
+    mov $16, %ecx
+1:  movq $-1, -8(%rdx,%rcx,8)
+    loop 1b
+    ret
+restorer:
+    mov $15, %eax                   # rt_sigreturn
+    syscall
+
+    .section .rodata
+    .p2align 2
+.Ljt: .long .Ls0-.Ljt, .Ls1-.Ljt, .Ls2-.Ljt, .Ls3-.Ljt
+    .p2align 3
+timer: .quad 0, 20, 0, 20           # 20 us interval and first expiry
+    .data
+    .p2align 3
+sa:    .quad 0, 0x04000000, 0, 0    # handler, SA_RESTORER, restorer, mask
+ticks: .quad 0
+"""
+    r = check_same(assemble, tmp_path, body, kind)
+    assert r.stats.kinds["ijmp"] == 1
+
+
+def test_original_file_is_not_modified(assemble, tmp_path):
+    from tests.e2e.harness import sha256_file
+
+    original = assemble(PRELUDE + ".globl _start\n_start:\n    SAY ok\n    EXIT 0\n", kind="exec")
+    digest = sha256_file(original)
+    rewrite(original, tmp_path / "copy")
+    assert sha256_file(original) == digest
+    with pytest.raises(ValueError):
+        rewrite(original, original)

@@ -23,6 +23,10 @@ R_X86_64_REX_GOTPCRELX = 42
 # Relocations whose link-time result is an address inside this module (given the addend).
 LOCAL_ADDRESS_RELOCS = frozenset({R_X86_64_RELATIVE, R_X86_64_IRELATIVE})
 
+# Program header type of the binCFI record in rewritten files (in the PT_LOOS..PT_HIOS
+# range; the bytes read "bCFI").
+PT_BINCFI = 0x62434649
+
 # Segment flags (p_flags).
 PF_X = 0x1
 PF_W = 0x2

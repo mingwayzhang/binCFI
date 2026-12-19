@@ -49,8 +49,9 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
 def assemble(tmp_path_factory: pytest.TempPathFactory):
     """Assemble and link a GNU-as source into a small ELF file, without a C compiler.
 
-    `kind` is "shared" (ET_DYN, -shared) or "exec" (ET_EXEC, static, entry `_start`).
-    The output is only analyzed, never run.
+    `kind` is "shared" (ET_DYN, -shared), "exec" (ET_EXEC, static, entry `_start`) or
+    "static-pie" (ET_DYN without an interpreter, entry `_start`; it runs only if it needs
+    no relocations, i.e. uses RIP-relative addressing throughout).
     """
     import subprocess
 
@@ -62,7 +63,11 @@ def assemble(tmp_path_factory: pytest.TempPathFactory):
         src, obj, out = workdir / f"t{n}.s", workdir / f"t{n}.o", workdir / f"t{n}.elf"
         src.write_text(source)
         subprocess.run(["as", "--64", "-o", obj, src], check=True)
-        flags = ["-shared"] if kind == "shared" else ["-static", "-e", "_start"]
+        flags = {
+            "shared": ["-shared"],
+            "exec": ["-static", "-e", "_start"],
+            "static-pie": ["-pie", "--no-dynamic-linker", "-e", "_start"],
+        }[kind]
         subprocess.run(["ld", *flags, "--eh-frame-hdr", "-z", "noexecstack", "-o", out, obj], check=True)
         return out
 

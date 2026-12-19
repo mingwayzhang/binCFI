@@ -39,6 +39,7 @@ class MemOperand:
     scale: int
     disp: int
     size: int  # access size in bytes
+    segment: str | None = None  # "fs" or "gs" override; cs/ds/es/ss are no-ops in 64-bit mode
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,7 +159,8 @@ def from_capstone(ci: capstone.CsInsn) -> Insn:
             base = ci.reg_name(op.mem.base) if op.mem.base else None
             index = ci.reg_name(op.mem.index) if op.mem.index else None
             if mem is None:
-                mem = MemOperand(base, index, op.mem.scale, op.mem.disp, op.size)
+                seg = ci.reg_name(op.mem.segment) if op.mem.segment else None
+                mem = MemOperand(base, index, op.mem.scale, op.mem.disp, op.size, seg if seg in ("fs", "gs") else None)
             if base == "rip":
                 rip_ref = (ci.address + ci.size + op.mem.disp) & 0xFFFFFFFFFFFFFFFF
         elif op.type == x86.X86_OP_REG:

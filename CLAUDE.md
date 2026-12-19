@@ -20,7 +20,7 @@ binCFI is a new implementation, written from the published paper and this reposi
 
 <!-- 语言、框架、主要依赖、运行环境。/ Languages, frameworks, key dependencies, runtime. -->
 - Python 3.12, managed with **uv** (`~/.local/bin/uv`); tests with pytest.
-- Capstone 5 (disassembly), pyelftools (ELF/DWARF reading), LIEF 1.x (ELF writing), GNU binutils 2.42 (`as`, `ld`, `objdump`).
+- Capstone 5 (disassembly), pyelftools (ELF/DWARF reading), GNU binutils 2.42 (`as` assembles the translated code; `ld`, `objdump`, `readelf` in tests). ELF output is our own append-only writer (`elf/writer.py`); LIEF was dropped because it moves original bytes.
 - Runtime pieces injected into binaries: hand-written x86-64 assembly (lookups) and freestanding C (ld.so hooks, no libc).
 - Target system: Ubuntu 24.04 (WSL2), glibc 2.39, kernel 6.x.
 
@@ -28,11 +28,12 @@ binCFI is a new implementation, written from the published paper and this reposi
 
 <!-- 主要目录及其职责。/ Key directories and what lives in each. -->
 ```
-src/bincfi/      the tool: cli.py, elf/, disasm/, analysis/, rewrite/, runtime/, daemon/ (filled in per milestone)
+src/bincfi/      the tool: cli.py, elf/ (reader, writer), disasm/, analysis/, rewrite/ (emit, mtt, assemble, overlay, rewriter), runtime/ (lookup.s), daemon/ (later)
 tests/unit/      unit tests
 tests/e2e/       harness.py (run original vs rewritten, hash originals) and end-to-end tests
 tests/analysis/  ground-truth tests (corpus .gt builds, libc6-dbg, debuginfod symbols); helper in tests/groundtruth.py
-scripts/         maintenance scripts (fetch_debuginfo.py)
+tests/security/  hijack tests: corrupted pointers must end in a CFI violation
+scripts/         fetch_debuginfo.py; coreutils_check.py (coreutils `make check` on rewritten programs)
 tests/corpus/    small feature programs (src/) and a Makefile building the gcc/clang x PIE/non-PIE x O0/O2 matrix
 docs/design.md   the approved design and milestone plan
 ```
@@ -43,7 +44,8 @@ docs/design.md   the approved design and milestone plan
 - binCFI is a clean implementation (see Provenance): never consult, copy or port the 2013 BinCFI code.
 - Every e2e test checks that original files are unchanged (`compare_programs(..., watched_files=...)`).
 - Corpus programs must be deterministic and exit 0; `tests/e2e/test_corpus_baseline.py` enforces this.
-- Unit tests that need specific code shapes assemble them with the `assemble` fixture (`as` + `ld`, no compiler) rather than depending on the corpus.
+- Unit tests that need specific code shapes assemble them with the `assemble` fixture (`as` + `ld`, no compiler) rather than depending on the corpus. Runnable freestanding programs use kinds `exec` and `static-pie` (see tests/unit/test_rewrite_shapes.py).
+- A hijack test must compute its bad target at run time: any address the code takes as a constant (`lea f+4(%rip)`, even folded by the compiler) is a code-pointer target by policy.
 
 ## 常用命令 / Common Commands
 
@@ -55,6 +57,8 @@ make -C tests/corpus -j          # build the test corpus (needs gcc, g++, clang)
 make -C tests/corpus CONFIGS=gcc-pie-O2   # one configuration only
 uv run bincfi --help             # the CLI
 uv run bincfi analyze /usr/bin/ls [-o ls.json]   # M1: disassembly, targets by class, jump tables
+uv run bincfi rewrite /usr/bin/ls -o /tmp/ls.cfi [--keep-asm DIR] [--original-code int3|keep]   # M2: instrumented copy (libraries stay original until M4)
+uv run scripts/coreutils_check.py [--original-code keep]   # M2 exit check: builds coreutils 9.4 under ~/.cache/bincfi, ~15 min
 uv run scripts/fetch_debuginfo.py $(dpkg -L coreutils | grep /usr/bin/)   # debug symbols for ground-truth tests
 ```
 

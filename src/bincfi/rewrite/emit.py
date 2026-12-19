@@ -1,0 +1,386 @@
+"""Generate the instrumented assembly for one module (GNU as, AT&T syntax).
+
+The output is one `.text` section that becomes the module's new executable segment:
+
+    header       the record PT_BINCFI points at (format below)
+    runtime      lookup routines and the violation reporter (runtime/lookup.s)
+    translation  one label `.Lo_<addr>` per original instruction, in address order
+    MTTs         the RET and CALL translation tables (rewrite/mtt.py)
+
+Original addresses are written as `(__bincfi_base+0x<addr>)`, where `__bincfi_base` is
+defined relative to the section start, so `as` resolves every reference itself: the object
+has no relocations, and the code is position independent wherever the module is loaded.
+
+Per instruction:
+  - no RIP-relative operand, not a branch: the original bytes;
+  - RIP-relative operand: the original bytes with the displacement recomputed;
+  - direct jmp/jcc: retargeted to the translated label (`as` picks rel8 or rel32);
+  - direct call: transparent, i.e. push the *original* return address, then jmp. Unwinding,
+    exceptions and `__builtin_return_address` keep seeing original addresses;
+  - ret, indirect call, indirect jump: through a lookup routine (see runtime/lookup.s for
+    the protocol). Indirect calls are transparent too.
+
+A `.bincfi.map` section lists (original, translated) offsets for every instruction.
+
+Header (format 1), all offsets relative to the module's load base:
+    0  "BINCFI\\0\\0"          8  u32 format, u32 flags (bit 0: position independent;
+                                              bit 1: original code kept, not int3-filled)
+   16  u32 mtt_ret, log2      24  u32 mtt_call, log2
+   32  u32 code_lo, code_hi   (original executable range)
+   40  u32 segment, span      (new segment start; end of the whole image)
+   48  u32 ret, plt, icall, ijmp   (lookup routine entry points)
+   64  u8 build-id length, build-id bytes (at most 31)
+"""
+
+from __future__ import annotations
+
+import importlib.resources
+from collections import Counter
+from dataclasses import dataclass, field
+
+from bincfi.analysis.module import Analysis
+from bincfi.analysis.targets import CALL_CLASS, RET_CLASS, BranchKind
+from bincfi.disasm import Flow, Insn
+from bincfi.disasm.insn import LEGACY_PREFIXES
+from bincfi.rewrite.mtt import HashTable, build_table
+
+FORMAT = 1
+HEADER_SIZE = 96
+FLAG_PIC = 1
+FLAG_KEEP_ORIGINAL = 2
+PAGE = 0x1000
+PHDR_SIZE = 56
+MAGIC = b"BINCFI\0\0"
+
+LOOP_LIKE = frozenset({"loop", "loope", "loopne", "jrcxz", "jecxz", "jcxz"})
+CONDITIONAL = frozenset(
+    {"ja", "jae", "jb", "jbe", "je", "jg", "jge", "jl", "jle", "jne", "jno", "jnp", "jns", "jo", "jp", "js"}
+)
+
+
+class RewriteError(Exception):
+    """The module cannot be rewritten (an instruction in reachable code is not supported)."""
+
+
+def align_up(x: int, a: int) -> int:
+    return (x + a - 1) // a * a
+
+
+@dataclass(frozen=True)
+class Layout:
+    """Where the new segment goes, module-relative."""
+
+    segment: int  # page-aligned start of the new PT_LOAD
+    code: int  # start of the assembled section, after the program header table
+    phnum: int  # program headers in the output file
+
+    @property
+    def phdr_space(self) -> int:
+        return self.code - self.segment
+
+
+def plan_layout(analysis: Analysis, extra_phdrs: int = 2) -> Layout:
+    image = analysis.image
+    end = max(s.vaddr + s.memsz for s in image.load_segments)
+    segment = align_up(end, PAGE)
+    phnum = len(image.segments) + extra_phdrs
+    return Layout(segment, segment + align_up(phnum * PHDR_SIZE, 64), phnum)
+
+
+@dataclass
+class EmitStats:
+    instructions: int = 0
+    kinds: Counter = field(default_factory=Counter)  # how each instruction was translated
+    unsupported_unreachable: list[int] = field(default_factory=list)  # replaced by ud2
+    bad_direct_targets: list[int] = field(default_factory=list)  # branch to a non-instruction
+    fallthrough_into_data: list[int] = field(default_factory=list)
+
+
+@dataclass
+class EmittedModule:
+    source: str
+    layout: Layout
+    ret_table: HashTable
+    call_table: HashTable
+    stats: EmitStats
+
+
+def _o(addr: int) -> str:
+    """An original module-relative address as an assembler expression."""
+    if addr >= 1 << 63:
+        return f"(__bincfi_base-{(1 << 64) - addr:#x})"
+    return f"(__bincfi_base+{addr:#x})"
+
+
+def _label(addr: int) -> str:
+    return f".Lo_{addr:x}"
+
+
+def _bytes(raw: bytes) -> str:
+    return "\t.byte " + ",".join(f"{b:#04x}" for b in raw)
+
+
+def _mem_operand(insn: Insn, rsp_adjust: int = 0) -> str:
+    """The memory operand of `insn` in AT&T syntax, optionally with %rsp moved by `rsp_adjust`
+    bytes (the operand is evaluated after the instrumentation has moved the stack)."""
+    m = insn.mem
+    assert m is not None
+    seg = f"%{m.segment}:" if m.segment else ""
+    if m.base == "rip":
+        return f"{seg}{_o(insn.rip_ref)}(%rip)"
+    disp = m.disp + (rsp_adjust if m.base == "rsp" else 0)
+    base = f"%{m.base}" if m.base else ""
+    index = f",%{m.index},{m.scale}" if m.index else ""
+    if not base and not index:
+        return f"{seg}{disp:#x}"
+    return f"{seg}{disp}({base}{index})"
+
+
+def _branch_operand(insn: Insn, rsp_adjust: int = 0) -> str:
+    if insn.mem is not None:
+        return _mem_operand(insn, rsp_adjust)
+    if len(insn.reg_ops) == 1:
+        return f"%{insn.reg_ops[0]}"
+    raise RewriteError(f"unexpected operands for an indirect branch: {insn}")
+
+
+class Emitter:
+    def __init__(self, analysis: Analysis, layout: Layout, annotate: bool = False, keep_original: bool = False):
+        self.a = analysis
+        self.keep_original = keep_original
+        self.image = analysis.image
+        self.dis = analysis.dis
+        self.layout = layout
+        self.annotate = annotate
+        self.pic = self.image.is_position_independent
+        self.stats = EmitStats()
+        self.out: list[str] = []
+
+    # -- helpers ---------------------------------------------------------------------------
+
+    def _target(self, insn: Insn) -> str:
+        t = insn.target
+        if t is not None and self.dis.is_boundary(t):
+            return _label(t)
+        self.stats.bad_direct_targets.append(insn.addr)
+        return ".Lbincfi_bad_direct"
+
+    def _unsupported(self, insn: Insn, why: str) -> None:
+        if insn.addr in self.a.reachable:
+            raise RewriteError(f"{why}: {insn}")
+        self.stats.unsupported_unreachable.append(insn.addr)
+        self.stats.kinds["ud2"] += 1
+        self.out.append("\tud2")
+
+    def _push_return_address(self, insn: Insn) -> None:
+        ret = insn.end
+        if not self.pic and ret < 0x80000000:
+            self.out.append(f"\tpushq ${ret:#x}")
+        else:
+            # Push the translated address of the next instruction, then turn it into the
+            # original return address: both are fixed offsets from the load base.
+            lab = f".Lc_{insn.addr:x}"
+            self.out.append(f"\tcall {lab}\n{lab}:\n\tsubq $({lab}-{_o(ret)}), (%rsp)")
+
+    def _site(self, insn: Insn, *extra: int) -> str:
+        return "\t.long " + ", ".join(f"{v:#x}" for v in (insn.addr, *extra))
+
+    # -- one instruction -------------------------------------------------------------------
+
+    def _raw(self, insn: Insn) -> None:
+        raw = self.image.read(insn.addr, insn.size)
+        if insn.rip_ref is None:
+            self.out.append(_bytes(raw))
+            return
+        disp = (insn.rip_ref - insn.end + (1 << 31)) % (1 << 32) - (1 << 31)
+        field_at = insn.disp_offset
+        if not (0 < field_at <= insn.size - 4 and int.from_bytes(raw[field_at : field_at + 4], "little", signed=True) == disp):
+            want = disp.to_bytes(4, "little", signed=True)
+            hits = [k for k in range(1, insn.size - 3) if raw[k : k + 4] == want]
+            if len(hits) != 1:
+                self._unsupported(insn, "cannot locate the RIP-relative displacement")
+                return
+            field_at = hits[0]
+        tail = insn.size - field_at - 4
+        self.stats.kinds["riprel"] += 1
+        self.out.append(_bytes(raw[:field_at]))
+        self.out.append(f"\t.long {_o(insn.rip_ref)}-.-{4 + tail}")
+        if tail:
+            self.out.append(_bytes(raw[field_at + 4 :]))
+
+    def _direct(self, insn: Insn) -> None:
+        # bnd and branch-hint prefixes are dropped. An operand-size prefix would truncate
+        # the target to 16 bits; no compiler emits that.
+        raw = self.image.read(insn.addr, insn.size)
+        k = 0
+        while k < len(raw) and raw[k] in LEGACY_PREFIXES:
+            if raw[k] == 0x66:
+                self._unsupported(insn, "16-bit direct branch")
+                return
+            k += 1
+        target = self._target(insn)
+        mn = insn.mnemonic
+        if insn.flow is Flow.CALL:
+            self.stats.kinds["call"] += 1
+            self._push_return_address(insn)
+            self.out.append(f"\tjmp {target}")
+        elif insn.flow is Flow.JMP:
+            if mn != "jmp":
+                self._unsupported(insn, "far jump")
+                return
+            self.stats.kinds["jmp"] += 1
+            self.out.append(f"\tjmp {target}")
+        elif mn in CONDITIONAL:
+            self.stats.kinds["jcc"] += 1
+            self.out.append(f"\t{mn} {target}")
+        elif mn in LOOP_LIKE:
+            # rel8 only: branch to a nearby jmp that can reach anywhere.
+            self.stats.kinds["loop"] += 1
+            t, n = f".Lt_{insn.addr:x}", f".Ln_{insn.addr:x}"
+            self.out.append(f"\t{mn} {t}\n\tjmp {n}\n{t}:\n\tjmp {target}\n{n}:")
+        elif mn == "xbegin":
+            self.stats.kinds["xbegin"] += 1
+            self.out.append(f"\txbegin {target}")
+        else:
+            self._unsupported(insn, "unknown direct branch")
+
+    def _indirect(self, insn: Insn) -> None:
+        kind = self.a.branches.get(insn.addr)
+        if insn.mnemonic not in ("call", "jmp") or kind is None or (insn.mem is not None and insn.mem.size != 8):
+            self._unsupported(insn, "unsupported indirect branch")
+            return
+        if kind is BranchKind.IC:
+            self.stats.kinds["icall"] += 1
+            self.out.append(f"\tpushq {_branch_operand(insn)}\n\tcall __bincfi_icall")
+            self.out.append(self._site(insn, insn.end))
+        elif kind is BranchKind.PLT:
+            self.stats.kinds["plt"] += 1
+            self.out.append(f"\tpushq {_branch_operand(insn)}\n\tcall __bincfi_plt")
+            self.out.append(self._site(insn))
+        else:
+            self.stats.kinds["ijmp"] += 1
+            self.out.append(f"\tlea -128(%rsp), %rsp\n\tpushq {_branch_operand(insn, 128)}\n\tcall __bincfi_ij")
+            self.out.append(self._site(insn))
+
+    def _ret(self, insn: Insn) -> None:
+        if insn.mnemonic != "ret":
+            self._unsupported(insn, f"unsupported return ({insn.mnemonic})")
+            return
+        self.stats.kinds["ret"] += 1
+        pop = insn.imms[0] if insn.imms else 0
+        if pop:
+            self.out.append(f"\tpopq {pop - 8}(%rsp)\n\tlea {pop - 8}(%rsp), %rsp")
+        self.out.append("\tcall __bincfi_ret")
+        self.out.append(self._site(insn))
+
+    def _one(self, insn: Insn, nxt: Insn | None) -> None:
+        if insn.mnemonic == ".byte":
+            # A prefix split off the next instruction (disasm.insn.prefix_insn): keep it
+            # adjacent, unless that instruction is a branch we replace.
+            if nxt is not None and nxt.addr == insn.end and nxt.flow in (Flow.NONE, Flow.SYSCALL, Flow.HALT):
+                self.stats.kinds["prefix"] += 1
+                self.out.append(_bytes(self.image.read(insn.addr, insn.size)))
+            else:
+                self.stats.kinds["prefix_dropped"] += 1
+            return
+        if insn.flow is Flow.RET:
+            self._ret(insn)
+        elif insn.flow in (Flow.CALL, Flow.JMP, Flow.JCC):
+            if insn.indirect:
+                self._indirect(insn)
+            else:
+                self._direct(insn)
+        else:
+            if insn.rip_ref is None:
+                self.stats.kinds["copy"] += 1
+            self._raw(insn)
+
+    # -- module ----------------------------------------------------------------------------
+
+    def _translation(self) -> None:
+        insns = self.dis.insns
+        out = self.out
+        for k, insn in enumerate(insns):
+            nxt = insns[k + 1] if k + 1 < len(insns) else None
+            if self.annotate:
+                out.append(f"# {insn}")
+            out.append(f"{_label(insn.addr)}:")
+            self._one(insn, nxt)
+            falls = insn.flow in (Flow.NONE, Flow.JCC, Flow.SYSCALL) or insn.mnemonic == ".byte"
+            if falls and (nxt is None or nxt.addr != insn.end):
+                # The original runs into data or off the end of the section here; so does
+                # the translation, at the same original address.
+                self.stats.fallthrough_into_data.append(insn.addr)
+                out.append(f"\tjmp {_o(insn.end)}")
+        self.stats.instructions = len(insns)
+
+    def _table(self, name: str, table: HashTable) -> None:
+        out = self.out
+        out.append(f"\t.balign 64\n{name}:")
+        empty = 0
+        for key in table.slots:
+            if not key:
+                empty += 1
+                continue
+            if empty:
+                out.append(f"\t.zero {8 * empty}")
+                empty = 0
+            out.append(f"\t.long {key:#x}, {_label(key)}-__bincfi_base")
+        if empty:
+            out.append(f"\t.zero {8 * empty}")
+
+    def _header(self, ret_table: HashTable, call_table: HashTable) -> None:
+        image = self.image
+        lo = min(r.start for r in image.code_ranges)
+        hi = max(r.end for r in image.code_ranges)
+        bid = bytes.fromhex(image.build_id or "")[:31]
+        rel = "-__bincfi_base"
+        self.out += [
+            "__bincfi_header:",
+            '\t.ascii "BINCFI\\0\\0"',
+            f"\t.long {FORMAT}, {(FLAG_PIC if self.pic else 0) | (FLAG_KEEP_ORIGINAL if self.keep_original else 0)}",
+            f"\t.long __bincfi_mtt_ret{rel}, {ret_table.log2}",
+            f"\t.long __bincfi_mtt_call{rel}, {call_table.log2}",
+            f"\t.long {lo:#x}, {hi:#x}",
+            f"\t.long {self.layout.segment:#x}, __bincfi_span",
+            f"\t.long __bincfi_ret{rel}, __bincfi_plt{rel}, __bincfi_icall{rel}, __bincfi_ij{rel}",
+            f"\t.byte {len(bid)}" + "".join(f", {b:#04x}" for b in bid),
+            f"\t.org __bincfi_header+{HEADER_SIZE}",
+        ]
+
+    def emit(self) -> EmittedModule:
+        targets = self.a.targets
+        ret_keys = [a for a, c in targets.classes.items() if c & RET_CLASS]
+        call_keys = [a for a, c in targets.classes.items() if c & CALL_CLASS]
+        ret_table, call_table = build_table(ret_keys), build_table(call_keys)
+        out = self.out
+        out += [
+            "\t.text",
+            "__bincfi_seg:",
+            f"\t.set __bincfi_base, __bincfi_seg-{self.layout.code:#x}",
+            f"\t.set __bincfi_ret_shift, {ret_table.shift}",
+            f"\t.set __bincfi_ret_mask, {ret_table.mask}",
+            f"\t.set __bincfi_call_shift, {call_table.shift}",
+            f"\t.set __bincfi_call_mask, {call_table.mask}",
+        ]
+        self._header(ret_table, call_table)
+        out.append(importlib.resources.files("bincfi.runtime").joinpath("lookup.s").read_text())
+        out.append(".Lbincfi_bad_direct:\n\tud2")
+        self._translation()
+        self._table("__bincfi_mtt_ret", ret_table)
+        self._table("__bincfi_mtt_call", call_table)
+        out += [
+            "\t.balign 16",
+            "__bincfi_end:",
+            "\t.set __bincfi_span, __bincfi_end-__bincfi_base",
+            '\t.section .bincfi.map,"",@progbits',
+        ]
+        out += [f"\t.long {i.addr:#x}, {_label(i.addr)}-__bincfi_base" for i in self.dis.insns]
+        out.append("")
+        return EmittedModule("\n".join(out), self.layout, ret_table, call_table, self.stats)
+
+
+def emit_module(
+    analysis: Analysis, layout: Layout | None = None, annotate: bool = False, keep_original: bool = False
+) -> EmittedModule:
+    return Emitter(analysis, layout or plan_layout(analysis), annotate, keep_original).emit()

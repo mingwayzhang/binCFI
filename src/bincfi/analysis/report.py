@@ -30,6 +30,7 @@ def to_json(a: Analysis) -> dict[str, Any]:
         "targets": {c.name: _hex(t.of_class(c)) for c in TargetClass},
         "misaligned_targets": {f"{addr:#x}": str(c) for addr, c in sorted(t.misaligned.items())},
         "branches": {k.value: _hex(addr for addr, kind in a.branches.items() if kind is k) for k in BranchKind},
+        "kcfi_checks": _hex(a.kcfi_checks),
         "jump_tables": [
             {
                 "site": f"{jt.site:#x}",
@@ -57,6 +58,8 @@ def summary(a: Analysis) -> str:
         f"  jump tables   {len(a.jump_tables)} ({bounded} with a bound check)",
         "  branch sites  " + "  ".join(f"{k.value} {kinds.get(k.value, 0)}" for k in BranchKind),
     ]
+    if a.kcfi_checks:
+        lines.append(f"  kCFI          {len(a.kcfi_checks)} type-check sites: built with -fsanitize=kcfi, not supported")
     if t.misaligned:
         lines.append(f"  misaligned    {len(t.misaligned)} candidate targets are not instruction boundaries")
     return "\n".join(lines)

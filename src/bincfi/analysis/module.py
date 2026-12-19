@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 from bincfi.analysis.eh import EhInfo
 from bincfi.analysis.jumptables import JumpTable, find_jump_tables
+from bincfi.analysis.kcfi import find_kcfi_checks
 from bincfi.analysis.targets import (
     BranchKind,
     Targets,
@@ -30,6 +31,7 @@ class Analysis:
     branches: dict[int, BranchKind]
     jump_tables: list[JumpTable]
     seconds: float
+    kcfi_checks: list[int]  # clang kCFI check sites; such binaries are not supported
 
 
 def _first_at_or_after(dis: Disassembly, addr: int) -> int:
@@ -38,16 +40,23 @@ def _first_at_or_after(dis: Disassembly, addr: int) -> int:
     return bisect.bisect_left(dis._addrs, addr)
 
 
-def strong_anchors(image: ElfImage, eh: EhInfo) -> set[int]:
-    """Addresses known to start an instruction."""
-    out = set(eh.function_starts) | {s.value for s in image.exported_functions}
-    out |= set(image.init_array) | set(image.fini_array) | set(image.preinit_array)
+def entry_points(image: ElfImage) -> set[int]:
+    """Code that the kernel or the dynamic loader enters directly: the entry point, DT_INIT,
+    DT_FINI and the init/fini arrays. They are code-pointer constants (CK) whether or not
+    they also start an .eh_frame range."""
+    out = set(image.init_array) | set(image.fini_array) | set(image.preinit_array)
     if image.entry:
         out.add(image.entry)
     for tag in ("DT_INIT", "DT_FINI"):
         v = image.dynamic_value(tag)
         if v:
             out.add(v)
+    return {a for a in out if image.in_code(a)}
+
+
+def strong_anchors(image: ElfImage, eh: EhInfo) -> set[int]:
+    """Addresses known to start an instruction."""
+    out = set(eh.function_starts) | {s.value for s in image.exported_functions} | entry_points(image)
     return {a for a in out if image.in_code(a)}
 
 
@@ -61,7 +70,7 @@ def analyze(image: ElfImage) -> Analysis:
     targets = Targets()
     targets.add(dis, (s.value for s in image.exported_functions if image.in_code(s.value)), TargetClass.ES)
     targets.add(dis, eh.landing_pads, TargetClass.EH)
-    ck = reloc_ptrs | anchors - set(eh.function_starts)  # entry, init/fini, DT_INIT/FINI
+    ck = reloc_ptrs | entry_points(image)
     if not image.is_position_independent:
         ck |= scanned_code_pointers(image, dis)
     targets.add(dis, ck, TargetClass.CK)
@@ -99,4 +108,5 @@ def analyze(image: ElfImage) -> Analysis:
 
     calls = (i for i in dis if i.flow is Flow.CALL and i.addr in reachable)
     targets.add(dis, (i.end for i in calls), TargetClass.RA)
-    return Analysis(image, eh, dis, reachable, targets, branches, tables, time.monotonic() - t0)
+    kcfi = find_kcfi_checks(dis, reachable)
+    return Analysis(image, eh, dis, reachable, targets, branches, tables, time.monotonic() - t0, kcfi)

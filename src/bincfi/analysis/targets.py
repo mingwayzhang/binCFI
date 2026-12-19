@@ -85,7 +85,15 @@ class Targets:
 def relocation_code_pointers(image: ElfImage) -> set[int]:
     """Code addresses that relocations store into memory."""
     out = set()
+    lazy = not image.bind_now
     for r in image.relocations:
+        if lazy and r.type == C.R_X86_64_JUMP_SLOT:
+            # Lazy binding: until the first call resolves it, the GOT slot holds (relocated by
+            # the load base) the address of the PLT entry's `push n; jmp PLT0` tail, and the
+            # PLT jump goes there.
+            initial = image.read_u64(r.offset)
+            if image.in_code(initial):
+                out.add(initial)
         if r.type in C.LOCAL_ADDRESS_RELOCS:
             value = r.addend
         elif r.type in GOT_RELOCS and r.symbol is not None and r.symbol.defined and r.symbol.value:

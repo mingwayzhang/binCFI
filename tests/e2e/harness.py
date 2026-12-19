@@ -25,10 +25,15 @@ def run_program(
     cwd: str | os.PathLike | None = None,
     env: dict[str, str] | None = None,
     timeout: float = 60,
+    executable: str | os.PathLike | None = None,
 ) -> RunResult:
-    """Run a program to completion, capturing its output. Raises on timeout."""
+    """Run a program to completion, capturing its output. Raises on timeout.
+
+    With `executable`, that file is run with `argv` unchanged (so argv[0] can name another
+    file, as `exec -a` does)."""
     proc = subprocess.run(
         [str(a) for a in argv],
+        executable=executable,
         cwd=cwd,
         env=env,
         stdin=subprocess.DEVNULL,
@@ -79,16 +84,21 @@ def compare_programs(
     env: dict[str, str] | None = None,
     watched_files: list[Path] | None = None,
     timeout: float = 60,
+    same_argv0: bool = False,
 ) -> list[str]:
     """Run `original` and `candidate` and report any behavioural difference.
 
     `watched_files` (for example the original binary and its libraries) are hashed before and
-    after; any change is reported as a problem.
+    after; any change is reported as a problem. With `same_argv0`, the candidate runs with
+    the original's argv[0], for programs that print their own name.
     """
     watched = watched_files or []
     before = hash_files(watched)
     expected = run_program(original, cwd=cwd, env=env, timeout=timeout)
-    actual = run_program(candidate, cwd=cwd, env=env, timeout=timeout)
+    if same_argv0:
+        actual = run_program([original[0], *candidate[1:]], cwd=cwd, env=env, timeout=timeout, executable=candidate[0])
+    else:
+        actual = run_program(candidate, cwd=cwd, env=env, timeout=timeout)
     problems = describe_differences(expected, actual)
     after = hash_files(watched)
     for path, digest in before.items():
