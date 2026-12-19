@@ -30,6 +30,9 @@ MAX_STEPS = 4000  # total backward steps per jump site
 CONST_SEARCH = 2000  # backward steps when looking up a register's constant value long-range
 MAX_ENTRIES = 4096
 MAX_BLOCKS = 256  # entries for the CE2 + s*Ind form
+# Instructions that do not write the flags, which may separate a bound check from its jcc.
+FLAG_NEUTRAL = frozenset({"mov", "movzx", "movsx", "movsxd", "movabs", "lea", "nop", "endbr64"})
+FLAG_NEUTRAL_GAP = 4
 BOUND_SEARCH = 16  # instructions to keep walking back for a bound once a form resolves
 
 CALLER_SAVED = frozenset({"rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11"})
@@ -246,12 +249,22 @@ class _State:
     pending: Form | None = None  # resolved; still looking for its cmp/ja bound
     search_left: int = 0
     sext: frozenset[str] = frozenset()  # registers sign-extended from 32 bits further on (cdqe)
+    # cmp/ja checks further on of a register not (yet) known to hold the index, as
+    # (register, bound): `mov %ebx,%r8d; cmp $16,%ebx; ja; ... (%rdx,%r8,4)` bounds the index
+    # once the walk reaches the copy that links the two.
+    candidates: frozenset[tuple[str, int]] = frozenset()
 
 
 @dataclass
 class Walker:
     image: ElfImage
     dis: Disassembly
+    # Where callers the walk cannot see come in (direct call targets, exported and
+    # address-taken code): a path back ends there. Following only the direct jumps into such
+    # an entry would take a tail caller's check for the function's own (std::format's
+    # _M_visit: one tail caller checks %dl < 9, the others call it with any of 21 values).
+    # Cold parts are entered by jumps only, so the walk still crosses into the hot part.
+    entries: frozenset[int] = frozenset()
     preds: dict[int, list[int]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -262,6 +275,8 @@ class Walker:
     def _predecessors(self, pos: int) -> list[int]:
         insns = self.dis.insns
         here = insns[pos]
+        if here.addr in self.entries:
+            return []
         out = list(self.preds.get(here.addr, ()))
         if pos > 0:
             prev = insns[pos - 1]
@@ -287,19 +302,39 @@ class Walker:
         s = next(iter(a.terms))[1] if a.terms else 0
         return Form(e.const, a.const, s, e.mem.size, e.mem.signed, bool(a.terms), st.bound)
 
-    def _bound_at(self, jcc: Insn, pos: int, st: _State) -> int | None:
+    def _bound_check(self, jcc: Insn, pos: int) -> tuple[str, int] | None:
+        """(operand, number of valid index values) for a `cmp $n, op` / unsigned jcc pair.
+        Instructions that leave the flags alone may sit in between (`cmp $15,%cl; movzbl
+        %cl,%r10d; lea stubs(%rip),%r11; ja`), if none of them writes the operand."""
         if jcc.mnemonic not in ("ja", "jae", "jbe", "jb") or pos == 0:
             return None
-        cmp = self.dis.insns[pos - 1]
-        if cmp.mnemonic != "cmp" or cmp.end != jcc.addr or not cmp.imms:
+        k, between = pos - 1, []
+        while k > 0 and len(between) < FLAG_NEUTRAL_GAP and self.dis.insns[k].mnemonic in FLAG_NEUTRAL:
+            between.append(self.dis.insns[k])
+            k -= 1
+        cmp = self.dis.insns[k]
+        chain = [cmp, *reversed(between), jcc]
+        if any(x.end != y.addr for x, y in zip(chain, chain[1:])):
+            return None
+        if cmp.mnemonic != "cmp" or not cmp.imms:
             return None
         first = _operands(cmp)[0]
-        if reg64(first) not in st.aliases and first not in st.aliases:
+        if any(reg64(_dest(x)) == reg64(first) for x in between):
             return None
         n = cmp.imms[0]
         if not 0 <= n < MAX_ENTRIES:
             return None
-        return n + 1 if jcc.mnemonic in ("ja", "jbe") else n
+        return first, (n + 1 if jcc.mnemonic in ("ja", "jbe") else n)
+
+    def _apply_bound_check(self, jcc: Insn, pos: int, st: _State) -> None:
+        check = self._bound_check(jcc, pos)
+        if check is None:
+            return
+        op, n = check
+        if reg64(op) in st.aliases or op in st.aliases:
+            st.bound = n
+        elif reg64(op) in _GPR:
+            st.candidates = st.candidates | {(reg64(op), n)}
 
     @staticmethod
     def _freeze_index(value: Lin, at: int, unknowns: frozenset[str], aliases: frozenset[str]):
@@ -319,22 +354,44 @@ class Walker:
         """Move `st` from after `insn` to before it. `aliases` tracks the registers or memory
         operands that hold the index value at the current point, for the bound check."""
         expr, unknowns, aliases, sext = st.expr, st.unknowns, st.aliases, st.sext
+        bound, candidates = st.bound, st.candidates
         live = expr.all_vars()
         for r in _implicit_writes(insn):
             aliases -= {r}
             sext -= {r}
+            candidates = frozenset(c for c in candidates if c[0] != r)
             if r in live:
                 tok = f"?{r}@{insn.addr:x}"
                 expr = expr.subst(r, Lin.var(tok))
                 if expr is None:
                     return None
                 unknowns |= {tok}
+        if expr.mem is not None and insn.mnemonic == "mov" and insn.mem is not None and expr.mem.size == 8:
+            # A spill: the value loaded further on from a stack slot (`mov -0x80(%rbp),%rsi`
+            # before the jump) was stored here (`mov %rax,-0x80(%rbp)` after the table load).
+            # Spill slots are not aliased, so the last store on the path is the value.
+            ops = _operands(insn)
+            if len(ops) == 2 and "[" in ops[0] and ops[1] in insn.reg_ops and insn.mem.size == 8:
+                addr, src = _mem_lin(insn), reg64(ops[1])
+                if addr is not None and addr == expr.mem.addr and addr.vars() <= {"rsp", "rbp"} and src in _GPR:
+                    expr = Lin(expr.const, expr.terms, None).plus(Lin.var(src))
+                    if expr is None:
+                        return None
         d = _dest(insn)
         if d is not None:
             ops = _operands(insn)
             src = ops[1] if len(ops) > 1 else None
             src_reg = reg64(src) if src in insn.reg_ops else None
             is_copy = insn.mnemonic in ("mov", "movzx", "movsxd", "movsx") and src is not None
+            if candidates and is_copy and src_reg is not None and bound is None:
+                # A copy between the index and a register checked further on: the check
+                # bounds the index (neither was written in between, or it would have left
+                # `aliases` / `candidates`).
+                for reg, n in candidates:
+                    if (d in aliases and src_reg == reg) or (d == reg and src_reg in aliases):
+                        bound = n
+            checked_here = candidates  # checks of d further on, before this write to d
+            candidates = frozenset(c for c in candidates if c[0] != d)
             if d in aliases:
                 aliases -= {d}
                 if is_copy:
@@ -343,7 +400,20 @@ class Walker:
             sext -= {d}
             if d in live:
                 value = _dest_value(insn, d)
-                if value is None:
+                coeff = dict(expr.terms).get(d)
+                if expr.mem is None and coeff not in (None, 1, -1) and (value is None or value.mem is not None):
+                    # code base + scale * d with d loaded from memory or computed in a way
+                    # we do not model: a jump into code at a fixed stride (libffi's
+                    # return-type dispatch: `lea stubs(%rip),%r11; ...; lea (%r11,%r10,8)`),
+                    # and d is its index from here on. A check of d further on bounds it.
+                    tok = f"?idx@{insn.addr:x}"
+                    value = Lin.var(tok)
+                    unknowns |= {tok}
+                    if bound is None:
+                        bound = next((n for reg, n in checked_here if reg == d), None)
+                    if src is not None and insn.mnemonic in ("movzx", "movsx", "mov"):
+                        aliases |= {src_reg or src}
+                elif value is None:
                     # Not modelled (movzx from memory, and, ...): from here on, an unknown.
                     tok = f"?{d}@{insn.addr:x}"
                     value = Lin.var(tok)
@@ -365,7 +435,7 @@ class Walker:
             # A scaled register in a load address is the index (also when the scaling was
             # done by an earlier `lea rdx, [rax*4]`): make it an unknown here.
             expr, unknowns, aliases = self._freeze_index(expr, insn.addr, unknowns, aliases)
-        return _State(st.pos, expr, st.depth + 1, unknowns, aliases, st.bound, st.pending, st.search_left, sext)
+        return _State(st.pos, expr, st.depth + 1, unknowns, aliases, bound, st.pending, st.search_left, sext, candidates)
 
     def _const_reg(self, pos: int, reg: str) -> int | None:
         """The constant that `reg` holds just before instruction `pos`, looked up far back
@@ -460,11 +530,11 @@ class Walker:
                 if nxt is None:
                     continue
                 if nxt.bound is None and insn.flow is Flow.JCC:
-                    nxt.bound = self._bound_at(insn, p, nxt)
+                    self._apply_bound_check(insn, p, nxt)
                 nxt.pos = p
                 if nxt.pending is not None:
                     nxt.search_left -= 1
-                key = (p, nxt.expr, nxt.bound, nxt.pending, nxt.aliases, nxt.sext)
+                key = (p, nxt.expr, nxt.bound, nxt.pending, nxt.aliases, nxt.sext, nxt.candidates)
                 if key in seen:
                     continue
                 seen.add(key)
@@ -552,8 +622,10 @@ def _read(image: ElfImage, addr: int, size: int, signed: bool) -> int | None:
     return raw & MASK
 
 
-def find_jump_tables(image: ElfImage, dis: Disassembly, sites: list[Insn]) -> list[JumpTable]:
-    walker = Walker(image, dis)
+def find_jump_tables(
+    image: ElfImage, dis: Disassembly, sites: list[Insn], entries: frozenset[int] = frozenset()
+) -> list[JumpTable]:
+    walker = Walker(image, dis, entries)
     refs = referenced_addresses(image, dis)
     # A table lies in a section. A load through a pointer register whose origin the walk
     # cannot see (`mov 0x18(%rbx),%rax` with %rbx a FILE *) otherwise looks like a table at

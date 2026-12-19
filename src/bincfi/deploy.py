@@ -1,13 +1,16 @@
-"""Deployment: the system-wide instrumented loader, and checking a program against the store
-(docs/design.md, "Deployment").
+"""Deployment: the system-wide instrumented loader, checking a program against the store,
+and filling the store ahead of time (docs/design.md, "Deployment").
 """
 
 from __future__ import annotations
 
+import glob
 import os
 import re
 import subprocess
 import tempfile
+import time
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -38,9 +41,14 @@ def install_loader(dest: Path = LOADER, source: Path = SYSTEM_LOADER, **rewrite_
 
 def dependencies(program: Path, loader: Path = SYSTEM_LOADER) -> list[tuple[str, Path | None]]:
     """The modules the loader would load for `program`, as (name, resolved path or None if not
-    found), from `ld.so --list` (it maps them without running any of their code). The vDSO
-    and the loader itself are left out."""
-    out = subprocess.run([str(loader), "--list", str(program)], capture_output=True, text=True, timeout=60)
+    found), from the loader's trace mode, as ldd does (it maps them without running any of
+    their code; unlike `ld.so --list` it reports a missing library instead of failing). The
+    loader is run directly, never the program's own interpreter. LD_LIBRARY_PATH and
+    LD_PRELOAD count, as they will when the program runs. The vDSO and the loader itself are
+    left out."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("BINCFI_")}
+    env["LD_TRACE_LOADED_OBJECTS"] = "1"
+    out = subprocess.run([str(loader), str(program)], capture_output=True, text=True, timeout=60, env=env)
     deps = []
     for line in out.stdout.splitlines():
         line = line.strip()
@@ -73,3 +81,180 @@ def audit(program: Path, root: Path) -> list[AuditEntry]:
         hit = store.lookup(root, path)
         entries.append(AuditEntry(name, path, "instrumented" if hit else "missing", hit))
     return entries
+
+
+# -- prewarm -------------------------------------------------------------------------------
+
+# Where this system keeps libraries that are loaded by name (Ubuntu x86-64, multiarch).
+LIBRARY_DIRS = (Path("/lib/x86_64-linux-gnu"), Path("/usr/lib/x86_64-linux-gnu"), Path("/lib64"), Path("/usr/lib64"))
+NSSWITCH = Path("/etc/nsswitch.conf")
+# NSS services implemented inside libc since glibc 2.34: no module is loaded for them.
+BUILTIN_NSS = frozenset({"files", "dns"})
+# Estimated peak memory of one rewrite (python3.12, 776k instructions: 0.8 GB).
+REWRITE_MEMORY = 1536 << 20
+
+
+def find_library(name: str, dirs: Iterable[Path] = LIBRARY_DIRS) -> Path | None:
+    for d in dirs:
+        if (d / name).is_file():
+            return d / name
+    return None
+
+
+def default_manifest(nsswitch: Path = NSSWITCH, dirs: Iterable[Path] = LIBRARY_DIRS) -> list[Path]:
+    """Modules glibc loads with dlopen on this system, which no dependency list shows: the
+    NSS modules /etc/nsswitch.conf names (other than the services built into libc), and
+    libgcc_s, which libc loads for pthread_cancel, pthread_exit and backtrace."""
+    names = {"libgcc_s.so.1"}
+    try:
+        text = nsswitch.read_text()
+    except OSError:
+        text = ""
+    for line in text.splitlines():
+        line = line.split("#", 1)[0]
+        if ":" not in line:
+            continue
+        sources = re.sub(r"\[[^\]]*\]", " ", line.split(":", 1)[1])  # drop [NOTFOUND=return]
+        names.update(f"libnss_{s}.so.2" for s in sources.split() if s not in BUILTIN_NSS)
+    dirs = list(dirs)
+    return sorted({p for n in names if (p := find_library(n, dirs)) is not None})
+
+
+def builtin_manifests() -> dict[str, str]:
+    """Manifests shipped with binCFI (src/bincfi/manifests/NAME.txt): name -> text."""
+    import importlib.resources
+
+    d = importlib.resources.files("bincfi") / "manifests"
+    return {f.name.removesuffix(".txt"): f.read_text() for f in d.iterdir() if f.name.endswith(".txt")}
+
+
+def read_manifest(spec: str | Path) -> list[Path]:
+    """A dlopen manifest, from a file or by the name of a built-in one (`perl`, `python3`,
+    `binutils`, `gconv`): one module per line, a path or a glob pattern (`**` recurses); `#` starts a
+    comment. In a file of your own, a line that matches nothing is an error; in a built-in
+    manifest it only means the software is not installed."""
+    path = Path(spec)
+    if path.is_file():
+        text, strict = path.read_text(), True
+    elif (builtin := builtin_manifests().get(str(spec))) is not None:
+        text, strict = builtin, False
+    else:
+        names = ", ".join(sorted(builtin_manifests()))
+        raise ValueError(f"{spec}: no such manifest file or built-in manifest ({names})")
+    out: list[Path] = []
+    for n, line in enumerate(text.splitlines(), 1):
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        matches = sorted(glob.glob(line, recursive=True)) if glob.has_magic(line) else [line]
+        if not matches and strict:
+            raise ValueError(f"{spec}:{n}: {line}: matches nothing")
+        out += [Path(m) for m in matches if Path(m).is_file()]
+    return out
+
+
+def default_jobs() -> int:
+    """Rewrites to run at once: half the cores, as many as memory allows, at most 8."""
+    cores = os.cpu_count() or 1
+    try:
+        meminfo = Path("/proc/meminfo").read_text()
+        avail = int(re.search(r"^MemAvailable:\s+(\d+) kB", meminfo, re.M).group(1)) << 10
+    except (OSError, AttributeError):
+        avail = REWRITE_MEMORY
+    return max(1, min(cores // 2, avail // REWRITE_MEMORY, 8))
+
+
+@dataclass
+class PrewarmEntry:
+    name: str
+    path: Path | None
+    status: str  # "rewritten", "cached", "failed", "no build-id", "not found"
+    store_path: Path | None = None
+    seconds: float = 0.0
+    error: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.status in ("rewritten", "cached")
+
+
+def prewarm_modules(programs: Iterable[Path], manifest: Iterable[Path] = ()) -> list[tuple[str, Path | None]]:
+    """The programs, the modules each needs (`ld.so --list`), the manifest's modules and
+    theirs: (name, path or None if not found), without repeats."""
+    out: dict[str, tuple[str, Path | None]] = {}
+    for top in [*programs, *manifest]:
+        top = Path(top)
+        for name, path in [(top.name, top if top.exists() else None), *(dependencies(top) if top.exists() else [])]:
+            key = os.path.realpath(path) if path is not None else f"?{name}"
+            out.setdefault(key, (name, path))
+    return list(out.values())
+
+
+def _put(root: Path, path: Path, options: dict) -> tuple[Path | None, float, str]:
+    t0 = time.monotonic()
+    try:
+        return store.put(root, path, **options), time.monotonic() - t0, ""
+    except Exception as exc:  # reported per module; one failure must not stop the rest
+        return None, time.monotonic() - t0, str(exc) or type(exc).__name__
+
+
+def prewarm(
+    programs: Iterable[Path],
+    root: Path,
+    manifest: Iterable[Path] = (),
+    jobs: int | None = None,
+    force: bool = False,
+    progress: Callable[[PrewarmEntry], None] | None = None,
+    **rewrite_options,
+) -> list[PrewarmEntry]:
+    """Rewrite into the store every module the programs and the manifest need that it does
+    not have yet (all of them with `force`), `jobs` at a time in separate processes, largest
+    first. Modules with the same build-id are rewritten once."""
+    entries: list[PrewarmEntry] = []
+    pending: dict[str, list[PrewarmEntry]] = {}
+    for name, path in prewarm_modules(programs, manifest):
+        if path is None:
+            entries.append(PrewarmEntry(name, None, "not found"))
+            continue
+        try:
+            bid = ElfImage.from_path(path).build_id
+        except Exception as exc:
+            entries.append(PrewarmEntry(name, path, "failed", error=str(exc)))
+            continue
+        if not bid:
+            entries.append(PrewarmEntry(name, path, "no build-id"))
+            continue
+        hit = None if force else store.lookup(root, path)
+        if hit is not None:
+            entries.append(PrewarmEntry(name, path, "cached", hit))
+            continue
+        entry = PrewarmEntry(name, path, "rewritten")
+        entries.append(entry)
+        pending.setdefault(bid, []).append(entry)
+    for e in entries:
+        if progress and e.status != "rewritten":
+            progress(e)
+
+    def finish(group: list[PrewarmEntry], result: tuple[Path | None, float, str]) -> None:
+        dst, seconds, error = result
+        for e in group:
+            e.store_path, e.seconds, e.error = dst, seconds, error
+            if dst is None:
+                e.status = "failed"
+            if progress:
+                progress(e)
+
+    work = sorted(pending.values(), key=lambda g: -g[0].path.stat().st_size)
+    jobs = jobs or default_jobs()
+    if jobs == 1 or len(work) <= 1:
+        for group in work:
+            finish(group, _put(root, group[0].path, rewrite_options))
+    elif work:
+        from concurrent.futures import ProcessPoolExecutor, as_completed
+
+        with ProcessPoolExecutor(min(jobs, len(work))) as pool:
+            futures = {pool.submit(_put, root, g[0].path, rewrite_options): g for g in work}
+            for f in as_completed(futures):
+                finish(futures[f], f.result())
+    return entries
+

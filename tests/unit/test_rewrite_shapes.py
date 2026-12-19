@@ -261,6 +261,28 @@ var:  .long 0
 
 
 @pytest.mark.parametrize("kind", KINDS)
+def test_tls_general_dynamic_call_padding(assemble, tmp_path, kind):
+    # The TLS general-dynamic sequence keeps `data16 data16 rex.W` in front of
+    # `call __tls_get_addr` for the linker's relaxation (libstdc++ has it). With REX.W the
+    # operand-size prefix does not truncate the target, so it is an ordinary call.
+    body = r"""
+    .globl _start
+_start:
+    .byte 0x66, 0x66, 0x48
+    call f
+    cmp $7, %eax
+    jne 9f
+    SAY ok
+    EXIT 0
+9:  EXIT 3
+f:  mov $7, %eax
+    ret
+"""
+    r = check_same(assemble, tmp_path, body, kind)
+    assert r.stats.kinds["call"] == 1
+
+
+@pytest.mark.parametrize("kind", KINDS)
 def test_violation_ret_into_function_body(assemble, tmp_path, kind):
     # `victim` overwrites its return address with an address inside `body`, computed so it
     # is not a code-pointer constant (`lea inside(%rip)` would make it one, and the policy

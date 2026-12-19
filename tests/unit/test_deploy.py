@@ -191,3 +191,93 @@ def test_sites_and_override_commands(built, tmp_path, capsys):
     out = tmp_path / "tail.cfi"
     assert main(["rewrite", str(prog), "-o", str(out), "--keep-interp", "--relax", hex(site), "-q"]) == 0
     assert RewrittenModule.from_path(out).site(site).relaxed
+
+
+# -- prewarm -----------------------------------------------------------------------------
+
+
+def test_default_manifest_reads_nsswitch(tmp_path):
+    from bincfi import deploy
+
+    libs = tmp_path / "lib"
+    libs.mkdir()
+    for name in ("libgcc_s.so.1", "libnss_systemd.so.2", "libnss_ldap.so.2", "libnss_files.so.2"):
+        (libs / name).write_bytes(b"")
+    conf = tmp_path / "nsswitch.conf"
+    conf.write_text(
+        "# comment: passwd: nis\n"
+        "passwd:   files systemd\n"
+        "hosts:    files [NOTFOUND=return] dns ldap mdns4_minimal\n"
+        "netgroup: nis\n"
+    )
+    got = deploy.default_manifest(conf, [libs])
+    # files and dns are inside libc; nis and mdns4_minimal are not installed here.
+    assert got == [libs / "libgcc_s.so.1", libs / "libnss_ldap.so.2", libs / "libnss_systemd.so.2"]
+
+
+def test_read_manifest(tmp_path):
+    from bincfi import deploy
+
+    (tmp_path / "a" / "b").mkdir(parents=True)
+    for p in ("a/x.so", "a/b/y.so", "a/b/z.txt", "single.so"):
+        (tmp_path / p).write_bytes(b"")
+    m = tmp_path / "manifest"
+    m.write_text(f"# modules\n{tmp_path}/a/**/*.so\n\n{tmp_path}/single.so  # one more\n")
+    assert deploy.read_manifest(m) == [tmp_path / "a/b/y.so", tmp_path / "a/x.so", tmp_path / "single.so"]
+    m.write_text(f"{tmp_path}/nothing/*.so\n")
+    with pytest.raises(ValueError, match="matches nothing"):
+        deploy.read_manifest(m)
+    assert set(deploy.builtin_manifests()) >= {"perl", "python3", "binutils", "gconv"}
+    assert all(p.suffix == ".so" for p in deploy.read_manifest("gconv"))
+    with pytest.raises(ValueError, match="built-in manifest"):
+        deploy.read_manifest("no-such-manifest")
+
+
+@pytest.fixture
+def prog_with_lib(built, tmp_path) -> dict[str, Path]:
+    """A program that needs lib.so (through RUNPATH) and one whose library is gone."""
+    d = tmp_path / "bin"
+    d.mkdir()
+    shutil.copy(built["lib"], d / "lib.so")
+    shutil.copy(built["lib"], d / "libgone.so")
+    (d / "main.c").write_text('#include <stdio.h>\nint plain(void);\nint main(void) { printf("%d\\n", plain()); }\n')
+    for exe, lib in (("uses_lib", "lib.so"), ("uses_gone", "libgone.so")):
+        subprocess.run(["gcc", "-O2", "-o", d / exe, d / "main.c", f"-L{d}", f"-l:{lib}", f"-Wl,-rpath,{d}"], check=True)
+    (d / "libgone.so").unlink()
+    return {"uses_lib": d / "uses_lib", "lib": d / "lib.so", "uses_gone": d / "uses_gone"}
+
+
+def test_prewarm(prog_with_lib, cfi_runtime, tmp_path):
+    from bincfi import deploy
+
+    root = tmp_path / "store"
+    libc = Path("/lib/x86_64-linux-gnu/libc.so.6")
+    seeded = store.path_for(root, ElfImage.from_path(libc).build_id)  # spare the test a libc rewrite
+    seeded.parent.mkdir(parents=True)
+    shutil.copy(cfi_runtime.put(libc), seeded)
+    seen = []
+    entries = deploy.prewarm([prog_with_lib["uses_lib"]], root, jobs=2, progress=seen.append)
+    status = {e.name: e.status for e in entries}
+    assert status == {"uses_lib": "rewritten", "lib.so": "rewritten", "libc.so.6": "cached"}, entries
+    assert sorted(e.name for e in seen) == sorted(status)
+    assert all(e.store_path == store.lookup(root, e.path) for e in entries)
+    # Everything is in the store now: the program runs whole-process in deny mode.
+    r = cfi_runtime.run([prog_with_lib["uses_lib"]], env=cfi_runtime.env(BINCFI_STORE=str(root), BINCFI_UNINSTRUMENTED="deny"))
+    assert (r.returncode, r.stdout, r.stderr) == (0, b"2\n", b""), r
+    assert {e.status for e in deploy.prewarm([prog_with_lib["uses_lib"]], root)} == {"cached"}
+    gone = deploy.prewarm([prog_with_lib["uses_gone"]], root, jobs=1)
+    assert {e.name: e.status for e in gone}["libgone.so"] == "not found"
+
+
+def test_prewarm_command(prog_with_lib, cfi_runtime, tmp_path, capsys):
+    root = tmp_path / "store"
+    shutil.copytree(cfi_runtime.store, root)  # libc
+    argv = ["prewarm", str(prog_with_lib["uses_lib"]), "--store", str(root), "--no-default-manifest", "-j", "1"]
+    assert main(argv) == 0
+    out = capsys.readouterr().out
+    assert "rewritten" in out and "3 modules: 2 rewritten, 1 cached" in out
+    assert main(argv + ["-q"]) == 0
+    assert capsys.readouterr().out.startswith("3 modules: 3 cached")
+    assert main(["prewarm", str(prog_with_lib["uses_gone"]), "--store", str(root), "--no-default-manifest"]) == 1
+    assert "not found   libgone.so" in capsys.readouterr().out
+    assert main(["prewarm", str(prog_with_lib["uses_lib"]), "--store", str(root), "--manifest", "nope"]) == 2

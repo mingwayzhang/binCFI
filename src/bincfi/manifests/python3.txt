@@ -1,0 +1,3 @@
+# Python's extension modules, loaded with dlopen on import (Ubuntu 24.04 layout).
+/usr/lib/python3*/lib-dynload/*.so
+/usr/lib/python3/dist-packages/**/*.so

@@ -11,8 +11,9 @@
    rewritten version (`bincfi rewrite orig/src/X -o cfi/src/X`; the originals are only read).
    With --loader bincfi (the default), every process is protected whole: the system loader
    is rewritten into WORKDIR/ld.so.cfi, the programs' PT_INTERP names it (through a short
-   private symlink, standing in for /lib64/ld-bincfi64.so.2), and libc and libstdbuf.so
-   are rewritten into WORKDIR/store. Modules that were loaded uninstrumented are logged to
+   private symlink, standing in for /lib64/ld-bincfi64.so.2), and `bincfi prewarm` puts
+   every library they need, libstdbuf.so and the modules glibc loads with dlopen (NSS,
+   libgcc_s) into WORKDIR/store. Modules that were loaded uninstrumented anyway are logged to
    WORKDIR/bincfi.log and listed at the end. With --loader system the programs keep the
    system loader and original libraries (M2).
 4. Runs `make check` in both trees and compares the per-test results (the .trs files of
@@ -124,7 +125,7 @@ def make_cfi_tree(workdir: Path, orig: Path, original_code: str, interp: str | N
 def make_runtime(workdir: Path, orig: Path, original_code: str) -> tuple[Path, Path]:
     """The instrumented loader and a fresh store with every library the programs load."""
     sys.path.insert(0, str(REPO / "src"))
-    from bincfi import deploy, store
+    from bincfi import deploy
     from bincfi.rewrite.rewriter import rewrite
 
     loader = workdir / "ld.so.cfi"
@@ -132,11 +133,11 @@ def make_runtime(workdir: Path, orig: Path, original_code: str) -> tuple[Path, P
     rewrite(deploy.SYSTEM_LOADER, loader, original_code=original_code)
     root = workdir / "store"
     shutil.rmtree(root, ignore_errors=True)
-    libs = {path for p in programs(orig / "src") for _, path in deploy.dependencies(p) if path is not None}
-    libs |= set((orig / "src").glob("*.so"))
-    for lib in sorted(libs):
-        log(f"rewriting {lib} into the store")
-        store.put(root, lib, original_code=original_code)
+    libs = sorted({path for p in programs(orig / "src") for _, path in deploy.dependencies(p) if path is not None})
+    extra = sorted((orig / "src").glob("*.so")) + deploy.default_manifest()
+    log(f"prewarming the store: {len(libs)} libraries, {len(extra)} preloaded or dlopen modules, and theirs")
+    for e in deploy.prewarm(libs + extra, root, original_code=original_code):
+        log(f"  {e.status:<11} {e.path or e.name} {e.error}".rstrip())
     return loader, root
 
 

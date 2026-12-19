@@ -34,7 +34,8 @@ tests/e2e/       harness.py (run original vs rewritten, hash originals) and end-
 tests/analysis/  ground-truth tests (corpus .gt builds, libc6-dbg, debuginfod symbols); helper in tests/groundtruth.py
 tests/security/  hijack tests: corrupted pointers must end in a CFI violation (within and across modules)
 tests/modcheck/  the instrumented loader: dlopen/dlclose, warn/quiet/deny, store checks, wrong loader, PT_INTERP
-scripts/         fetch_debuginfo.py; coreutils_check.py (coreutils `make check` on rewritten programs)
+tests/apps/      the functionality app suite (opt-in --apps): bash, perl, python3, vim, git, curl, openssl, ssh, poppler, binutils, and C++ programs (gdb, apt, groff, ICU, sgdisk)
+scripts/         fetch_debuginfo.py; coreutils_check.py (coreutils `make check` on rewritten programs); libstdcxx_check.py (libstdc++'s test suite, original vs whole-process)
 tests/corpus/    small feature programs (src/) and a Makefile building the gcc/clang x PIE/non-PIE x O0/O2 matrix
 docs/design.md   the approved design and milestone plan
 ```
@@ -55,6 +56,7 @@ docs/design.md   the approved design and milestone plan
 ```bash
 uv sync                          # install/refresh the virtualenv (.venv)
 uv run pytest                    # all tests (corpus tests skip until the corpus is built)
+uv run pytest --apps tests/apps  # opt-in app suite: real programs whole-process in deny mode (~1 min after a code change)
 make -C tests/corpus -j          # build the test corpus (needs gcc, g++, clang)
 make -C tests/corpus CONFIGS=gcc-pie-O2   # one configuration only
 uv run bincfi --help             # the CLI
@@ -65,9 +67,11 @@ uv run bincfi rewrite /lib64/ld-linux-x86-64.so.2 -o /tmp/ld.so.cfi   # the inst
 uv run bincfi store put /lib/x86_64-linux-gnu/libc.so.6 [--store DIR]   # rewritten copy into the store (default ~/.cache/bincfi/store)
 BINCFI_STORE=DIR /tmp/ld.so.cfi /usr/bin/ls      # whole process under binCFI (or: bincfi run --loader /tmp/ld.so.cfi ls)
 uv run bincfi audit /usr/bin/ls                  # which modules the store has
+uv run bincfi prewarm /usr/bin/perl --manifest perl [--store DIR] [-j N]   # rewrite everything a program loads (deps, NSS, libgcc_s, manifests) into the store
 uv run bincfi sites FILE [--all] [--site ADDR]   # a rewritten file's indirect-branch sites: label, policy, evidence, relaxed
 uv run bincfi override add|remove|list ORIGINAL [SITE...] [--reason TEXT]   # relax a mislabelled jump to CALL-then-RET (store copy patched by rename)
 uv run scripts/coreutils_check.py [--original-code keep] [--loader system]   # coreutils make check, whole-process by default; builds coreutils 9.4 under ~/.cache/bincfi
+uv run scripts/libstdcxx_check.py [--filter REGEX] [--libs-only]   # libstdc++'s test suite (GCC 13.3.0), each test original vs whole-process deny mode; ~10 min first run, ~3 min after
 uv run scripts/fetch_debuginfo.py $(dpkg -L coreutils | grep /usr/bin/)   # debug symbols for ground-truth tests
 ```
 

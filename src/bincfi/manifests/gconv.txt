@@ -1,0 +1,3 @@
+# glibc's iconv converters, loaded with dlopen by iconv_open for charsets libc does not
+# build in.
+/usr/lib/x86_64-linux-gnu/gconv/*.so

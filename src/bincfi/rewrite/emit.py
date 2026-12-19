@@ -251,14 +251,17 @@ class Emitter:
 
     def _direct(self, insn: Insn) -> None:
         # bnd and branch-hint prefixes are dropped. An operand-size prefix would truncate
-        # the target to 16 bits; no compiler emits that.
+        # the target to 16 bits (on AMD), unless REX.W follows: the TLS general-dynamic call
+        # `data16 data16 rex.W call __tls_get_addr@plt` keeps its padding for the linker's
+        # relaxation, and REX.W makes the operand size 64 bits on every implementation.
         raw = self.image.read(insn.addr, insn.size)
         k = 0
         while k < len(raw) and raw[k] in LEGACY_PREFIXES:
-            if raw[k] == 0x66:
-                self._unsupported(insn, "16-bit direct branch")
-                return
             k += 1
+        rex_w = k < len(raw) and raw[k] & 0xF8 == 0x48
+        if 0x66 in raw[:k] and not rex_w:
+            self._unsupported(insn, "16-bit direct branch")
+            return
         target = self._target(insn)
         mn = insn.mnemonic
         if insn.flow is Flow.CALL:

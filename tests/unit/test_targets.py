@@ -109,6 +109,182 @@ def test_index_normalised_before_the_load(assemble):
     assert set(jt.targets) == cases(a.image)
 
 
+@pytest.mark.parametrize(
+    "check, index",
+    [("cmp $3, %edi", "%r8"), ("cmp $3, %r8d", "%rdi")],
+    ids=["check-on-source", "check-on-copy"],
+)
+def test_bound_checked_on_a_copy_of_the_index(assemble, check, index):
+    # perl's sv_upgrade: `mov %ebx,%r8d; ...; cmp $0x10,%ebx; ja; ...; (%rdx,%r8,4)`. Walking
+    # back, the check comes before the copy that shows it is about the index.
+    src = (
+        "    .text\n"
+        + labels("case0", "case1", "case2", "case3")
+        + FUNC.format("f_switch")
+        + f"""
+    mov %edi, %r8d
+    {check}
+    ja .Ldef
+    lea .Ltab(%rip), %rdx
+    movslq (%rdx,{index},4), %rax
+    add %rdx, %rax
+    jmp *%rax
+.Ldef: xor %eax, %eax
+    ret
+"""
+        + CASES
+        + END
+        + REL_TABLE.format(".Ltab")
+    )
+    a = analyze(ElfImage.from_path(assemble(src)))
+    (jt,) = a.jump_tables
+    assert jt.form.bound == 4
+    assert set(jt.targets) == cases(a.image)
+
+
+@pytest.mark.parametrize(
+    "reach",
+    ["    mov $3, %edi\n    call visit\n", "    lea visit(%rip), %rax\n    mov $3, %edi\n    call *%rax\n"],
+    ids=["direct-call", "address-taken"],
+)
+def test_bound_not_borrowed_from_a_tail_caller(assemble, reach):
+    # std::format's _M_visit (gcc 13): a switch on a byte-sized enum has no check of its own.
+    # One caller checks a narrower range and tail-jumps in; others call it with any value, so
+    # the walk back must stop at the function's entry instead of taking the tail caller's check.
+    src = (
+        "    .text\n"
+        + labels("case0", "case1", "case2", "case3")
+        + "    .hidden visit\n"
+        + FUNC.format("narrow")
+        + """
+    cmp $1, %dil
+    ja .Lno
+    jmp visit
+.Lno: xor %eax, %eax
+    ret
+"""
+        + END
+        + FUNC.format("wide")
+        + reach
+        + "    ret\n"
+        + END
+        + FUNC.format("visit")
+        + """
+    lea .Ltab(%rip), %rcx
+    movzbl %dil, %edi
+    movslq (%rcx,%rdi,4), %rax
+    add %rcx, %rax
+    notrack jmp *%rax
+"""
+        + CASES
+        + END
+        + REL_TABLE.format(".Ltab")
+    )
+    a = analyze(ElfImage.from_path(assemble(src)))
+    (jt,) = a.jump_tables
+    assert jt.form.bound is None
+    assert set(jt.targets) == cases(a.image)
+
+
+def test_bound_checked_before_a_jump_to_the_cold_part(assemble):
+    # gcc's hot/cold splitting: the dispatch sits in `f.cold`, a separate FDE entered only by
+    # jumps from `f`, where the check is. The walk back crosses into `f`.
+    src = (
+        "    .text\n"
+        + labels("case0", "case1", "case2", "case3")
+        + FUNC.format("hot")
+        + """
+    cmp $3, %edi
+    ja .Lout
+    jmp hot_cold
+.Lout: xor %eax, %eax
+    ret
+"""
+        + END
+        + "    .type hot_cold,@function\nhot_cold:\n    .cfi_startproc\n"
+        + """
+    lea .Ltab(%rip), %rdx
+    movslq (%rdx,%rdi,4), %rax
+    add %rdx, %rax
+    jmp *%rax
+"""
+        + CASES
+        + END
+        + REL_TABLE.format(".Ltab")
+    )
+    a = analyze(ElfImage.from_path(assemble(src)))
+    (jt,) = a.jump_tables
+    assert jt.form.bound == 4
+    assert set(jt.targets) == cases(a.image)
+
+
+def test_table_entry_spilled_to_the_stack(assemble):
+    # perl: the entry is loaded at the top of the function, kept in a stack slot, and
+    # reloaded right before the jump.
+    src = (
+        "    .text\n"
+        + labels("case0", "case1", "case2", "case3")
+        + FUNC.format("f_switch")
+        + """
+    push %rbp
+    mov %rsp, %rbp
+    sub $32, %rsp
+    cmp $3, %edi
+    ja .Ldef
+    lea .Ltab(%rip), %rdx
+    movslq (%rdx,%rdi,4), %rax
+    mov %rax, -24(%rbp)
+    movq $0, -16(%rbp)
+    mov %rsi, -8(%rbp)
+    mov -24(%rbp), %rsi
+    lea .Ltab(%rip), %rax
+    add %rsi, %rax
+    jmp *%rax
+.Ldef: xor %eax, %eax
+    leave
+    ret
+"""
+        + CASES
+        + END
+        + REL_TABLE.format(".Ltab")
+    )
+    a = analyze(ElfImage.from_path(assemble(src)))
+    (jt,) = a.jump_tables
+    assert jt.form.bound == 4
+    assert set(jt.targets) == cases(a.image)
+    assert a.branches[jt.site] is BranchKind.JTAB
+
+
+def test_jump_into_code_at_a_fixed_stride(assemble):
+    # libffi's return-type dispatch: the index comes from memory, the check is separated from
+    # its jcc by flag-neutral instructions, and the jump goes to base + 16 * index.
+    stubs = "".join(f"    .p2align 4\nstub{i}: mov ${i}, %eax\n    ret\n" for i in range(4))
+    src = (
+        "    .text\n"
+        + labels("stub0", "stub1", "stub2", "stub3")
+        + FUNC.format("f_dispatch")
+        + """
+    mov (%rdi), %rcx
+    cmp $3, %cl
+    movzbl %cl, %r10d
+    lea stub0(%rip), %r11
+    ja .Ldef
+    add %r10d, %r10d
+    lea (%r11,%r10,8), %r10
+    jmp *%r10
+.Ldef: xor %eax, %eax
+    ret
+"""
+        + stubs
+        + END
+    )
+    a = analyze(ElfImage.from_path(assemble(src)))
+    (jt,) = a.jump_tables
+    assert (jt.form.table, jt.form.scale, jt.form.bound) == (None, 16, 4)
+    assert set(jt.targets) == {sym(a.image, f"stub{i}") for i in range(4)}
+    assert a.branches[jt.site] is BranchKind.JTAB
+
+
 def test_dispatch_across_basic_blocks(assemble):
     # vfprintf-style: the target is computed in one block and jumped to from another, with
     # a code label (not the table) as the base, and no bound check.
@@ -334,6 +510,22 @@ JUMP_SHAPES = (
     jmp *%rax
 """
     + END
+    + FUNC.format("args_size_tail")
+    + """
+    push %rbx
+    .cfi_adjust_cfa_offset 8
+    push $0
+    .cfi_adjust_cfa_offset 8
+    .cfi_escape 0x2e, 0x08
+    call *(%rdi)
+    .cfi_escape 0x2e, 0x00
+    add $8, %rsp
+    .cfi_adjust_cfa_offset -8
+    pop %rbx
+    .cfi_adjust_cfa_offset -8
+    jmp *%rax
+"""
+    + END
     + "    .globl no_fde\nno_fde:\n    jmp *%rax\n"
 )
 
@@ -359,6 +551,9 @@ def test_jump_labels(assemble):
         "switch_stack": (BranchKind.IJ, E.ENTRY_HEIGHT | E.STACK_SWITCH),  # stale CFI, as in swapcontext
         "unread_table": (BranchKind.IJ, E.ENTRY_HEIGHT | E.NOTRACK),
         "header_load": (BranchKind.TAIL, E.ENTRY_HEIGHT),  # glibc's __overflow shape: not a table at 0x18
+        # DW_CFA_GNU_args_size (arguments pushed for a call), which pyelftools 0.33 cannot decode:
+        # 70 functions in libstdc++, among them virtual tail calls.
+        "args_size_tail": (BranchKind.TAIL, E.ENTRY_HEIGHT),
         "no_fde": (BranchKind.IJ, E.NO_FDE),
     }
     got = {name: (a.branches[_jump_in(a, name)], a.jump_evidence[_jump_in(a, name)]) for name in want}
@@ -406,3 +601,24 @@ def test_non_pie_personality_and_canonical_plt_entries(tmp_path):
     assert a.targets.classes[plt["__gxx_personality_v0"]] & TargetClass.CK
     for name, addr in plt.items():
         assert a.targets.classes[addr] & TargetClass.ES, name
+
+
+def test_constant_table_in_code_used_long_after_its_address_is_loaded(assemble):
+    # libgcrypt's SHA-512 AVX2 code loads its round constants' address 115 instructions before
+    # the first load from it; the table follows the function's `ret` in .text and must stay
+    # data (not a target, not reachable code, so the overlay leaves it alone).
+    filler = "".join(f"    rorx ${k % 63 + 1}, %rdx, %r13\n    xor %r13, %r14\n" for k in range(40))
+    src = (
+        "    .text\n"
+        + labels("k_table")
+        + FUNC.format("f_rounds")
+        + "    lea k_table(%rip), %rbp\n"
+        + filler
+        + "    add 0(%rbp), %r14\n    add 8(%rbp), %r14\n    mov %r14, %rax\n    ret\n"
+        + END
+        + "    .p2align 4\nk_table: .quad 0x428a2f98d728ae22, 0x7137449123ef65cd, 0xb5c0fbcfec4d3b2f\n"
+    )
+    a = analyze(ElfImage.from_path(assemble(src)))
+    table = sym(a.image, "k_table")
+    assert table not in a.targets.classes
+    assert table not in a.reachable

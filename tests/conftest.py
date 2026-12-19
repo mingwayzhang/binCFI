@@ -29,6 +29,24 @@ def corpus_programs() -> list[Path]:
     return progs
 
 
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption(
+        "--apps",
+        action="store_true",
+        help="run the app suite (tests/apps): real programs, every module rewritten, deny mode; "
+        "the first run after a code change rewrites ~200 modules",
+    )
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    if config.getoption("--apps"):
+        return
+    skip = pytest.mark.skip(reason="app suite: run with --apps")
+    for item in items:
+        if "apps" in item.keywords:
+            item.add_marker(skip)
+
+
 def program_id(path: Path) -> str:
     return f"{path.parent.name}/{path.name}"
 

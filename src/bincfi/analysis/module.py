@@ -82,6 +82,7 @@ def analyze(image: ElfImage) -> Analysis:
     branches = classify_branches(image, dis)
     ij_sites = [i for i in dis if branches.get(i.addr) is BranchKind.IJ]
 
+    call_targets = {i.target for i in dis if i.flow is Flow.CALL and i.target is not None}
     # New code pointers make more code reachable, which may hold more `lea`s and tables.
     tables: list[JumpTable] = []
     done: set[int] = set()
@@ -106,7 +107,8 @@ def analyze(image: ElfImage) -> Analysis:
         targets.data_refs |= data_ptrs
         todo = [i for i in ij_sites if i.addr in reachable and i.addr not in done]
         done.update(i.addr for i in todo)
-        new_tables = find_jump_tables(image, dis, todo)
+        entries = frozenset(call_targets | targets.of_class(TargetClass.ES | TargetClass.CK))
+        new_tables = find_jump_tables(image, dis, todo, entries)
         tables += new_tables
         targets.add(dis, (t for jt in new_tables for t in jt.targets), TargetClass.CC)
 

@@ -131,7 +131,11 @@ def relocation_code_pointers(image: ElfImage) -> set[int]:
     return out
 
 
-DATA_USE_WINDOW = 16
+# How far `_points_to_data` follows straight-line code for the uses of a loaded address.
+# Unrolled crypto loads its constant table's address long before the first use (libgcrypt's
+# SHA-512 AVX2 code: 115 instructions); any use other than a load still ends the search as a
+# code pointer.
+DATA_USE_WINDOW = 256
 
 
 def _points_to_data(dis: Disassembly, insn: Insn, reg: str | None) -> bool:

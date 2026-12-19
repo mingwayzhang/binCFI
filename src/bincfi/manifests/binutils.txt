@@ -1,0 +1,6 @@
+# Plugins the BFD library loads with dlopen (nm, ar, objdump, ld): libdep and gcc's LTO
+# plugin. Not /usr/lib/bfd-plugins/LLVMgold-18.so: it needs libLLVM (57 MB of code), which
+# the rewriter cannot handle in reasonable time and memory yet (Phase 2); nm and ar load it
+# unless given --plugin.
+/usr/lib/x86_64-linux-gnu/bfd-plugins/*.so
+/usr/lib/bfd-plugins/liblto_plugin.so

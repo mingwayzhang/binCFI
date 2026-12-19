@@ -215,6 +215,45 @@ def cmd_audit(args: argparse.Namespace) -> int:
     return 1 if missing or not loader_ok else 0
 
 
+def cmd_prewarm(args: argparse.Namespace) -> int:
+    from bincfi import deploy
+
+    root = _store_root(args)
+    try:
+        manifest = [] if args.no_default_manifest else deploy.default_manifest()
+        for m in args.manifest or ():
+            manifest += deploy.read_manifest(m)
+    except (OSError, ValueError) as exc:
+        print(f"bincfi: {exc}", file=sys.stderr)
+        return 2
+
+    def show(e) -> None:
+        if args.quiet and e.ok:
+            return
+        where = e.path or e.name
+        detail = f"  ({e.seconds:.1f} s)" if e.status == "rewritten" else (f"  {e.error}" if e.error else "")
+        print(f"  {e.status:<11s} {where}{detail}", flush=True)
+
+    entries = deploy.prewarm(
+        args.programs,
+        root,
+        manifest=manifest,
+        jobs=args.jobs,
+        force=args.force,
+        progress=show,
+        original_code=args.original_code,
+    )
+    counts = {s: sum(1 for e in entries if e.status == s) for s in ("rewritten", "cached", "failed", "no build-id", "not found")}
+    print(
+        f"{len(entries)} modules: "
+        + ", ".join(f"{n} {s}" for s, n in counts.items() if n)
+        + f"; store {root}"
+    )
+    if not deploy.LOADER.exists():
+        print(f"note: the binCFI loader {deploy.LOADER} is not installed (sudo bincfi install-loader)")
+    return 0 if all(e.ok for e in entries) else 1
+
+
 def _hex(text: str) -> int:
     try:
         return int(text, 16)
@@ -296,6 +335,29 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("program", type=Path)
     p.add_argument("--store", type=Path, help="store directory (default: $BINCFI_STORE or ~/.cache/bincfi/store)")
     p.set_defaults(func=cmd_audit)
+
+    p = sub.add_parser(
+        "prewarm", help="rewrite into the store everything the programs load: dependencies and known dlopen modules"
+    )
+    p.add_argument("programs", nargs="+", type=Path)
+    p.add_argument(
+        "--manifest",
+        action="append",
+        metavar="FILE|NAME",
+        help="more modules loaded with dlopen: a file with one path or glob per line, or a built-in "
+        "manifest (perl, python3, binutils, gconv); repeatable",
+    )
+    p.add_argument(
+        "--no-default-manifest",
+        action="store_true",
+        help="leave out what glibc loads with dlopen (NSS modules from /etc/nsswitch.conf, libgcc_s)",
+    )
+    p.add_argument("-j", "--jobs", type=int, help="rewrites at once (default: by cores and memory, at most 8)")
+    p.add_argument("--force", action="store_true", help="rewrite modules the store already has")
+    p.add_argument("--original-code", choices=("int3", "keep"), default="int3")
+    p.add_argument("--store", type=Path, help="store directory (default: $BINCFI_STORE or ~/.cache/bincfi/store)")
+    p.add_argument("-q", "--quiet", action="store_true", help="list only modules that are not in the store")
+    p.set_defaults(func=cmd_prewarm)
     return parser
 
 

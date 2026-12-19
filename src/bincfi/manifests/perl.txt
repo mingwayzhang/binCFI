@@ -1,0 +1,4 @@
+# perl's XS modules, loaded with dlopen by DynaLoader (Ubuntu 24.04 layout).
+/usr/lib/x86_64-linux-gnu/perl-base/auto/**/*.so
+/usr/lib/x86_64-linux-gnu/perl/5.*/auto/**/*.so
+/usr/lib/x86_64-linux-gnu/perl5/5.*/auto/**/*.so

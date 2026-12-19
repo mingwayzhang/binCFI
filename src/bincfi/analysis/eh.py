@@ -68,6 +68,7 @@ class FrameEntry:
 # DWARF register numbers (x86-64 psABI).
 DW_REG_RBP = 6
 DW_REG_RSP = 7
+DW_CFA_GNU_ARGS_SIZE = 0x2E
 
 
 @dataclass(frozen=True)
@@ -289,6 +290,9 @@ class EhInfo:
             return None
         frame = max(frames, key=lambda f: f.start)
         fde = self._fde_at[frame.start]
+        # DW_CFA_GNU_args_size records the size of arguments pushed for a call and changes no
+        # rule, but pyelftools 0.33 fails to decode an FDE that has it (70 in libstdc++).
+        fde.instructions = [i for i in fde.instructions if i.opcode != DW_CFA_GNU_ARGS_SIZE]
         try:
             decoded = fde.get_decoded()
         except (DWARFError, ValueError, KeyError):  # malformed CFA instructions

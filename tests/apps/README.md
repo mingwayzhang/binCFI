@@ -1,0 +1,54 @@
+# Functionality app suite
+
+Real programs, each run twice in identical scratch directories: once as the original, once
+as a whole process under the binCFI loader with every module rewritten, in `deny` mode (a
+module missing from the store stops the process). The run passes when exit codes, stdout,
+stderr and the files written are the same, and no original file changed.
+
+```bash
+uv run pytest --apps tests/apps      # opt-in: the first run after a code change rewrites ~300 modules (a few minutes on 8 cores)
+```
+
+The rewritten loader and store are kept in `~/.cache/bincfi/test-apps/<hash of src/bincfi>/`
+and reused until the tool changes. The store is filled with `bincfi prewarm` from the
+programs in `conftest.py` (`APPS`), the default manifest (NSS modules, libgcc_s) and the
+built-in manifests `perl`, `python3`, `binutils` and `gconv` (iconv: gdb, preconv).
+
+Programs started by a protected process run unprotected until M5 (exec following), so each
+step runs the program under test directly.
+
+## Scenarios (CLI, M4)
+
+| App | Scenario |
+|---|---|
+| bash | builtins only: arithmetic, associative arrays, regex, mapfile, traps, redirections |
+| perl | core plus XS modules (POSIX, List::Util, Storable, Digest::MD5/SHA, Encode, ...) |
+| python3 | ~30 modules including extension modules (ssl, ctypes, sqlite3, lzma, bz2, pyexpat), threads |
+| vim | `vim -es`: substitute, global delete, sort, copy, write |
+| git | init, add, commit, mv, log --stat, cat-file, diff, rev-list (fixed dates and identity) |
+| curl | HTTP against a local server, 404 handling |
+| openssl | SHA-2/SHA-3 digests, AES and ChaCha20 encryption, RSA key dump and signature |
+| ssh, ssh-keygen | config resolution, algorithm lists; fingerprint, public key, SSHSIG signature |
+| pdftotext, pdfinfo | a generated PDF |
+| objdump, readelf, nm, as, ld | disassembly, headers, unwind tables, symbols; assemble and link a program |
+| **C++ programs** | libstdc++ under real workloads (STL, iostreams, locales, exceptions) |
+| gdb | a non-PIE C++ program of 5.8 MB of code: expressions, two errors (thrown and caught as C++ exceptions), Python, DWARF of a C++ program (ptype, info scope, info line) |
+| apt-cache, apt-config | policy, show, depends, stats; configuration dump (libapt-pkg) |
+| troff, grotty, tbl, eqn, pic, preconv | groff's stages run one by one on a man page with a table and an equation |
+| uconv, genrb, derb | ICU: UTF-16 conversion, transliteration (Any-Latin), substitution callback; compile and dump a resource bundle |
+| sgdisk | create a GPT with fixed GUIDs on a 4 MiB image, print it, show a partition |
+| pdftoppm, pdftocairo, pdffonts, pdftohtml | poppler rendering through Splash and cairo, fonts, HTML |
+
+`nm` is given `--plugin libdep.so`: by default BFD loads every plugin it finds, including
+`/usr/lib/bfd-plugins/LLVMgold-18.so`, which needs libLLVM (57 MB of code). Rewriting that
+takes more time and memory than the Python rewriter has (Phase 2).
+
+## Not written yet
+
+The rest of the planned suite (docs/design.md) needs programs that are not installed on the
+development machine; their scenarios get written once they are:
+
+```bash
+sudo apt install lynx openssh-server tshark sqlite3      # CLI (M4/M5)
+sudo apt install gimp mpv evince lyx gedit xvfb          # GUI (M7)
+```
