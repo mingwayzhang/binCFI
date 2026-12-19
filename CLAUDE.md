@@ -35,9 +35,12 @@ tests/analysis/  ground-truth tests (corpus .gt builds, libc6-dbg, debuginfod sy
 tests/security/  hijack tests: corrupted pointers must end in a CFI violation (within and across modules)
 tests/modcheck/  the instrumented loader: dlopen/dlclose, warn/quiet/deny, store checks, wrong loader, PT_INTERP
 tests/apps/      the functionality app suite (opt-in --apps): bash, perl, python3, vim, git, curl, openssl, ssh, poppler, binutils, and C++ programs (gdb, apt, groff, ICU, sgdisk)
-scripts/         fetch_debuginfo.py; coreutils_check.py (coreutils `make check` on rewritten programs); libstdcxx_check.py (libstdc++'s test suite, original vs whole-process)
+scripts/         fetch_debuginfo.py; coreutils_check.py (coreutils `make check` on rewritten programs); libstdcxx_check.py (libstdc++'s test suite, original vs whole-process);
+                 analysis studies: target_stats.py (targets per class, CALL/RET table sizes, IFUNC, site labels), fde_truth.py (ground truth from unwind tables),
+                 compare_analysis.py (working tree vs a revision), scan_system.py (robustness sweep), endbr_check.py (CALL table vs endbr64)
 tests/corpus/    small feature programs (src/) and a Makefile building the gcc/clang x PIE/non-PIE x O0/O2 matrix
 docs/design.md   the approved design and milestone plan
+docs/cases.md    every exceptional case fixed: transfer type, binary/function, shape, symptom, fix, justification, test, commit
 ```
 
 ## 代码约定 / Conventions
@@ -48,6 +51,8 @@ docs/design.md   the approved design and milestone plan
 - Corpus programs must be deterministic and exit 0; `tests/e2e/test_corpus_baseline.py` enforces this.
 - Unit tests that need specific code shapes assemble them with the `assemble` fixture (`as` + `ld`, no compiler) rather than depending on the corpus. Runnable freestanding programs use kinds `exec` and `static-pie` (see tests/unit/test_rewrite_shapes.py).
 - A hijack test must compute its bad target at run time: any address the code takes as a constant (`lea f+4(%rip)`, even folded by the compiler) is a code-pointer target by policy. In a non-PIE program `&libc_function` is the program's own canonical PLT entry (a constant there): look it up with `dlsym`.
+- **Every fix made for a specific binary or code shape gets an entry in [docs/cases.md](docs/cases.md)** (next free ID in its area), in the same commit as the fix; cite the ID in the test or code comment.
+- Before committing an analysis change, run `scripts/compare_analysis.py --base HEAD` on the modules it was made for and a few large unrelated ones (libc, libstdc++, python3.12, perl): every target a table lost must be explained.
 - Whole-process tests use the `cfi_runtime` fixture (tests/conftest.py): the rewritten loader and a session store with rewritten libc; `cfi_runtime.run([prog, args])`.
 
 ## 常用命令 / Common Commands
@@ -73,6 +78,11 @@ uv run bincfi override add|remove|list ORIGINAL [SITE...] [--reason TEXT]   # re
 uv run scripts/coreutils_check.py [--original-code keep] [--loader system]   # coreutils make check, whole-process by default; builds coreutils 9.4 under ~/.cache/bincfi
 uv run scripts/libstdcxx_check.py [--filter REGEX] [--libs-only]   # libstdc++'s test suite (GCC 13.3.0), each test original vs whole-process deny mode; ~10 min first run, ~3 min after
 uv run scripts/fetch_debuginfo.py $(dpkg -L coreutils | grep /usr/bin/)   # debug symbols for ground-truth tests
+uv run scripts/target_stats.py FILE... [--json OUT]       # targets by class, table sizes, ES-only share, IFUNC (resolvers outside CALL must be 0), sites by label
+uv run scripts/compare_analysis.py --base HEAD FILE...   # analysis diff against a revision; exit 1 if a table lost a target
+uv run scripts/fde_truth.py FILE...                      # boundaries/RAs vs FDE+dynsym truth, for modules without debug symbols
+uv run scripts/scan_system.py /usr/bin /usr/lib/x86_64-linux-gnu [--limit N]   # analysis failures, unlabelled jumps, misaligned candidates
+uv run scripts/endbr_check.py FILE...                    # endbr64 placement vs the CALL table (IBT modules)
 ```
 
 <!-- 下面的开工流程小节由 init-coding-project skill 生成,请勿删除。

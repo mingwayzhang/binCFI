@@ -1,0 +1,630 @@
+# Exceptional cases
+
+Every code shape that broke an assumption of the analysis, the rewriter, the loader or the
+deployment, and what was done about it. One entry per case. Each entry gives:
+- **Transfer**: the kind of control transfer involved;
+- **Where**: the module and function where it was found;
+- **Shape**: the code or data shape;
+- **Symptom**: what went wrong;
+- **Fix**: what changed, and where;
+- **Why**: why the fix is right and not just a patch for one binary;
+- **Test**: the test that pins it;
+- **Commit**: the commit that holds the fix.
+
+Add a case here whenever a fix is made for a specific binary or code shape. IDs are stable,
+so code comments and commit messages can cite them; numbers are never reused.
+
+Policy names: RET table = RA|EH|CK|CC; CALL table = ES|CK|CC. Sites are labelled `ret`, `icall`,
+`plt`, `tail` and `jtab` (these check the CALL table), and `ijmp` (CALL, then RET). See
+[design.md](design.md), "CFI policy".
+
+| Prefix | Area |
+|---|---|
+| DIS | Disassembly: instruction boundaries and reachability |
+| JT | Jump tables: CC targets and their bounds |
+| TGT | Target discovery: the RA, EH, ES and CK classes |
+| LBL | Labelling of indirect jumps (policy B) |
+| RW | Translated code |
+| OVL | Overlay of the original code in the rewritten file |
+| LDR | Instrumented loader |
+| DEP | Deployment: modules that a process loads |
+
+Open cases, and residue that was explained but not changed, are listed at the end.
+
+## Disassembly
+
+### DIS-1 Branch over a `lock` prefix
+- **Transfer:** conditional direct branch that lands one byte inside an instruction.
+- **Where:** libc, glibc's atomic macros.
+- **Shape:** `je 1f; lock; 1: cmpxchg ...`. The branch skips the prefix when the process is
+  single-threaded.
+- **Symptom:** a branch into the middle of an instruction counts as a disassembly error, and
+  the code around it became a gap.
+- **Fix:** a branch that skips only legacy prefixes splits the instruction into a `.byte`
+  prefix record and the bare instruction (`disasm/insn.py`, `disasm/sweep.py`). The rewriter
+  keeps the prefix adjacent, or drops it when it replaces the instruction.
+- **Why:** both entry points are real code. Boundaries stay non-overlapping, and GNU as can
+  emit a label between the prefix and the instruction.
+- **Test:** `test_sweep::test_lock_prefix_skip_is_split_not_an_error`,
+  `test_insn::test_prefix_record`, `test_rewrite_shapes::test_branch_over_lock_prefix`.
+- **Commit:** b2c3291 (analysis), 11b8a21 (rewrite).
+
+### DIS-2 Signal-frame FDE starts one byte early
+- **Transfer:** the kernel returns from a signal handler into `sa_restorer`.
+- **Where:** libc `__restore_rt` (`mov $15,%eax; syscall`).
+- **Shape:** the FDE (augmentation `S`) starts at `__restore_rt - 1`, inside the preceding
+  nop. Unwinders look up pc−1 for return addresses, and a signal frame's pc is not a return
+  address.
+- **Symptom:** the FDE start used as a disassembly anchor decodes from the wrong byte.
+- **Fix:** signal-frame FDEs anchor at start+1 (`analysis/eh.py`).
+- **Why:** glibc places the FDE one byte early on purpose. Only `S` FDEs do this.
+- **Test:** `test_sweep::test_signal_frame_fde_starts_one_byte_early`.
+- **Commit:** b2c3291.
+
+### DIS-3 Bytes after a noreturn call swallow a branch target (`____longjmp_chk`)
+- **Transfer:** conditional direct branch into bytes that the linear decode after
+  `call __fortify_fail` (noreturn) read as part of another instruction.
+- **Where:** libc `____longjmp_chk`.
+- **Shape:** the bytes after a noreturn call are not code. Decoded linearly, they overlap
+  the start of a later branch target.
+- **Symptom:** the linear decode and the branch target conflict. A ground truth built by
+  decoding the symbol linearly is wrong here.
+- **Fix:** in error correction, a branch from code reachable from strong anchors wins over
+  the linear decode (`disasm/sweep.py`).
+- **Why:** reachable code is evidence; bytes after a noreturn call are not.
+- **Test:** `test_sweep::test_reachable_branch_into_an_instruction_wins`;
+  `test_groundtruth::test_system_library_against_debug_symbols`, which excludes only
+  `____longjmp_chk` because its linear decode is wrong.
+- **Commit:** b2c3291.
+
+### DIS-4 Direct branch to address 0
+- **Transfer:** direct call to an undefined weak function.
+- **Where:** static and static-PIE executables.
+- **Shape:** `if (fn) fn();` with `fn` weak and undefined. The linker resolves the call to
+  address 0, and the guard means it never runs.
+- **Symptom:** a direct branch outside the code counts as a disassembly error.
+- **Fix:** target 0 is not an error (`disasm/sweep.py`). The rewriter sends every direct
+  branch to a non-instruction to `.Lbincfi_bad_direct: ud2` (`rewrite/emit.py`).
+- **Why:** this is what the linker does, not corrupt code. If the call ever ran it would
+  fault in the original too, and `ud2` keeps that behaviour.
+- **Test:** none dedicated.
+- **Commit:** b2c3291.
+
+### DIS-5 Gap cascade (libgcrypt)
+- **Transfer:** none (disassembly error correction).
+- **Where:** libgcrypt (hand-written assembly with data tables in `.text`).
+- **Shape:** one correct gap (data) made error correction discard the code after it, round
+  after round.
+- **Symptom:** 395 KB of real code became gaps.
+- **Fix** (`disasm/sweep.py`):
+  - gaps never cover anchors;
+  - branches from code reachable from strong anchors win over gaps;
+  - gap ends also use direct-branch targets from trusted code;
+  - undecodable derived anchors are rejected for good.
+- **Why:** each round adds an anchor, rejects one, or adds anchor-free gap bytes, so the loop
+  terminates and cannot eat anchored code.
+- **Test:** `test_sweep::test_data_after_ret_becomes_a_gap`,
+  `test_sweep::test_unreachable_branch_into_an_instruction_is_blamed`;
+  `scripts/scan_system.py` over the system's ELF files.
+- **Commit:** b2c3291.
+
+### DIS-6 Every FDE range is reachable (coreutils `od`)
+- **Transfer:** jump-table dispatch whose table was missed.
+- **Where:** coreutils `od`.
+- **Shape:** the case blocks are reachable only through the table.
+- **Symptom:** one missed table hid its case blocks. That lost 39 return addresses and a
+  second table behind them.
+- **Fix:** every instruction inside an `.eh_frame` range counts as reachable, as well as
+  reachability from anchors and targets (`analysis/module.py`).
+- **Why:** FDEs are compiler metadata for code, and no gap byte was ever found inside one.
+- **Test:** `test_groundtruth::test_coreutils_against_debug_symbols`.
+- **Commit:** b2c3291.
+
+### DIS-7 `xbegin` has a fallback target
+- **Transfer:** when an RTM transaction aborts, the CPU jumps to the fallback address encoded
+  in `xbegin rel32`.
+- **Where:** libc lock elision (3 sites).
+- **Shape:** `xbegin .Lfallback`.
+- **Symptom:** decoded as a plain instruction, the fallback path is neither reached by the
+  sweep nor translated, so an abort would land in original code.
+- **Fix:** `xbegin` is decoded as a conditional branch with a target (`disasm/insn.py`).
+- **Why:** this is its architectural meaning.
+- **Test:** `test_insn::test_xbegin_has_a_fallback_target`.
+- **Commit:** b2c3291.
+
+## Jump tables
+
+### JT-1 Computed goto across basic blocks (vfprintf)
+- **Transfer:** indirect jump, `goto *ptr`.
+- **Where:** libc, printf's internal dispatch (`step*_jumps` tables).
+- **Shape:** the target is computed in one block and jumped to from another. The base is a
+  code label, not the table, and there is no bound check.
+- **Symptom:** pattern matching at the jump found nothing, so the case labels were not CC.
+- **Fix:** the paper's backward CFG walk (at most 50 instructions per path) to
+  `CE2 + *(CE1 + s*Ind)`. Without a bound, entries are read until one is not an instruction
+  boundary or the next referenced object begins (`analysis/jumptables.py`).
+- **Why:** a general dataflow walk covers what patterns miss. The unbounded scan stops at
+  evidence, not at a guess.
+- **Test:** `test_targets::test_dispatch_across_basic_blocks`,
+  `test_targets::test_unbounded_table_stops_at_the_next_referenced_object`.
+- **Commit:** b2c3291. The labelling side is LBL-5.
+
+### JT-2 Index normalised before the bound check
+- **Transfer:** jump-table dispatch.
+- **Where:** glibc.
+- **Shape:** `sub $3,%eax; cmp $N,%eax; ja ...; movslq (base,%rax,4),...`.
+- **Symptom:** following the `sub` backwards would shift the table start.
+- **Fix:** the scaled index is frozen at the load; later arithmetic on it does not move the
+  table.
+- **Why:** the load address is what selects the entry.
+- **Test:** `test_targets::test_index_normalised_before_the_load`.
+- **Commit:** b2c3291.
+
+### JT-3 Index scaled by a separate `lea` (gcc -O0)
+- **Transfer:** jump-table dispatch.
+- **Where:** gcc `-O0` builds (corpus).
+- **Shape:** `lea 0(,%rax,4),%rdx; lea table(%rip),%rax; mov (%rdx,%rax),%eax`.
+- **Symptom:** no scaled index appears in the load.
+- **Fix:** the index is frozen wherever a scaled register appears in a load address.
+- **Why:** it is the same dataflow; only the instruction that scales differs.
+- **Test:** `test_groundtruth::test_corpus_against_ground_truth` (gcc-*-O0).
+- **Commit:** b2c3291.
+
+### JT-4 32-bit entry sign-extended by `cdqe`
+- **Transfer:** jump-table dispatch.
+- **Where:** corpus PIE builds.
+- **Shape:** `mov (table,%rax,4),%eax; cdqe; add base,%rax` instead of `movslq`.
+- **Symptom:** entries read as unsigned give targets 4 GB away.
+- **Fix:** `cdqe`/`cltq` after the load makes the entry signed (`analysis/jumptables.py`).
+- **Why:** this is what `cdqe` means.
+- **Test:** `test_groundtruth::test_corpus_against_ground_truth`.
+- **Commit:** b2c3291.
+
+### JT-5 Table base hoisted into a callee-saved register (coreutils)
+- **Transfer:** jump-table dispatch.
+- **Where:** coreutils `main` functions (getopt loop).
+- **Shape:** the table base is loaded once before the loop. At the dispatch it is more than
+  50 instructions back.
+- **Symptom:** the table base was unknown, so the table was not found.
+- **Fix:** registers left at the end of the window are looked up long-range: a register-only
+  search up to 2000 steps back, where all definitions must agree on one constant
+  (`CONST_SEARCH`).
+- **Why:** callee-saved registers survive the loop's calls. Requiring every definition to
+  agree keeps the search sound.
+- **Test:** `test_groundtruth::test_coreutils_against_debug_symbols`.
+- **Commit:** b2c3291.
+
+### JT-6 A field load read as a table in the ELF header
+- **Transfer:** indirect tail call through a structure field.
+- **Where:** libc `__overflow`, `__woverflow`, `twalk_r`, `xdr_union`.
+- **Shape:** `mov 0x18(%rbx),%rax; jmp *%rax`, with `%rbx` unknown. That read as a one-entry
+  "table" at 0x18, which is `e_entry` in the ELF header.
+- **Symptom:** the sites were labelled `jtab` with a bogus target instead of `tail`.
+- **Fix:** a jump-table form's table must lie in an allocated section.
+- **Why:** the program cannot read a table that is not mapped as data.
+- **Test:** `test_targets::test_jump_labels` (shape `header_load`).
+- **Commit:** e3752e6.
+
+### JT-7 Bound checked on a copy of the index (perl)
+- **Transfer:** jump-table dispatch.
+- **Where:** perl `sv_upgrade`.
+- **Shape:** `mov %ebx,%r8d; ...; cmp $0x10,%ebx; ja ...; ... (%rdx,%r8,4)`. Walking back, the
+  `cmp` comes before the copy that links `%ebx` to the index. Flag-neutral instructions may
+  sit between the `cmp` and the `jcc`.
+- **Symptom:** the table had no bound, the scan read too few entries, and perl hit a false
+  violation.
+- **Fix:** a `cmp` on a register not yet known to hold the index is kept as a candidate until
+  a copy links them. The candidate dies on any write to its register. A few flag-neutral
+  instructions are allowed before the `jcc`.
+- **Why:** it is still the compiler's bound check. A wrong bound shows up as a loud
+  violation, never as a silent hole.
+- **Test:** `test_targets::test_bound_checked_on_a_copy_of_the_index`.
+- **Commit:** 7ad7708.
+
+### JT-8 Table entry spilled to the stack (perl)
+- **Transfer:** jump-table dispatch.
+- **Where:** perl.
+- **Shape:** the entry is loaded at the top of the function, kept in a stack slot, and
+  reloaded right before the jump.
+- **Symptom:** the dataflow ended at the reload; false violation.
+- **Fix:** 8-byte spills to `%rsp`- or `%rbp`-relative slots are followed.
+- **Why:** compiler spill slots are not aliased.
+- **Test:** `test_targets::test_table_entry_spilled_to_the_stack`.
+- **Commit:** 7ad7708.
+
+### JT-9 Jump into code at a fixed stride (libffi)
+- **Transfer:** indirect jump to `base + 16*index`; there is no table.
+- **Where:** libffi's return-type dispatch (hand-written assembly), reached from python3's
+  ctypes.
+- **Shape:** the index comes from memory, the check is separated from its `jcc` by
+  flag-neutral instructions, and the code blocks are 16 bytes apart.
+- **Symptom:** false violation.
+- **Fix:** in a table-less form, a scaled register that comes from memory is frozen as the
+  index.
+- **Why:** it is the same `CE2 + s*Ind` form without the load. The bound check gives the
+  count.
+- **Test:** `test_targets::test_jump_into_code_at_a_fixed_stride`.
+- **Commit:** 7ad7708.
+
+### JT-10 Bound borrowed from a tail caller (std::format)
+- **Transfer:** direct jump (a tail call) into a function whose own switch has no range check.
+- **Where:** libstdc++ test programs: std::format's `_M_visit` on the `_Arg_t` byte (gcc 13
+  headers, inlined into the program). Seen in tests `format_c++23` and `vformat_to`.
+- **Shape:** the switch over 21 enum values has no check. One tail caller checks `%dl < 9`
+  and jumps in; other callers call it with any value.
+- **Symptom:** bound 9 of 21 entries, then a CFI violation.
+- **Fix:** the walk back stops at entries that callers it cannot see reach: direct call
+  targets, ES and CK (`Walker.entries`, `analysis/module.py`). Cold parts, which are entered
+  only by jumps, are still crossed.
+- **Why:** a direct jump into a function entry is usually a tail call and says nothing about
+  other callers. An entry with no check of its own gets the unbounded scan.
+- **Side effect:** two bogus one-entry "tables" in libc disappeared (`twalk_r` 0x128e6e and
+  `xdr_union` 0x17b05a, tail calls through a callback register). Their targets are still
+  CK/ES.
+- **Test:** `test_targets::test_bound_not_borrowed_from_a_tail_caller`,
+  `test_targets::test_bound_checked_before_a_jump_to_the_cold_part`;
+  `scripts/libstdcxx_check.py`.
+- **Commit:** 7ad7708.
+
+## Targets
+
+### TGT-1 Pointer to data inside code (corpus `datatext`)
+- **Transfer:** none. A code address is loaded and only dereferenced.
+- **Where:** corpus `datatext` (a table placed after a `ret`).
+- **Shape:** `lea table(%rip),%rax; mov (%rax,%rcx,4),%edx`.
+- **Symptom:** the table became a CK target and a reachability root. The overlay would then
+  overwrite data the program reads.
+- **Fix:** a `lea` or `mov $imm` of a code address whose register is only dereferenced
+  (never stored, copied, passed or branched through) is a data pointer, not CK
+  (`_points_to_data`, `analysis/targets.py`).
+- **Why:** any other use still means a code pointer, so mistakes fall on the safe side.
+- **Test:** `test_sweep::test_reachability_excludes_data_that_decodes`;
+  `test_groundtruth::test_corpus_truth_has_jump_tables` (datatext).
+- **Commit:** b2c3291. The overlay side is OVL-1.
+
+### TGT-2 Data pointer used long after it is loaded (libgcrypt)
+- **Transfer:** none.
+- **Where:** libgcrypt's SHA-512 AVX2 code.
+- **Shape:** it loads its round constants' address 115 instructions before the first load
+  from it. The table follows the function's `ret` in `.text`.
+- **Symptom:** the search for the first use (16 instructions) gave up, so the table was taken
+  as CK and reachable code.
+- **Fix:** the data-use window grew from 16 to 256 instructions (`DATA_USE_WINDOW`).
+- **Why:** this only changes how far the first use is looked for. Any use other than a load
+  still means a code pointer.
+- **Test:** `test_targets::test_constant_table_in_code_used_long_after_its_address_is_loaded`.
+- **Commit:** 7ad7708.
+
+### TGT-3 Entry point, init functions and lazy-binding PLT tails are always CK
+- **Transfer:** kernel to `_start`; ld.so's indirect calls to `DT_INIT`, `DT_FINI` and the
+  init/fini arrays; under lazy binding, the first PLT jump goes through the GOT to the PLT
+  entry's own `push n; jmp PLT0` tail.
+- **Where:** every executable; lazily bound programs (the corpus's clang builds and gcc
+  non-PIE builds).
+- **Symptom:**
+  - `_start` has an FDE, so it was not taken as CK, and the kernel's jump to it hit `int3`
+    in the overlay.
+  - The jump to a lazy PLT tail went through the CALL table and violated.
+- **Fix:** these addresses are always CK (`analysis/targets.py`).
+- **Why:** they are code pointers stored in the ELF header, the dynamic section or the GOT,
+  just not in relocated data the scan reads.
+- **Test:** `tests/e2e/test_rewrite_corpus.py`.
+- **Commit:** 11b8a21.
+
+### TGT-4 IFUNC symbols and resolvers
+- **Transfer:** ld.so's indirect call to an IFUNC resolver during relocation.
+- **Where:** libc (63 exported IFUNC symbols, 46 `IRELATIVE` relocations), libm (85, 21).
+- **Shape:** `STT_GNU_IFUNC` exports. Local IFUNCs are `R_X86_64_IRELATIVE` with the
+  resolver as addend.
+- **Symptom:** pyelftools names type 10 "STT_LOOS", so IFUNC exports were missing from ES.
+  ld.so's call to the resolvers violated in whole-process runs.
+- **Fix:** the reader maps "STT_LOOS" to `STT_GNU_IFUNC`, IFUNC exports are ES, and
+  `IRELATIVE` addends are CK (`LOCAL_ADDRESS_RELOCS`).
+- **Why:** ld.so calls resolvers through a pointer, which is CALL class.
+- **Test:** `test_deploy::test_ifunc_symbols_are_exported_functions`;
+  `scripts/target_stats.py` reports resolvers outside the CALL table (must be 0).
+- **Commit:** 9ec659f.
+
+### TGT-5 Non-PIE executables: canonical PLT entries and CIE personality routines
+- **Transfer:**
+  - other modules' references to a function the executable imports, which glibc resolves
+    to the executable's PLT entry (the function's canonical address);
+  - the unwinder's call to the personality routine named by a CIE.
+- **Where:** python3.12 (non-PIE); corpus clang-nopie-O0 `exceptions`.
+- **Shape:** the non-PIE data scan read `.dynsym`, which made every exported function of
+  python3.12 a CK. After the scan stopped reading metadata sections, two kinds of real code
+  pointers that it had found by accident were missing.
+- **Symptom:** too many CK targets in python3.12. After that fix, the C++ unwinder hit `int3`
+  in `exceptions`.
+- **Fix** (e3752e6):
+  - the data scan skips linking and unwinding metadata (`.dynsym`, `.symtab`, strings,
+    hash, version, relocations, notes, dynamic, `.eh_frame*`, `.interp`);
+  - canonical PLT entries (undefined `.dynsym` functions with a value) are ES;
+  - personality routines named directly by CIEs are CK.
+- **Why:** each target is now added for what the address means, not because it happens to
+  look like a pointer.
+- **Test:** `test_targets::test_non_pie_personality_and_canonical_plt_entries`.
+- **Commit:** e3752e6.
+
+### TGT-6 `.dynsym` read through its section header
+- **Transfer:** none (ELF reading).
+- **Where:** small non-PIE executables whose dynamic symbols are all undefined.
+- **Shape:** `DT_GNU_HASH` hashes no symbol, and pyelftools sizes the table from it when it
+  reads through `PT_DYNAMIC`.
+- **Symptom:** the symbol table was undercounted, so relocations named missing symbols.
+- **Fix:** read the `.dynsym` section when there is one, as readelf does
+  (`elf/reader.py`).
+- **Why:** the section header gives the real size.
+- **Test:** `test_elf_reader::test_dynamic_symbols_when_nothing_is_hashed`.
+- **Commit:** b2c3291.
+
+## Labelling of indirect jumps
+
+### LBL-1 ld.so tail-calls an exported-only libc function
+- **Transfer:** indirect jump (tail call) across modules: `jmp *%rax` to `__libc_early_init`,
+  with the pointer from `_dl_lookup_direct`.
+- **Where:** ld.so `_dl_call_libc_early_init`, at every process start.
+- **Symptom:** under the paper's Figure 2 (indirect jumps check RET only), every
+  whole-process start violated. The target is ES only.
+- **Fix:**
+  - interim: indirect jumps check RET ∪ CALL (9ec659f);
+  - then policy B: tail calls and jump-table dispatch check CALL only, and other jumps check
+    CALL then RET (e3752e6, agreed with the user).
+- **Why:** tail calls through pointers from symbol resolution (GOT, `dlsym`) are structural in
+  x86-64 `-O2` code. Using the union for every jump would let any jump reach every return
+  address (libc: 19,047 targets instead of 4,442).
+- **Test:** `test_targets::test_ldso_tail_call_into_libc_is_labelled`;
+  `test_hijack::test_tail_call_into_another_module` (`getppid` through `dlsym`);
+  `tests/analysis/test_tail_calls.py`.
+- **Commit:** 9ec659f, e3752e6.
+
+### LBL-2 Lazy-binding resolver ends in `jmp *%r11`
+- **Transfer:** indirect jump from ld.so's resolver to the resolved function.
+- **Where:** ld.so's lazy-binding trampolines, `_dl_runtime_resolve_*` and
+  `_dl_runtime_profile_*` (6 sites).
+- **Shape:** the paper patched a `ret` in the 32-bit resolver. glibc 2.39 on x86-64 already
+  jumps.
+- **Fix:** these sites are PLT kind, so they check the CALL table (`analysis/targets.py`).
+- **Why:** this is the paper's PLT policy, applied without a source patch.
+- **Test:** `test_targets::test_ldso_resolver_jumps_are_plt_class`,
+  `test_sweep::test_ldso_resolver_jumps`.
+- **Commit:** b2c3291.
+
+### LBL-3 `_dl_start_user` has no FDE
+- **Transfer:** indirect jump from ld.so to the program's entry point (`jmp *%r12`).
+- **Where:** ld.so `_dl_start_user`.
+- **Shape:** hand-written start code with no unwind information.
+- **Fix:** none needed. It stays `ijmp` (CALL then RET), and the entry point is CK in the
+  program (TGT-3).
+- **Why:** without frame information there is no evidence for a tail call.
+- **Test:** `tests/analysis/test_tail_calls.py` (ld.so: 2 unlabelled).
+- **Commit:** e3752e6.
+
+### LBL-4 Stack switches and split returns: longjmp, setcontext, swapcontext, vfork
+- **Transfer:** indirect jump after loading `%rsp` from saved state, or a return split into
+  `pop; jmp`.
+- **Where:** libc `__longjmp` (and its `_chk`/cancel variants), `setcontext`, `swapcontext`.
+  Also `vfork`: in the child, with a shadow stack, `pop %rdi; jmp *%rdi`.
+- **Shape:**
+  - the longjmp family's jump is at entry height in stale CFI, which looks like a tail call;
+  - vfork's jump goes to the caller's return address.
+- **Symptom:** labelled `tail`, these would check only the CALL table, and their targets are
+  return addresses.
+- **Fix:** a function that writes `%rsp` other than by add/sub/and/lea of `%rsp`/`%rbp` or
+  `mov %rbp,%rsp` is a stack switch, so its jumps stay `ijmp`. vfork's CFA after the `pop`
+  is not at entry height, so it stays `ijmp` as well.
+- **Why:** the targets are return addresses and need the RET table. vfork is the split-return
+  case that the paper's IJ ⊇ RET rule was written for. Under binCFI the shadow stack is
+  off, so vfork's `jmp` path does not run, but the label must still be right.
+- **Test:** `test_targets::test_jump_labels` (shape `switch_stack`);
+  `tests/analysis/test_tail_calls.py`.
+- **Commit:** e3752e6.
+
+### LBL-5 printf computed gotos stay unlabelled
+- **Transfer:** indirect jump (computed goto, JT-1).
+- **Where:** libc printf internals, 22 sites.
+- **Shape:** the frame is still in place, and the table load is not at the jump, so the site
+  has no table of its own.
+- **Fix:** none needed. The sites are `ijmp` (CALL then RET) and their targets are CC.
+- **Why:** correct as it is. Labelling them `jtab` would only drop the RET probe.
+- **Test:** `tests/analysis/test_tail_calls.py` (libc: 29 unlabelled, every one explained).
+- **Commit:** e3752e6.
+
+### LBL-6 `DW_CFA_GNU_args_size` hid the frame state (libstdc++)
+- **Transfer:** indirect tail calls such as virtual calls in tail position (`leave; jmp *%rax`).
+- **Where:** libstdc++ (70 FDEs), libapt-pkg (49), libc (1). Any function that pushes call
+  arguments.
+- **Shape:** the FDE uses `DW_CFA_GNU_args_size` (0x2e). pyelftools 0.33 parses it, but its
+  table decoder raises an exception.
+- **Symptom:** no frame state, so tail calls fell back to `ijmp`: weaker, not a violation.
+  libstdc++ had 10 unlabelled jumps.
+- **Fix:** drop the opcode before decoding (`analysis/eh.py`). libstdc++ is now down to 2,
+  which are crtstuff's (see the residue below).
+- **Why:** the opcode records outgoing argument bytes and changes no CFA or register rule, so
+  dropping it is exact.
+- **Test:** `test_targets::test_jump_labels` (shape `args_size_tail`).
+- **Commit:** 7ad7708.
+
+## Translated code
+
+### RW-1 `data16 data16 rex.W call __tls_get_addr`
+- **Transfer:** direct call.
+- **Where:** libstdc++, TLS general-dynamic sequences.
+- **Shape:** padding prefixes kept for the linker's TLS relaxation.
+- **Symptom:** the call was rejected as a 16-bit branch, so libstdc++ would not rewrite.
+- **Fix:** with REX.W the operand-size prefix does not truncate the target, so this is an
+  ordinary call (`disasm/insn.py`).
+- **Why:** this is how the CPU decodes it. 16-bit branches without REX.W are still refused.
+- **Test:** `test_rewrite_shapes::test_tls_general_dynamic_call_padding`.
+- **Commit:** 7ad7708.
+
+### RW-2 Jump tables in leaf functions: live red zone and flags
+- **Transfer:** indirect jump in a leaf function.
+- **Shape:** the leaf keeps data in the 128-byte red zone below `%rsp`, and flags can be live
+  across the jump.
+- **Fix:** the `ijmp`/`jtab`/`tail` lookup moves below the red zone, saves flags with
+  `lahf`/`seto`, and ends in `ret $128`, which restores `%rsp` and jumps in one instruction.
+  Function-boundary lookups (`ret`, `icall`, `plt`) keep scratch below `%rsp` and end in
+  `jmp *-8(%rsp)`.
+- **Why:** at function boundaries the red zone and flags are dead; inside a function they
+  are not.
+- **Test:** `test_rewrite_shapes::test_jump_table_keeps_red_zone_and_flags`.
+- **Commit:** 11b8a21.
+
+### RW-3 Signals delivered during a lookup
+- **Transfer:** asynchronous signal at any instruction of a lookup.
+- **Fix:** all live state stays within 128 bytes below `%rsp`, which signal delivery skips.
+- **Why:** the ABI guarantees that the kernel does not touch the red zone.
+- **Test:** `test_rewrite_shapes::test_lookups_survive_signals` (about 2,300 signals).
+- **Commit:** 11b8a21.
+
+### RW-4 Transparent calls
+- **Transfer:** direct and indirect calls.
+- **Shape:** callees, the unwinder, `dlsym(RTLD_NEXT)` and `__builtin_return_address` read
+  the return address.
+- **Fix:** calls push the original return address: `push imm32` (non-PIE), or
+  `call next; subq $delta,(%rsp)` (PIE), then `jmp`. Every `ret` is a lookup.
+- **Why:** the original `.eh_frame` and C++ exceptions keep working unchanged. This is also
+  why returns dominate the overhead.
+- **Test:** `test_rewrite_shapes::test_direct_call_pushes_original_return_address`,
+  `test_rewrite_shapes::test_indirect_call_forms`.
+- **Commit:** 11b8a21.
+
+### RW-5 `ret imm16`, `loop` and `jrcxz`
+- **Transfer:** a return that pops arguments; rel8-only conditional branches.
+- **Fix:** `ret imm16` is translated with its pop count. The rel8 forms branch to a nearby
+  `jmp` that can reach the translated target: `loop .Lt; jmp .Ln; .Lt: jmp target; .Ln:`.
+- **Test:** `test_rewrite_shapes::test_ret_imm16`, `test_rewrite_shapes::test_loop_and_jrcxz`.
+- **Commit:** 11b8a21.
+
+### RW-6 kCFI binaries are refused
+- **Transfer:** indirect calls preceded by kCFI's type-hash check (`-fsanitize=kcfi`).
+- **Shape:** the hash is read from the code before the callee through a register.
+- **Symptom:**
+  - the overlay can overwrite the hash: seen when a return address after a noreturn call
+    made the preamble reachable and an island landed on the hash;
+  - the data-pointer rule reads the hash load as a data use.
+- **Fix:** detect kCFI and refuse to rewrite (`analysis/kcfi.py`; `rewrite` exits 2).
+- **Why:** the user's decision, to keep the design simple. No Ubuntu 24.04 binary uses kCFI
+  (byte scan of 3,170 ELF files). clang `cfi-icall` and `cfi-vcall` compare pointer values,
+  which transparent calls keep, so those binaries still rewrite.
+- **Test:** `test_kcfi.py`.
+- **Commit:** 11b8a21.
+
+## Overlay
+
+### OVL-1 Unreachable "instructions" are not overwritten
+- **Where:** corpus `datatext`. The data after a `ret` even contains `90` and `cc` bytes.
+- **Symptom:** the sweep decodes data after a `ret` as unreachable code. Overwriting it with
+  `int3` broke the program.
+- **Fix:** the overlay writes `jmp` or `int3` only over reachable instructions, and over
+  nop/int3 padding runs that end at live code.
+- **Why:** once every module is rewritten, only unchecked branches could reach those bytes.
+- **Test:** `tests/e2e/test_rewrite_corpus.py` (datatext).
+- **Commit:** 11b8a21.
+
+### OVL-2 Targets too close for a jump (coreutils `id`)
+- **Transfer:** return from libc into the program through the overlay (M2, original libc).
+- **Where:** coreutils `id` `main`.
+- **Shape:** `call atexit` goes to the program's own `atexit` stub (0x6ee0), which
+  tail-jumps to `__cxa_atexit@plt`. libc's return lands on 0x28ad, a 3-byte `nopl`. The
+  getopt loop head at 0x28b0, a jump-table target, follows 3 bytes later, so there is no
+  room for a 5-byte `jmp`.
+- **Fix:** a target without room runs its original instructions in place and falls through
+  into the next target's `jmp`, stopping at any control transfer. `int3` is used only when
+  that fails (`rewrite/overlay.py`).
+- **Why:** ordinary instructions copied verbatim behave the same, and RIP-relative ones are
+  correct at their original address.
+- **Test:** `test_overlay::test_tight_targets_fall_through_original_bytes_into_a_jump`;
+  `tests/e2e/test_rewrite_coreutils.py` (`id` workloads).
+- **Commit:** 11b8a21.
+
+### OVL-3 Jump tables inside code are preserved
+- **Where:** a table right after a noreturn call (test shape). No compiler-generated table
+  in libc, libcrypto, libm, ls, sort or ld.so is inside code.
+- **Symptom:** decoded from the return address after the noreturn call, the table looked
+  like reachable code and was overwritten.
+- **Fix:** jump tables and RIP-relative read operands inside code are never overwritten, in
+  both `--original-code` modes.
+- **Why:** the user's design requirement. The program still reads its tables at their
+  original addresses.
+- **Test:** `test_overlay::test_jump_table_inside_code_is_untouched`.
+- **Commit:** 11b8a21.
+
+## Loader
+
+### LDR-1 `AT_ENTRY` when ld.so is run as a program
+- **Transfer:** the kernel enters ld.so (`ld.so.cfi PROG`).
+- **Shape:** rtld decides it was run as a program by comparing `AT_ENTRY` with its own
+  `_start`. The rewritten ld.so's entry is the stub `__bincfi_rt_start`.
+- **Symptom:** rtld treated itself as the main program and crashed in
+  `rtld_setup_main_map`.
+- **Fix:** the entry stub replaces `AT_ENTRY` (the new entry) with the original `_start`
+  (`runtime/ldso/rt.c`).
+- **Test:** every `cfi_runtime` test (tests/modcheck, tests/e2e/test_whole_process.py).
+- **Commit:** 9ec659f.
+
+### LDR-2 IFUNC resolvers run before `RT_CONSISTENT`
+- **Transfer:** ld.so's indirect calls into a module that is still being relocated (IFUNC
+  resolvers).
+- **Symptom:** in the plan, the GTT was updated from `_dl_debug_state`. gdb showed that at
+  startup `RT_CONSISTENT` comes after relocation, so the resolvers' module was not yet in the
+  GTT.
+- **Fix:** the GTT is kept from ld.so's own openat/mmap/munmap/close `syscall` sites. The
+  mmap hook registers a module before any of its code runs.
+- **Why:** this works the same at startup and for `dlopen`, and needs no private
+  `link_map` offsets.
+- **Test:** every whole-process test (libc's IFUNCs run at every start).
+- **Commit:** 9ec659f.
+
+### LDR-3 Rewritten module under the wrong loader
+- **Transfer:** a cross-module lookup in a rewritten module loaded by the system ld.so.
+- **Fix:** the link page is filled only by the binCFI loader, so a null pointer means the
+  wrong loader. The module warns once and lets the transfer through.
+- **Test:** `test_modcheck::test_wrong_loader_is_reported_once`.
+- **Commit:** 9ec659f.
+
+## Deployment: what deny mode caught
+
+### DEP-1 glibc's own dlopen modules
+- **Where:** coreutils `make check`. libnss_systemd (`getpwnam`), libgcc_s (`pthread_cancel`,
+  `backtrace`), libm and libcap were loaded uninstrumented.
+- **Fix:** `bincfi prewarm` takes the dependency closure from the loader's trace mode, plus a
+  default manifest: NSS modules from `/etc/nsswitch.conf` other than files/dns, and
+  libgcc_s.
+- **Test:** `test_deploy::test_default_manifest_reads_nsswitch`,
+  `test_whole_process::test_cancellation_and_backtrace_load_libgcc_s`.
+- **Commit:** 7ad7708.
+
+### DEP-2 Per-program plugins
+- **Where:**
+  - perl and python3 extension modules;
+  - BFD plugins loaded by nm and ar (`/usr/lib/bfd-plugins`);
+  - gconv modules loaded by iconv in gdb and preconv (`gconv/UTF-32.so`).
+- **Fix:** named manifests (`src/bincfi/manifests/`: perl, python3, binutils, gconv), used
+  by the app suite and `libstdcxx_check.py`.
+- **Why:** these modules can only be known per program.
+- **Test:** `tests/apps` (`--apps`), deny mode.
+- **Commit:** 7ad7708.
+
+## Open cases and explained residue
+
+- **crtstuff GOT jumps, 2 per gcc-linked module.** `deregister_tm_clones` and
+  `register_tm_clones` contain `jmp *%rax`, through a weak GOT entry that is null in
+  practice. They have no FDE, so they stay `ijmp`. This is why `scan_system.py` shows 2
+  unlabelled jumps in almost every module.
+- **A switch reduced to a constant index (libc resolver, 0x1494c4).** The shape is
+  `movslq table(%rip),%rdx; lea table(%rip),%rsi; add; notrack jmp *%rdx`, after
+  `__res_context_query`: the compiler proved rcode == 0 and kept only entry 0. It is not
+  indexed, so it is labelled `ijmp`. Its one target (0x1496f3) is CC, so it passes.
+  Labelling it `jtab` would only drop the RET probe.
+- **libstdc++: 4 jump tables without a bound** (0xf1ee9, 0xf1fb9, 0xf6ec9, 0xf6f99). The
+  scan reads exactly 22 entries each and stops at the next table.
+- **`/proc/self/exe` names the loader under `ld.so.cfi PROG` or `bincfi run`.**
+  `std::stacktrace` and libbacktrace then fail to symbolise (3 libstdc++ tests). Started
+  through `PT_INTERP` they pass. This is part of M5.
+- **gdb breakpoints in rewritten code do not hit** (3 coreutils tests skip themselves).
+  `r_brk` and the SystemTap probes are in the original code, so gdb does not see library
+  loads under the binCFI loader. This is part of M7 (`.bincfi.map`).
+- **libLLVM** (57 MB of code, loaded by BFD's LLVMgold plugin and by mesa) is beyond the
+  Python rewriter: about 7 minutes and 15 GB. Phase 2.

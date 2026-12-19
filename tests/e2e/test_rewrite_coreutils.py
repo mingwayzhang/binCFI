@@ -117,8 +117,9 @@ WORKLOADS = [
     ("sum", ["blob"]),
     ("cksum", ["blob"]),
     ("dd", ["if=blob", "of=/dev/stdout", "bs=1000", "count=3", "status=none"]),
-    # getopt_long returns from libc straight to a 1-byte return site in main (after a call
-    # to atexit, which tail-jumps into libc): the overlay must fall through it.
+    # main calls atexit, which tail-jumps into libc's __cxa_atexit; libc returns to a 3-byte
+    # return site right before the getopt loop's jump-table target: the overlay must fall
+    # through it (docs/cases.md OVL-2).
     ("id", ["root"]),
     ("id", ["-G", "-n", "root"]),
 ]
