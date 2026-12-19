@@ -4,6 +4,10 @@ load, rewritten by the code under test (`bincfi prewarm` with the built-in manif
 Rewriting ~200 modules takes about a minute on 8 cores, so the result is kept under
 ~/.cache/bincfi/test-apps/<hash of src/bincfi>/ and reused until the tool changes; older
 trees are removed when a new one is made.
+
+Store copies of the programs name the loader as their interpreter, so they also run on their
+own. /lib64/ld-bincfi64.so.2 is not installed by the tests; a short symlink in /tmp
+(`short_loader`) stands in for it.
 """
 
 from __future__ import annotations
@@ -11,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import os
 import shutil
+import stat
 from pathlib import Path
 
 import pytest
@@ -72,7 +77,33 @@ def tool_hash() -> str:
     return h.hexdigest()[:16]
 
 
+def short_loader(target: Path) -> Path:
+    """A path for the loader short enough for an in-place PT_INTERP edit (at most 27 bytes):
+    /tmp/bc<uid>-<tool hash>/ld, a symlink to `target`. The directory must be the user's own
+    and closed to others, or the suite stops (another user could plant a loader there)."""
+    uid = os.getuid()
+    for old in Path("/tmp").glob(f"bc{uid}-*"):
+        if not old.name.endswith(tool_hash()[:6]) and old.lstat().st_uid == uid:
+            shutil.rmtree(old, ignore_errors=True)
+    d = Path(f"/tmp/bc{uid}-{tool_hash()[:6]}")
+    d.mkdir(mode=0o700, exist_ok=True)
+    st = d.lstat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid or st.st_mode & 0o077:
+        pytest.fail(f"{d} is not a private directory of this user")
+    link = d / "ld"
+    if not link.is_symlink() or link.readlink() != target:
+        link.unlink(missing_ok=True)
+        link.symlink_to(target)
+    assert len(str(link)) <= len("/lib64/ld-linux-x86-64.so.2"), link
+    return link
+
+
 class AppRuntime:
+    """Two ways to run a program protected: through the loader (`bincfi run`: the loader
+    swaps in the store copy when it opens the program), and directly (the store copy itself,
+    started by the kernel, which runs the loader named by its PT_INTERP). Each returns the
+    argv and the file to execute."""
+
     def __init__(self, loader: Path, store: Path):
         self.loader = loader
         self.store = store
@@ -82,8 +113,15 @@ class AppRuntime:
         env.update(BINCFI_STORE=str(self.store), BINCFI_UNINSTRUMENTED="deny")
         return env
 
-    def argv(self, program: str, args: list[str]) -> list[str]:
-        return [str(self.loader), "--argv0", program, program, *args]
+    def through_loader(self, program: str, args: list[str]) -> tuple[list[str], None]:
+        return [str(self.loader), "--argv0", program, program, *args], None
+
+    def directly(self, program: str, args: list[str]) -> tuple[list[str], str]:
+        from bincfi import store
+
+        copy = store.lookup(self.store, program)
+        assert copy is not None, f"{program} is not in the store"
+        return [program, *args], str(copy)
 
 
 @pytest.fixture(scope="session")
@@ -104,7 +142,7 @@ def app_runtime() -> AppRuntime:
     manifest = deploy.default_manifest()
     for name in MANIFESTS:
         manifest += deploy.read_manifest(name)
-    entries = deploy.prewarm(programs, store, manifest=manifest)
+    entries = deploy.prewarm(programs, store, manifest=manifest, loader=short_loader(loader))
     failed = [f"{e.path or e.name}: {e.status} {e.error}" for e in entries if not e.ok]
     assert not failed, "prewarm failed:\n" + "\n".join(failed)
     originals = [e.path for e in entries]

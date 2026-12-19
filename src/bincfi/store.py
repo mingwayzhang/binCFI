@@ -77,15 +77,27 @@ def _atomic(dst: Path, produce, mode: int = 0o755) -> None:
         raise
 
 
-def put(root: str | os.PathLike, original: str | os.PathLike, **rewrite_options) -> Path:
+def put(
+    root: str | os.PathLike, original: str | os.PathLike, loader: str | os.PathLike | None = None, **rewrite_options
+) -> Path:
     """Rewrite `original` into the store (atomically) and return the store path. The
-    store's overrides for it are applied."""
+    store's overrides for it are applied.
+
+    The copy of a dynamically linked executable gets the binCFI loader (`loader`, default
+    the system-wide path) as its interpreter, like `bincfi rewrite` output, so it also runs
+    on its own. Under `bincfi run` the loader is already running: ld.so only records the
+    name as its own."""
+    from bincfi.deploy import LOADER, interpreter_for
     from bincfi.rewrite.rewriter import rewrite
 
-    bid = build_id_of(original)
+    image = ElfImage.from_path(original)
+    bid = image.build_id
+    if not bid:
+        raise ValueError(f"{original}: no build-id; the loader cannot find it in the store")
     dst = path_for(root, bid)
     relaxed = set(rewrite_options.pop("relax", ())) | set(read_overrides(root, bid))
-    _atomic(dst, lambda tmp: rewrite(original, tmp, relax=relaxed, **rewrite_options))
+    interp = interpreter_for(image, loader if loader is not None else LOADER)
+    _atomic(dst, lambda tmp: rewrite(original, tmp, relax=relaxed, interp=interp, **rewrite_options))
     return dst
 
 

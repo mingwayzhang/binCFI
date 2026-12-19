@@ -21,6 +21,33 @@ LOADER = Path("/lib64/ld-bincfi64.so.2")  # the instrumented loader, installed b
 SYSTEM_LOADER = Path("/lib64/ld-linux-x86-64.so.2")
 
 
+def interpreter_for(image: ElfImage, loader: str | os.PathLike = LOADER) -> str | None:
+    """The interpreter a rewritten copy of `image` gets: the binCFI loader for a dynamically
+    linked executable, so that the copy runs on its own (`./prog.cfi`: the kernel starts the
+    binCFI loader, which finds the store as it does under `bincfi run`); None for a module
+    that keeps its own (shared libraries, ld.so, static executables)."""
+    if image.kind in ("exec", "pie") and image.interp is not None:
+        return str(loader)
+    return None
+
+
+def launch(program: Path, args: list[str], loader: Path, root: Path) -> tuple[Path | None, list[str]]:
+    """How `bincfi run` starts `program`: (file to execute, argv).
+
+    A dynamically linked program runs under the binCFI loader, which swaps in store copies
+    as it opens the program and its libraries. A static program has no interpreter, and
+    glibc's loader, given one, re-executes it by its path: the original would run, unchecked.
+    Its rewritten copy is self-contained, so the store copy is executed instead (None if the
+    store has none). A file that is not a readable ELF goes to the loader, which reports it."""
+    try:
+        static = ElfImage.from_path(program).interp is None
+    except Exception:
+        static = False
+    if static:
+        return store.lookup(root, program), [str(program), *args]
+    return loader, [str(loader), str(program), *args]
+
+
 def install_loader(dest: Path = LOADER, source: Path = SYSTEM_LOADER, **rewrite_options) -> Path:
     """Rewrite `source` and put it at `dest` atomically (a temporary file in the same
     directory, renamed). Writing to /lib64 needs root."""
@@ -205,14 +232,20 @@ def prewarm(
     jobs: int | None = None,
     force: bool = False,
     progress: Callable[[PrewarmEntry], None] | None = None,
+    exclude: Iterable[Path] = (),
     **rewrite_options,
 ) -> list[PrewarmEntry]:
     """Rewrite into the store every module the programs and the manifest need that it does
     not have yet (all of them with `force`), `jobs` at a time in separate processes, largest
-    first. Modules with the same build-id are rewritten once."""
+    first. Modules with the same build-id are rewritten once. `exclude`: files to leave out
+    (a program `bincfi rewrite` has just written a copy of). `rewrite_options` go to
+    `store.put` (`loader`, `original_code`)."""
     entries: list[PrewarmEntry] = []
     pending: dict[str, list[PrewarmEntry]] = {}
+    skip = {os.path.realpath(p) for p in exclude}
     for name, path in prewarm_modules(programs, manifest):
+        if path is not None and os.path.realpath(path) in skip:
+            continue
         if path is None:
             entries.append(PrewarmEntry(name, None, "not found"))
             continue

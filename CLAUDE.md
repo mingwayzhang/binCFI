@@ -53,6 +53,7 @@ docs/cases.md    every exceptional case fixed: transfer type, binary/function, s
 - A hijack test must compute its bad target at run time: any address the code takes as a constant (`lea f+4(%rip)`, even folded by the compiler) is a code-pointer target by policy. In a non-PIE program `&libc_function` is the program's own canonical PLT entry (a constant there): look it up with `dlsym`.
 - **Every fix made for a specific binary or code shape gets an entry in [docs/cases.md](docs/cases.md)** (next free ID in its area), in the same commit as the fix; cite the ID in the test or code comment.
 - Before committing an analysis change, run `scripts/compare_analysis.py --base HEAD` on the modules it was made for and a few large unrelated ones (libc, libstdc++, python3.12, perl): every target a table lost must be explained.
+- Rewritten executables must work in both launches: directly (`./prog.cfi`, kernel starts the loader from PT_INTERP) and through the loader (`bincfi run`). Tests that need a direct launch give the copy a short `/tmp` symlink as interpreter (`short_loader_path` fixture in tests/modcheck, `short_loader` in tests/apps) until `/lib64/ld-bincfi64.so.2` is installed.
 - Whole-process tests use the `cfi_runtime` fixture (tests/conftest.py): the rewritten loader and a session store with rewritten libc; `cfi_runtime.run([prog, args])`.
 
 ## 常用命令 / Common Commands
@@ -66,17 +67,19 @@ make -C tests/corpus -j          # build the test corpus (needs gcc, g++, clang)
 make -C tests/corpus CONFIGS=gcc-pie-O2   # one configuration only
 uv run bincfi --help             # the CLI
 uv run bincfi analyze /usr/bin/ls [-o ls.json]   # M1: disassembly, targets by class, jump tables
-uv run bincfi rewrite /usr/bin/ls -o /tmp/ls.cfi [--keep-asm DIR] [--original-code int3|keep] [--keep-interp | --loader PATH] [--relax SITE]
-                                 # executables get PT_INTERP /lib64/ld-bincfi64.so.2 unless --keep-interp
+uv run bincfi rewrite /usr/bin/ls -o /tmp/ls.cfi [--prewarm] [--keep-asm DIR] [--original-code int3|keep] [--keep-interp | --loader PATH] [--relax SITE]
+                                 # executables get PT_INTERP /lib64/ld-bincfi64.so.2 unless --keep-interp: they run as ./ls.cfi
+                                 # (--prewarm: also rewrite what it loads into the store; otherwise a note names what is missing)
 uv run bincfi rewrite /lib64/ld-linux-x86-64.so.2 -o /tmp/ld.so.cfi   # the instrumented loader (or: sudo .venv/bin/bincfi install-loader)
 uv run bincfi store put /lib/x86_64-linux-gnu/libc.so.6 [--store DIR]   # rewritten copy into the store (default ~/.cache/bincfi/store)
 BINCFI_STORE=DIR /tmp/ld.so.cfi /usr/bin/ls      # whole process under binCFI (or: bincfi run --loader /tmp/ld.so.cfi ls)
+                                 # store copies of executables also run directly: "$(bincfi store path PROG | cut -d' ' -f2)" args
 uv run bincfi audit /usr/bin/ls                  # which modules the store has
 uv run bincfi prewarm /usr/bin/perl --manifest perl [--store DIR] [-j N]   # rewrite everything a program loads (deps, NSS, libgcc_s, manifests) into the store
 uv run bincfi sites FILE [--all] [--site ADDR]   # a rewritten file's indirect-branch sites: label, policy, evidence, relaxed
 uv run bincfi override add|remove|list ORIGINAL [SITE...] [--reason TEXT]   # relax a mislabelled jump to CALL-then-RET (store copy patched by rename)
 uv run scripts/coreutils_check.py [--original-code keep] [--loader system]   # coreutils make check, whole-process by default; builds coreutils 9.4 under ~/.cache/bincfi
-uv run scripts/libstdcxx_check.py [--filter REGEX] [--libs-only]   # libstdc++'s test suite (GCC 13.3.0), each test original vs whole-process deny mode; ~10 min first run, ~3 min after
+uv run scripts/libstdcxx_check.py [--filter REGEX] [--libs-only] [--launch loader|direct|both]   # libstdc++'s test suite (GCC 13.3.0), each test original vs whole-process deny mode; ~10 min first run, ~3 min after
 uv run scripts/fetch_debuginfo.py $(dpkg -L coreutils | grep /usr/bin/)   # debug symbols for ground-truth tests
 uv run scripts/target_stats.py FILE... [--json OUT]       # targets by class, table sizes, ES-only share, IFUNC (resolvers outside CALL must be 0), sites by label
 uv run scripts/compare_analysis.py --base HEAD FILE...   # analysis diff against a revision; exit 1 if a table lost a target

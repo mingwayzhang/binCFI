@@ -2,7 +2,9 @@
 programs run as a whole process under the binCFI loader, every module rewritten, in `deny`
 mode (a module missing from the store stops the process). Each scenario runs the original
 and the protected program in identical scratch directories and compares exit codes, stdout,
-stderr and the files they write.
+stderr and the files they write. The protected program runs twice: through the loader
+(`bincfi run`), and directly as its rewritten copy, which the kernel starts with the binCFI
+loader from its PT_INTERP (argv[0] stays the original path).
 
 Programs started by a protected process run unprotected until M5 (exec following), so each
 step runs the program under test directly; scenarios avoid features that spawn children.
@@ -430,7 +432,8 @@ SCENARIO_NAMES = ["bash", "perl", "python3", "vim", "git", "curl", "openssl", "s
                   "genrb", "derb", "sgdisk", "pdftoppm", "pdftocairo", "pdffonts", "pdftohtml"]
 
 
-def _run(sc: Scenario, workdir: Path, home: Path, wrap, env_extra: dict[str, str]):
+def _run(sc: Scenario, workdir: Path, home: Path, launch, env_extra: dict[str, str]):
+    """`launch(program, args)` gives the argv and the file to execute (None: argv[0])."""
     workdir.mkdir()
     for name, data in sc.files.items():
         (workdir / name).parent.mkdir(parents=True, exist_ok=True)
@@ -449,7 +452,8 @@ def _run(sc: Scenario, workdir: Path, home: Path, wrap, env_extra: dict[str, str
     }
     steps = []
     for args in sc.steps:
-        p = subprocess.run(wrap(sc.program, args), cwd=workdir, env=env, input=sc.stdin or b"",
+        argv, executable = launch(sc.program, args)
+        p = subprocess.run(argv, executable=executable, cwd=workdir, env=env, input=sc.stdin or b"",
                            capture_output=True, timeout=180, check=False)
         steps.append((args[:3], p.returncode, p.stdout, p.stderr))
     outputs = {n: (workdir / n).read_bytes() if (workdir / n).exists() else None for n in sc.outputs}
@@ -463,13 +467,14 @@ def test_app_behaves_the_same(name, app_runtime, keys, http_url, made, tmp_path)
         pytest.skip(f"{sc.program} is not installed (tests/apps/README.md)")
     home = tmp_path / "home"
     home.mkdir()
-    expected = _run(sc, tmp_path / "original", home, lambda prog, args: [prog, *args], {})
-    actual = _run(sc, tmp_path / "protected", home, app_runtime.argv, app_runtime.env({}))
+    expected = _run(sc, tmp_path / "original", home, lambda prog, args: ([prog, *args], None), {})
     for args, code, _, err in expected[0]:
         assert code == 0, f"the original fails at {args}: {err.decode(errors='replace')[-500:]}"
-    for (args, *exp), (_, *act) in zip(expected[0], actual[0]):
-        assert act == exp, (
-            f"{name} {args}: exit {exp[0]} -> {act[0]}\n"
-            f"stderr: {act[2].decode(errors='replace')[-1000:]}"
-        )
-    assert actual[1] == expected[1], f"{name}: output files differ"
+    for how, launch in (("through the loader", app_runtime.through_loader), ("directly", app_runtime.directly)):
+        actual = _run(sc, tmp_path / how.replace(" ", "-"), home, launch, app_runtime.env({}))
+        for (args, *exp), (_, *act) in zip(expected[0], actual[0]):
+            assert act == exp, (
+                f"{name} {args}, {how}: exit {exp[0]} -> {act[0]}\n"
+                f"stderr: {act[2].decode(errors='replace')[-1000:]}"
+            )
+        assert actual[1] == expected[1], f"{name}, {how}: output files differ"

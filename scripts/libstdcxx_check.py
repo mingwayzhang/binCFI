@@ -20,10 +20,14 @@
    libatomic, libc, testsuite_shared.so), the NSS modules glibc dlopens and the gconv
    modules (iconv, codecvt). The tree is keyed by a hash of the tool's source, so a changed
    tool never reuses old rewrites.
-4. Runs each test twice in fresh directories holding the data files it names (and its .in
+4. Runs each test in fresh directories holding the data files it names (and its .in
    file on stdin for the interactive *_xin tests, which the DejaGnu harness skips): as the
-   original program, and as `ld.so.cfi --argv0 T T` with BINCFI_UNINSTRUMENTED=deny (with
-   --libs-only the program stays original and the mode is quiet). Compares exit status,
+   original program, and protected with BINCFI_UNINSTRUMENTED=deny, launched as `--launch`
+   says: `loader` runs `ld.so.cfi T` as `bincfi run` does (a static T runs as its store copy:
+   glibc's loader would re-execute the original), `direct` runs the test's store
+   copy itself with argv[0] T (the kernel starts the loader from its PT_INTERP, a short
+   /tmp symlink standing in for /lib64/ld-bincfi64.so.2), `both` does both. With
+   --libs-only the program stays original, the mode is quiet and only `loader` applies. Compares exit status,
    stdout and stderr, with addresses masked (debug-mode diagnostics print them); a test whose
    results differ runs twice more on both sides, and only a difference that repeats is
    reported. Most tests that fail in both runs are meant to: the debug-mode and *_neg tests
@@ -41,6 +45,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -70,8 +75,8 @@ TIMEOUT = 60
 # Tests whose results are expected to differ, and why.
 KNOWN = {
     # std::stacktrace's libbacktrace reads line tables from /proc/self/exe, which names the
-    # loader under `ld.so.cfi PROG` (exec handling, M5). Started through its PT_INTERP, the
-    # rewritten program passes.
+    # loader under `ld.so.cfi PROG` (exec handling, M5). Started directly (--launch direct),
+    # the rewritten program passes.
     "19_diagnostics/stacktrace/entry.cc": "/proc/self/exe is the loader under bincfi run",
     "19_diagnostics/stacktrace/stacktrace.cc": "/proc/self/exe is the loader under bincfi run",
     # The same for the backtrace a debug-mode failure prints (_GLIBCXX_DEBUG_BACKTRACE).
@@ -331,6 +336,25 @@ def tool_hash() -> str:
     return h.hexdigest()[:16]
 
 
+def short_loader(target: Path) -> Path:
+    """/tmp/bx<uid>-<tool hash>/ld -> `target`: short enough for PT_INTERP (27 bytes), in a
+    directory that must be the user's own and closed to others."""
+    uid = os.getuid()
+    for old in Path("/tmp").glob(f"bx{uid}-*"):
+        if not old.name.endswith(tool_hash()[:6]) and old.lstat().st_uid == uid:
+            shutil.rmtree(old, ignore_errors=True)
+    d = Path(f"/tmp/bx{uid}-{tool_hash()[:6]}")
+    d.mkdir(mode=0o700, exist_ok=True)
+    st = d.lstat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid or st.st_mode & 0o077:
+        sys.exit(f"{d} is not a private directory of this user")
+    link = d / "ld"
+    if not link.is_symlink() or link.readlink() != target:
+        link.unlink(missing_ok=True)
+        link.symlink_to(target)
+    return link
+
+
 def make_runtime(workdir: Path, programs: list[Path], extra: list[Path], original_code: str, libs_only: bool) -> tuple[Path, Path]:
     sys.path.insert(0, str(REPO / "src"))
     from bincfi import deploy
@@ -354,7 +378,8 @@ def make_runtime(workdir: Path, programs: list[Path], extra: list[Path], origina
     counts: dict[str, int] = {}
     failed = []
     jobs = max(1, min(16, (os.cpu_count() or 2) - 2))
-    for e in deploy.prewarm(programs, store, manifest=manifest, jobs=jobs, original_code=original_code):
+    for e in deploy.prewarm(programs, store, manifest=manifest, jobs=jobs, original_code=original_code,
+                            loader=short_loader(loader)):
         counts[e.status] = counts.get(e.status, 0) + 1
         if not e.ok:
             failed.append(f"  {e.status} {e.path or e.name} {e.error}")
@@ -378,7 +403,8 @@ class Outcome:
         return (self.status, ADDRESS.sub(b"0x?", self.stdout), ADDRESS.sub(b"0x?", self.stderr))
 
 
-def run_once(test: Test, exe: Path, where: Path, argv: list[str], env: dict[str, str], build: Path) -> Outcome:
+def run_once(test: Test, exe: Path, where: Path, argv: list[str], env: dict[str, str], build: Path,
+             executable: Path | None = None) -> Outcome:
     shutil.rmtree(where, ignore_errors=True)
     where.mkdir(parents=True)
     for f in test.files:
@@ -387,7 +413,8 @@ def run_once(test: Test, exe: Path, where: Path, argv: list[str], env: dict[str,
     (where / "testsuite_shared.so").symlink_to(build / "testsuite_shared.so")
     try:
         with open(test.stdin or os.devnull, "rb") as stdin:
-            p = subprocess.run(argv, cwd=where, env=env, capture_output=True, timeout=test.timeout, stdin=stdin)
+            p = subprocess.run(argv, executable=executable, cwd=where, env=env, capture_output=True,
+                               timeout=test.timeout, stdin=stdin)
         status: int | str = p.returncode
         out, err = p.stdout, p.stderr
     except subprocess.TimeoutExpired as exc:
@@ -402,7 +429,11 @@ def main() -> int:
     ap.add_argument("--filter", help="only tests whose path matches this regular expression")
     ap.add_argument("--libs-only", action="store_true", help="rewrite the libraries only; test programs stay original")
     ap.add_argument("--original-code", choices=("int3", "keep"), default="int3")
+    ap.add_argument("--launch", choices=("loader", "direct", "both"), default="loader",
+                    help="run the protected test through the loader (bincfi run), as its rewritten copy, or both")
     args = ap.parse_args()
+    if args.libs_only and args.launch != "loader":
+        ap.error("--libs-only keeps the test programs original: only --launch loader applies")
     workdir: Path = args.workdir.resolve()
     workdir.mkdir(parents=True, exist_ok=True)
 
@@ -437,48 +468,76 @@ def main() -> int:
                    BINCFI_LOG=str(log_file))
     runs = workdir / "run"
 
-    def both(t: Test) -> tuple[Outcome, Outcome]:
+    sys.path.insert(0, str(REPO / "src"))
+    from bincfi import deploy as bdeploy
+    from bincfi import store as bstore
+
+    launches = ["loader", "direct"] if args.launch == "both" else [args.launch]
+
+    def run_all(t: Test) -> tuple[Outcome, dict[str, Outcome]]:
+        """The original's outcome and the protected program's under each launch."""
         exe = exe_path(build, t)
         tag = t.name.removesuffix(".cc").replace("/", "__")
         o = run_once(t, exe, runs / tag / "orig", [str(exe)], base, build)
-        c = run_once(t, exe, runs / tag / "cfi", [str(loader), "--argv0", str(exe), str(exe)], cfi_env, build)
-        return o, c
+        cs = {}
+        for how in launches:
+            if how == "loader":  # as `bincfi run`: static tests run as their store copy
+                file, argv = bdeploy.launch(exe, [], loader, store)
+                cs[how] = (run_once(t, exe, runs / tag / how, argv, cfi_env, build, executable=file) if file
+                           else Outcome("not in the store", b"", b""))
+            elif (copy := bstore.lookup(store, exe)) is None:
+                cs[how] = Outcome("not in the store", b"", b"")
+            else:
+                cs[how] = run_once(t, exe, runs / tag / how, [str(exe)], cfi_env, build, executable=copy)
+        return o, cs
 
-    def judged(t: Test) -> tuple[str, Outcome, Outcome]:
-        o, c = both(t)
+    def differing(o: Outcome, cs: dict[str, Outcome]) -> list[str]:
+        return [how for how, c in cs.items() if c.key() != o.key()]
+
+    def judged(t: Test) -> tuple[str, Outcome, dict[str, Outcome], list[str]]:
+        """Verdict, outcomes, and the launches whose result differs from the original's."""
+        o, cs = run_all(t)
         same = "pass" if o.status == 0 else "fail-both"
-        if o.key() == c.key():
+        bad = differing(o, cs)
+        if not bad:
             shutil.rmtree(runs / t.name.removesuffix(".cc").replace("/", "__"), ignore_errors=True)
-            return same, o, c
-        seen = [(o, c)]
+            return same, o, cs, []
+        seen = [(o, cs)]
         for _ in range(2):  # timing-dependent tests: a real difference repeats
-            o2, c2 = both(t)
-            if o2.key() == c2.key():
-                return "flaky", o2, c2
-            seen.append((o2, c2))
-        if len({x.key() for x, _ in seen}) > 1 and all(x.status == y.status for x, y in seen):
-            return same + " (output varies)", o, c  # the original's own output changes run to run
-        return "differ", o, c
+            o2, cs2 = run_all(t)
+            if not differing(o2, cs2):
+                return "flaky", o2, cs2, []
+            seen.append((o2, cs2))
+        if len({x.key() for x, _ in seen}) > 1 and all(x.status == c.status for x, y in seen for c in y.values()):
+            return same + " (output varies)", o, cs, []  # the original's own output changes run to run
+        return "differ", o, cs, bad
 
-    log(f"running {len(tests)} tests twice with {args.jobs} jobs")
+    def known(name: str, bad: list[str]) -> bool:
+        """KNOWN differences are those of the loader launch (/proc/self/exe)."""
+        return name in KNOWN and bad == ["loader"]
+
+    log(f"running {len(tests)} tests, original and {' and '.join(launches)}, with {args.jobs} jobs")
     t0 = time.monotonic()
     with ThreadPoolExecutor(args.jobs) as ex:
         results = dict(zip((t.name for t in tests), ex.map(judged, tests)))
     log(f"  {time.monotonic() - t0:.0f} s")
 
     counts: dict[str, int] = {}
-    report = {"version": VERSION, "skipped": {t.name: t.skip for t in skipped}, "unbuilt": unbuilt, "results": {}}
-    for name, (verdict, o, c) in sorted(results.items()):
+    report = {"version": VERSION, "launch": launches, "skipped": {t.name: t.skip for t in skipped},
+              "unbuilt": unbuilt, "results": {}}
+    for name, (verdict, o, cs, bad) in sorted(results.items()):
         counts[verdict] = counts.get(verdict, 0) + 1
-        report["results"][name] = verdict
-        if verdict == "differ" and name in KNOWN:
+        report["results"][name] = verdict if not bad else f"{verdict} ({', '.join(bad)})"
+        if verdict == "differ" and known(name, bad):
             log(f"known difference {name}: {KNOWN[name]}")
         elif verdict == "differ":
-            log(f"DIFFER {name}: original {o.status}, binCFI {c.status}")
-            for label, a, b in (("stdout", o.stdout, c.stdout), ("stderr", o.stderr, c.stderr)):
-                if a != b:
-                    log(f"    {label} original: {a[-300:]!r}")
-                    log(f"    {label} binCFI:   {b[-300:]!r}")
+            for how in bad:
+                c = cs[how]
+                log(f"DIFFER {name} ({how}): original {o.status}, binCFI {c.status}")
+                for label, a, b in (("stdout", o.stdout, c.stdout), ("stderr", o.stderr, c.stderr)):
+                    if a != b:
+                        log(f"    {label} original: {a[-300:]!r}")
+                        log(f"    {label} binCFI:   {b[-300:]!r}")
     (workdir / "results.json").write_text(json.dumps(report, indent=1))
     log(f"results: {counts}; did not compile {len(unbuilt)}; not for this target {len(skipped)}")
     log(f"details in {workdir / 'results.json'}")
@@ -487,8 +546,8 @@ def main() -> int:
         log(f"binCFI log ({len(lines)} lines), first lines:")
         for line in lines[:10]:
             log(f"    {line}")
-    bad = [n for n, (v, _, _) in results.items() if v == "differ" and n not in KNOWN]
-    return 1 if bad else 0
+    unexpected = [n for n, (v, _, _, bad) in results.items() if v == "differ" and not known(n, bad)]
+    return 1 if unexpected else 0
 
 
 if __name__ == "__main__":

@@ -358,6 +358,26 @@ Open cases, and residue that was explained but not changed, are listed at the en
 - **Test:** `test_elf_reader::test_dynamic_symbols_when_nothing_is_hashed`.
 - **Commit:** b2c3291.
 
+### TGT-7 IFUNC resolvers of a static executable
+- **Transfer:** indirect call from glibc's static start-up to each IFUNC resolver
+  (`apply_irel` in `__libc_start_main`: `call *0x10(%r15)`).
+- **Where:** every statically linked glibc program; found in libstdc++ tests
+  `30_threads/{this_thread,jthread}/95989.cc` (`-static`), resolver `__wcpncpy_ifunc`.
+- **Shape:** the program has no dynamic segment. Its `R_X86_64_IRELATIVE` relocations are in
+  the allocated section `.rela.iplt`, between `__rela_iplt_start` and `__rela_iplt_end`, and
+  the start-up code applies them itself.
+- **Symptom:** the reader took relocations only from the dynamic segment, so TGT-4 never saw
+  these resolvers. The rewritten program stopped at start-up with "CFI violation: icall".
+  M2 tested static programs only without libc, and under the loader a static program ran as
+  the original (LDR-4), so this showed up only once rewritten programs ran directly.
+- **Fix:** without a dynamic segment, `ElfImage.relocations` reads the allocated RELA
+  sections (`elf/reader.py`). Non-allocated ones (`--emit-relocs`) are not read.
+- **Why:** these are the relocations the program applies to itself at run time, exactly what
+  the dynamic tables are for a dynamically linked module.
+- **Test:** `test_deploy::test_rewritten_static_program_runs_on_its_own`;
+  `scripts/libstdcxx_check.py --launch both`.
+- **Commit:** the direct-execution commit (2026-12-19).
+
 ## Labelling of indirect jumps
 
 ### LBL-1 ld.so tail-calls an exported-only libc function
@@ -584,6 +604,23 @@ Open cases, and residue that was explained but not changed, are listed at the en
 - **Test:** `test_modcheck::test_wrong_loader_is_reported_once`.
 - **Commit:** 9ec659f.
 
+### LDR-4 glibc's loader re-executes a static program
+- **Transfer:** `execve` by ld.so itself: `ld.so.cfi PROG` (`bincfi run`) with a static PROG.
+- **Where:** found with the libstdc++ `-static` tests (TGT-7).
+- **Shape:** rtld, given a program without an interpreter, executes it again by its path.
+  The open-time swap never sees it, and the new process image is the original program with
+  no loader at all.
+- **Symptom:** under `bincfi run` a static program ran unprotected, even in deny mode, with no
+  message.
+- **Fix:** `bincfi run` decides the launch itself (`deploy.launch`): a static program runs as
+  its store copy, which is self-contained (no interpreter: `deploy.interpreter_for`). If the
+  store has no copy, the loader's modes apply: warn, deny (exit 126) or quiet.
+  `libstdcxx_check.py`'s loader launch does the same.
+- **Open:** `ld.so.cfi PROG` typed by hand still lets rtld run the original. The loader's
+  `execve` hook belongs with exec handling (M5).
+- **Test:** `test_deploy::test_run_static_program`, `test_deploy::test_run_dynamic_program`.
+- **Commit:** the direct-execution commit (2026-12-19).
+
 ## Deployment: what deny mode caught
 
 ### DEP-1 glibc's own dlopen modules
@@ -620,6 +657,8 @@ Open cases, and residue that was explained but not changed, are listed at the en
   Labelling it `jtab` would only drop the RET probe.
 - **libstdc++: 4 jump tables without a bound** (0xf1ee9, 0xf1fb9, 0xf6ec9, 0xf6f99). The
   scan reads exactly 22 entries each and stops at the next table.
+- **`ld.so.cfi PROG` with a static PROG runs the original** (LDR-4): `bincfi run` avoids it;
+  the loader itself needs the M5 `execve` hook.
 - **`/proc/self/exe` names the loader under `ld.so.cfi PROG` or `bincfi run`.**
   `std::stacktrace` and libbacktrace then fail to symbolise (3 libstdc++ tests). Started
   through `PT_INTERP` they pass. This is part of M5.

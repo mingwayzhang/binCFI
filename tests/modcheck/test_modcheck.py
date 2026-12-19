@@ -289,3 +289,57 @@ def test_kernel_loaded_original_program_is_reported(progs, cfi_runtime, short_lo
     after = original(exe, "reload", progs.a, env=cfi_runtime.env())
     assert after.returncode == 0, after
     assert warned(after.stderr) == [str(exe).encode()], after.stderr
+
+
+def test_rewritten_program_runs_as_it_is(progs, cfi_runtime, short_loader_path, tmp_path):
+    """`./host.cfi` with nothing in front and no BINCFI_* variable: the kernel starts the
+    binCFI loader named by PT_INTERP, which finds the store where it does for `bincfi run`
+    (here $XDG_CACHE_HOME/bincfi/store standing in for ~/.cache). An empty stderr means
+    every module came from the store (a module that did not would be warned about). The
+    same file also runs through the loader, and a store copy of the program runs on its own."""
+    cache = tmp_path / "cache"
+    (cache / "bincfi").mkdir(parents=True)
+    own_store = cache / "bincfi" / "store"
+    shutil.copytree(cfi_runtime.store, own_store)  # libc, plugins a and b
+    env = {k: v for k, v in os.environ.items() if not k.startswith("BINCFI_")}
+    env["XDG_CACHE_HOME"] = str(cache)
+    args = ["reload", progs.a, progs.b]
+    expected = original(progs.host, *args).stdout
+
+    exe = tmp_path / "host.cfi"
+    rewrite(progs.host, exe, interp=str(short_loader_path))
+    for how, r in (
+        ("directly", original(exe, *args, env=env)),
+        ("through the loader", cfi_runtime.run([exe, *args], env=env)),
+    ):
+        assert (r.returncode, r.stdout, r.stderr) == (0, expected, b""), (how, r)
+
+    copy = store.put(own_store, progs.host, loader=short_loader_path)
+    r = subprocess.run([str(progs.host), *map(str, args)], executable=copy, capture_output=True, timeout=60, env=env)
+    assert (r.returncode, r.stdout, r.stderr) == (0, expected, b""), r
+    deny = dict(env, BINCFI_UNINSTRUMENTED="deny")
+    hijack = subprocess.run([str(progs.host), "body", str(progs.a)], executable=copy, capture_output=True, env=deny)
+    assert hijack.returncode == -signal.SIGABRT, hijack
+    assert hijack.stderr.startswith(b"binCFI: CFI violation: icall at 0x"), hijack.stderr
+
+
+def test_installed_loader(progs, cfi_runtime, tmp_path):
+    """With /lib64/ld-bincfi64.so.2 installed (`sudo bincfi install-loader`), a `bincfi
+    rewrite` output with its default interpreter runs as `./host.cfi`."""
+    from bincfi import deploy
+    from bincfi.elf import ElfImage
+
+    if not deploy.LOADER.exists():
+        pytest.skip(f"{deploy.LOADER} is not installed (sudo .venv/bin/bincfi install-loader)")
+    if ElfImage.from_path(deploy.LOADER).build_id != ElfImage.from_path(deploy.SYSTEM_LOADER).build_id:
+        pytest.skip(f"{deploy.LOADER} was made from another glibc: install it again")
+    cache = tmp_path / "cache"
+    (cache / "bincfi").mkdir(parents=True)
+    shutil.copytree(cfi_runtime.store, cache / "bincfi" / "store")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("BINCFI_")}
+    env["XDG_CACHE_HOME"] = str(cache)
+    exe = tmp_path / "host.cfi"
+    rewrite(progs.host, exe, interp=str(deploy.LOADER))
+    args = ["reload", progs.a, progs.b]
+    r = original(exe, *args, env=env)
+    assert (r.returncode, r.stdout, r.stderr) == (0, original(progs.host, *args).stdout, b""), r

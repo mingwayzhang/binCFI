@@ -3,7 +3,7 @@
 > 这份文件是本项目的持久记忆。每个新对话开工时先读它,收尾时更新它。
 > This file is the project's persistent memory. Read it at the start of each session; update it at the end.
 
-_最后更新 / Last updated: 2026-12-19 (M4 and libstdc++ verification committed as `7ad7708`; analysis scripts and the case catalogue docs/cases.md added; next: direct execution of rewritten programs; loader not yet installed system-wide)_
+_最后更新 / Last updated: 2026-12-19 (direct execution: rewritten programs run as `./prog` through the installed `/lib64/ld-bincfi64.so.2`, and through the loader; static programs fixed (TGT-7, LDR-4); open decisions: system store for setuid/no-HOME, loader reinstall after glibc updates)_
 
 ## 已完成 / Done
 
@@ -71,14 +71,25 @@ _最后更新 / Last updated: 2026-12-19 (M4 and libstdc++ verification committe
   - `docs/cases.md`: 43 cases (DIS 7, JT 10, TGT 6, LBL 6, RW 6, OVL 3, LDR 3, DEP 2) plus open/residue items, each with transfer type, module/function, shape, symptom, fix, justification, test, commit. Convention in CLAUDE.md: every binary-specific fix adds an entry in the same commit.
   - Found while writing it: the coreutils `id` case (OVL-2) is a 3-byte `nopl` return site after `call atexit`, not 1 byte; libc's one notrack jump without a table (0x1494c4, resolver) is a switch reduced to entry 0 whose target is CC, so it passes (residue, not a bug).
 
+- 2026-12-19: 直接运行 / Direct execution (user request: rewritten programs run as `./prog`, and also through the loader; approved "proceed" 2026-12-19):
+  - Already there since M3: `bincfi rewrite` sets PT_INTERP to `/lib64/ld-bincfi64.so.2`, and the loader finds the store from BINCFI_STORE / XDG_CACHE_HOME / HOME. Missing were: store copies of executables kept the system PT_INTERP, nothing filled the store from `rewrite`, and no suite ran rewritten programs directly.
+  - `deploy.interpreter_for` (one rule for `rewrite` and the store: dynamically linked exec/pie get the loader), `store.put(..., loader=)`, `--loader` on `store put` and `prewarm`, `prewarm(exclude=)`; `bincfi rewrite --prewarm [--manifest] [--store] [-j]`; without it `rewrite` names the modules the store lacks.
+  - Tests: `tests/modcheck` `test_rewritten_program_runs_as_it_is` (no BINCFI_* variable, store via XDG_CACHE_HOME, empty stderr: a `rewrite` output directly and through the loader, a store copy directly, a hijack in the directly run copy stops) and `test_installed_loader` (skips until `/lib64/ld-bincfi64.so.2` is installed and matches the system ld.so); unit tests for store-copy interpreters and `rewrite --prewarm`; the app suite runs each scenario through the loader and directly (store copy, argv[0] the original path): 33/33 both ways; `scripts/libstdcxx_check.py --launch loader|direct|both`.
+  - The user installed the loader (`sudo bincfi install-loader`, 2026-12-19): `bincfi rewrite /usr/bin/ls -o ls.cfi --prewarm; ./ls.cfi` runs through `/lib64/ld-bincfi64.so.2` with the default store, output identical, nothing uninstrumented in deny mode; `test_installed_loader` passes.
+  - Found by `libstdcxx_check.py --launch both` (docs/cases.md): TGT-7, a static glibc program's IFUNC resolvers are listed in `.rela.iplt` (no dynamic segment), so the rewritten program stopped at start-up; the reader now reads allocated RELA sections of static executables. LDR-4, glibc's loader re-executes a static program by path, so under `bincfi run` the original ran unprotected even in deny mode; `bincfi run` (`deploy.launch`) now runs a static program's store copy itself (no copy: warn/deny/quiet), and so does the libstdc++ runner's loader launch. `ld.so.cfi PROG` by hand remains open until the M5 execve hook.
+  - Results: 1408 tests pass, 33 skipped (app suite without `--apps`); app suite 33/33 through the loader and directly; libstdc++ suite `--launch both`: 5185 pass, 335 fail in both, 2 pass with varying output, 3 differ only through the loader (`/proc/self/exe`, M5; they pass run directly); `compare_analysis.py --base HEAD`: libc, ld.so, python3.12, ls unchanged, a static test program +33 CK (its IFUNC resolvers).
+  - Caveats (docs/design.md): run directly, `/proc/self/exe`, `AT_EXECFN` and `$ORIGIN` refer to the rewritten file (LLVM tools use `$ORIGIN/../lib`); under AT_SECURE or without HOME the loader finds no store and every library loads uninstrumented (warned).
+
 ## 进行中 / In Progress
 
-- `sudo bincfi install-loader` (writes `/lib64/ld-bincfi64.so.2`) has not been run: it needs the user. Until then tests use the loader through `ld.so.cfi prog` or a short `/tmp` symlink as PT_INTERP.
+- (none)
 
 ## 下一步 / Next
 
 - Performance, later: tail-call sites could use the cheaper function-boundary lookup protocol (dead red zone and flags at a tail call); kept on the jump protocol for now so one rel32 switches a site's policy.
-- Direct execution (user request 2026-12-19): rewritten executables must run as `./prog` (PT_INTERP to the binCFI loader, store found from HOME/XDG) as well as through the loader; store copies of executables get the loader PT_INTERP; tests for both launch modes.
+- Reinstall the loader after every glibc update (`sudo bincfi install-loader`): an old rewritten ld.so with a new libc is a mismatch glibc does not support, and every directly run program would break. Proposed: a dpkg trigger on libc6 that reinstalls it. Needs the user's decision (now or M7).
+- M5: hook ld.so's execve so that `ld.so.cfi PROG` with a static PROG runs its store copy or applies the mode (LDR-4).
+- Store for setuid programs and processes without HOME (services, sudo): the loader ignores the environment under AT_SECURE, so no store is found; a root-owned system store (e.g. /var/cache/bincfi/store) would cover them. Needs a decision.
 - C++ overhead (Phase 2 input): returns dominate small-function C++ (map/string 4.3x, throw/catch 4.9x); see the overhead item below for the candidates.
 - After analysis changes, rerun `scripts/libstdcxx_check.py` (~3 min after the first run) besides coreutils: it rewrites 5,500 C++ programs and found the borrowed-bound bug that no other check did.
 - Ask the user to install the rest of the CLI app suite (`sudo apt install lynx openssh-server tshark sqlite3`) and write those scenarios; the GUI apps are M7.
@@ -145,4 +156,5 @@ _最后更新 / Last updated: 2026-12-19 (M4 and libstdc++ verification committe
 | 2026-12-19 | Data-pointer window 16 → 256 instructions | Only how far the first use is looked for; any use other than a load still means code pointer (the safe side). Unrolled crypto loads its table's address long before using it |
 | 2026-12-19 | Drop `DW_CFA_GNU_args_size` from an FDE's instructions before pyelftools decodes it | pyelftools 0.33 parses the opcode but its table decoder raises on it; the opcode only records outgoing argument bytes and changes no CFA or register rule, so dropping it is exact. Without it every function that pushes call arguments lost its frame state (70 in libstdc++) |
 | 2026-12-19 | The jump-table walk back ends at entries reached by callers it cannot see: direct call targets, exported and address-taken code (ES, CK) | Direct jumps into an entry are often tail calls; following them took one tail caller's check as the bound for every caller (std::format, false violation). Cold parts are only jumped to, so their bound check in the hot part is still found. An entry with no check of its own gets the unbounded scan, which stops at the next referenced address |
+| 2026-12-19 | Store copies of executables get the binCFI loader as PT_INTERP, the same rule as `bincfi rewrite` (`deploy.interpreter_for`) | User requirement: rewritten programs run as they are (`./prog`), as well as through the loader. Under `bincfi run` the field is only recorded as ld.so's name, so one store copy serves both launches. Tests stand in a short /tmp symlink (owned, 0700) for the system path until root installs it |
 | 2026-12-19 | libstdc++ verified with its own test suite, run differentially by our own runner (not DejaGnu): GCC 13.3.0 tests (the installed g++'s version) against the installed libstdc++ 14.2, test programs rewritten too | Matches the headers the tests are compiled with; DejaGnu needs a GCC build tree. Differential (original vs protected, same binary) makes environment failures harmless: a test failing in both runs is reported but not a finding |

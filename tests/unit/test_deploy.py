@@ -132,6 +132,19 @@ def test_rewrite_sets_the_bincfi_loader(built, tmp_path, capsys):
     assert _interp(out) == "/x/ld"
 
 
+def test_store_copies_of_executables_get_the_bincfi_loader(built, tmp_path):
+    """So that a store copy runs on its own, as `bincfi rewrite` output does; libraries keep
+    their (absent) interpreter."""
+    from bincfi import deploy
+
+    root = tmp_path / "store"
+    assert _interp(store.put(root, built["prog"])) == str(deploy.LOADER)
+    assert _interp(store.put(root, built["prog"], loader="/x/ld")) == "/x/ld"
+    assert _interp(store.put(root, built["lib"])) is None
+    assert main(["store", "put", str(built["prog"]), "--store", str(root), "--force", "--loader", "/y/ld"]) == 0
+    assert _interp(store.lookup(root, built["prog"])) == "/y/ld"
+
+
 def test_rewrite_refuses_a_loader_path_too_long(built, tmp_path, capsys):
     out = tmp_path / "prog.cfi"
     assert main(["rewrite", str(built["prog"]), "-o", str(out), "-q", "--loader", "/" + "x" * 40]) == 2
@@ -169,7 +182,9 @@ def test_sites_and_override_commands(built, tmp_path, capsys):
     module = RewrittenModule.from_path(copy)
     s = module.site(site)
     assert (s.routine, s.relaxed, module.relaxed_count) == ("ij", True, 1)
-    assert subprocess.run([copy], capture_output=True, check=False).stdout == b"hi\n"
+    # The copy's interpreter is the binCFI loader (not installed here): start it with the
+    # system loader, which runs it without cross-module checks.
+    assert subprocess.run(["/lib64/ld-linux-x86-64.so.2", copy], capture_output=True, check=False).stdout == b"hi\n"
     assert main(["override", "list", str(prog), "--store", str(root)]) == 0
     assert capsys.readouterr().out == f"{site:#x} needs RET targets\n"
 
@@ -281,3 +296,97 @@ def test_prewarm_command(prog_with_lib, cfi_runtime, tmp_path, capsys):
     assert main(["prewarm", str(prog_with_lib["uses_gone"]), "--store", str(root), "--no-default-manifest"]) == 1
     assert "not found   libgone.so" in capsys.readouterr().out
     assert main(["prewarm", str(prog_with_lib["uses_lib"]), "--store", str(root), "--manifest", "nope"]) == 2
+
+
+def test_rewrite_with_prewarm(prog_with_lib, cfi_runtime, tmp_path, capsys):
+    """`bincfi rewrite` says which modules the copy would load uninstrumented; with --prewarm
+    it rewrites them into the store (not the program itself: its copy is the output)."""
+    root = tmp_path / "store"
+    shutil.copytree(cfi_runtime.store, root)  # libc
+    prog, out = prog_with_lib["uses_lib"], tmp_path / "uses_lib.cfi"
+    argv = ["rewrite", str(prog), "-o", str(out), "-q", "--store", str(root), "--loader", "/x/ld"]
+    assert main(argv) == 0
+    err = capsys.readouterr().err
+    assert "so loaded uninstrumented: lib.so (rewrite with --prewarm" in err, err
+    assert main([*argv, "--prewarm", "--no-default-manifest", "-j", "1"]) == 0
+    assert store.lookup(root, prog_with_lib["lib"]) is not None
+    assert store.lookup(root, prog) is None
+    capsys.readouterr()
+    assert main(argv) == 0
+    assert "uninstrumented" not in capsys.readouterr().err
+    assert _interp(out) == "/x/ld"
+
+
+# -- static programs -----------------------------------------------------------------------
+
+STATIC_SOURCE = r"""
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    char self[4096] = {0};
+    readlink("/proc/self/exe", self, sizeof self - 1);
+    printf("%zu %s\n", strlen(argv[0]), self);  /* strlen: an IFUNC, resolved by apply_irel */
+    return 0;
+}
+"""
+
+
+@pytest.fixture
+def static_prog(tmp_path) -> Path:
+    if not Path("/usr/lib/x86_64-linux-gnu/libc.a").exists():
+        pytest.skip("needs libc.a (libc6-dev)")
+    (tmp_path / "st.c").write_text(STATIC_SOURCE)
+    subprocess.run(["gcc", "-static", "-O2", "-o", tmp_path / "st", tmp_path / "st.c"], check=True)
+    return tmp_path / "st"
+
+
+def test_rewritten_static_program_runs_on_its_own(static_prog, tmp_path):
+    """docs/cases.md TGT-7: a static glibc program's start-up calls its IFUNC resolvers
+    through pointers listed in .rela.iplt, so they are CALL-class targets."""
+    from bincfi.analysis.module import analyze
+    from bincfi.analysis.targets import CALL_CLASS
+    from bincfi.elf import constants as C
+
+    image = ElfImage.from_path(static_prog)
+    resolvers = {r.addend for r in image.relocations if r.type == C.R_X86_64_IRELATIVE}
+    assert resolvers and resolvers <= analyze(image).targets.of_class(CALL_CLASS)
+    out = tmp_path / "st.cfi"
+    assert main(["rewrite", str(static_prog), "-o", str(out), "-q"]) == 0
+    assert _interp(out) is None
+    r = subprocess.run([out], capture_output=True, check=False)
+    assert (r.returncode, r.stdout, r.stderr) == (0, f"{len(str(out))} {out}\n".encode(), b""), r
+
+
+def _bincfi(*argv, env=None) -> subprocess.CompletedProcess:
+    import sys
+
+    return subprocess.run([sys.executable, "-c", "import sys; from bincfi.cli import main; sys.exit(main())", *map(str, argv)],
+                          capture_output=True, check=False, env=env, timeout=60)
+
+
+def test_run_static_program(static_prog, tmp_path):
+    """docs/cases.md LDR-4: glibc's loader re-executes a static program by its path, so
+    `bincfi run` executes the store copy itself; without one, the loader's modes apply."""
+    import os
+
+    root = tmp_path / "store"
+    env = {k: v for k, v in os.environ.items() if not k.startswith("BINCFI_")}
+    r = _bincfi("run", "--store", root, static_prog, env=env)
+    assert r.returncode == 0 and r.stdout.endswith(f" {static_prog}\n".encode()), r
+    assert r.stderr == f"binCFI: WARNING: not instrumented, CFI not enforced: {static_prog} (static program)\n".encode()
+    r = _bincfi("run", "--store", root, static_prog, env=dict(env, BINCFI_UNINSTRUMENTED="deny"))
+    assert (r.returncode, r.stdout) == (126, b""), r
+    copy = store.put(root, static_prog)
+    r = _bincfi("run", "--store", root, static_prog, env=dict(env, BINCFI_UNINSTRUMENTED="deny"))
+    assert (r.returncode, r.stdout, r.stderr) == (0, f"{len(str(static_prog))} {copy}\n".encode(), b""), r
+
+
+def test_run_dynamic_program(prog_with_lib, cfi_runtime, tmp_path):
+    root = tmp_path / "store"
+    shutil.copytree(cfi_runtime.store, root)  # libc
+    for m in ("lib", "uses_lib"):
+        store.put(root, prog_with_lib[m])
+    env = cfi_runtime.env(BINCFI_UNINSTRUMENTED="deny")
+    r = _bincfi("run", "--loader", cfi_runtime.loader, "--store", root, prog_with_lib["uses_lib"], env=env)
+    assert (r.returncode, r.stdout, r.stderr) == (0, b"2\n", b""), r

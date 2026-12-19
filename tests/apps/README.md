@@ -1,9 +1,11 @@
 # Functionality app suite
 
-Real programs, each run twice in identical scratch directories: once as the original, once
-as a whole process under the binCFI loader with every module rewritten, in `deny` mode (a
-module missing from the store stops the process). The run passes when exit codes, stdout,
-stderr and the files written are the same, and no original file changed.
+Real programs, each run three times in identical scratch directories: once as the original,
+and twice as a whole process with every module rewritten, in `deny` mode (a module missing
+from the store stops the process): through the binCFI loader (`bincfi run`), and directly as
+the program's store copy, which the kernel starts with the binCFI loader named by its
+PT_INTERP (argv[0] stays the original path). The run passes when exit codes, stdout, stderr
+and the files written are the same in all three, and no original file changed.
 
 ```bash
 uv run pytest --apps tests/apps      # opt-in: the first run after a code change rewrites ~300 modules (a few minutes on 8 cores)
@@ -12,7 +14,10 @@ uv run pytest --apps tests/apps      # opt-in: the first run after a code change
 The rewritten loader and store are kept in `~/.cache/bincfi/test-apps/<hash of src/bincfi>/`
 and reused until the tool changes. The store is filled with `bincfi prewarm` from the
 programs in `conftest.py` (`APPS`), the default manifest (NSS modules, libgcc_s) and the
-built-in manifests `perl`, `python3`, `binutils` and `gconv` (iconv: gdb, preconv).
+built-in manifests `perl`, `python3`, `binutils` and `gconv` (iconv: gdb, preconv). Store
+copies of executables name `/tmp/bc<uid>-<hash>/ld` as their interpreter, a symlink to the
+suite's loader standing in for `/lib64/ld-bincfi64.so.2` (the directory must be the user's
+own, mode 0700).
 
 Programs started by a protected process run unprotected until M5 (exec following), so each
 step runs the program under test directly.

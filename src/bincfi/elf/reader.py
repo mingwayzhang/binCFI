@@ -417,9 +417,13 @@ class ElfImage:
 
     @cached_property
     def relocations(self) -> list[Relocation]:
-        """All dynamic relocations: RELA, JMPREL (PLT) and RELR (expanded)."""
+        """All relocations the program applies at run time: the dynamic ones (RELA, JMPREL,
+        RELR expanded), or, in a static executable without a dynamic segment, the allocated
+        RELA sections its start-up code applies itself (`.rela.iplt`: glibc's `apply_irel`
+        calls each IRELATIVE resolver through a pointer). Non-allocated RELA sections
+        (`--emit-relocs`) are link-time records and are not read."""
         if self._dynamic is None:
-            return []
+            return self._static_relocations()
         out: list[Relocation] = []
         for table_name, table in self._dynamic.get_relocation_tables().items():
             if table_name == "REL":
@@ -433,6 +437,21 @@ class ElfImage:
                 sym_index = r["r_info_sym"]
                 sym = self._dynamic_symbol(sym_index) if sym_index else None
                 out.append(Relocation(r["r_offset"], r["r_info_type"], r["r_addend"], sym, table_name))
+        out.sort(key=lambda rel: rel.offset)
+        return out
+
+    def _static_relocations(self) -> list[Relocation]:
+        from elftools.elf.relocation import RelocationSection
+
+        out: list[Relocation] = []
+        for sec in self._elf.iter_sections():
+            if not isinstance(sec, RelocationSection) or not sec["sh_flags"] & 2:  # SHF_ALLOC
+                continue
+            if sec["sh_type"] != "SHT_RELA":
+                raise UnsupportedBinary(f"{self._label}: REL relocations are not used on x86-64")
+            for r in sec.iter_relocations():
+                # Symbol-less in practice (IRELATIVE); a symbol index would name .symtab.
+                out.append(Relocation(r["r_offset"], r["r_info_type"], r["r_addend"], None, sec.name))
         out.sort(key=lambda rel: rel.offset)
         return out
 
