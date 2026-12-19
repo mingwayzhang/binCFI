@@ -182,7 +182,7 @@ pick:
 .Ljt: .long .Lc0-.Ljt, .Lc1-.Ljt, .Lc2-.Ljt, .Lc3-.Ljt
 """
     r = check_same(assemble, tmp_path, body, kind)
-    assert r.stats.kinds["ijmp"] == 1
+    assert r.stats.kinds["jtab"] == 1
 
 
 @pytest.mark.parametrize("kind", KINDS)
@@ -427,7 +427,7 @@ sa:    .quad 0, 0x04000000, 0, 0    # handler, SA_RESTORER, restorer, mask
 ticks: .quad 0
 """
     r = check_same(assemble, tmp_path, body, kind)
-    assert r.stats.kinds["ijmp"] == 1
+    assert r.stats.kinds["jtab"] == 1
 
 
 def test_original_file_is_not_modified(assemble, tmp_path):
@@ -439,3 +439,96 @@ def test_original_file_is_not_modified(assemble, tmp_path):
     assert sha256_file(original) == digest
     with pytest.raises(ValueError):
         rewrite(original, original)
+
+
+# -- indirect-jump labels and relaxing a site ------------------------------------------------
+
+# f jumps to its own return address with its frame gone (CFA = %rsp+8): the analysis labels
+# the jump a tail call, which may reach CALL-class targets only, and a return address is a
+# RET-class target. (Read off the stack, so it is not a code-pointer constant.)
+TAIL_TO_RETURN_ADDRESS = r"""
+    .globl _start
+_start:
+    call f
+ra: SAY ok
+    EXIT 0
+    .type f, @function
+f:
+    .cfi_startproc
+    mov (%rsp), %rax
+    jmp *%rax
+    .cfi_endproc
+    .size f, .-f
+"""
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_violation_tail_call_to_return_address(assemble, tmp_path, kind):
+    r = check_violation(assemble, tmp_path, TAIL_TO_RETURN_ADDRESS, kind, "tail call")
+    assert r.stats.kinds["tail"] == 1
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_unlabelled_jump_reaches_either_class(assemble, tmp_path, kind):
+    # Without unwind information the same jump cannot be labelled: it checks both tables.
+    body = TAIL_TO_RETURN_ADDRESS.replace("    .cfi_startproc\n", "").replace("    .cfi_endproc\n", "")
+    r = check_same(assemble, tmp_path, body, kind)
+    assert r.stats.kinds["ijmp"] == 1
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_relaxing_a_tail_call(assemble, tmp_path, kind):
+    from bincfi.analysis.targets import BranchKind
+    from bincfi.rewrite.sites import RewrittenModule
+
+    original = assemble(PRELUDE + TAIL_TO_RETURN_ADDRESS, kind=kind)
+    copy = tmp_path / "copy"
+    r = rewrite(original, copy)
+    (site,) = [a for a, k in r.analysis.branches.items() if k is BranchKind.TAIL]
+    module = RewrittenModule.from_path(copy)
+    s = module.site(site)
+    assert (s.kind, s.routine, s.relaxed, module.relaxed_count) == (BranchKind.TAIL, "tail", False, 0)
+    assert module.call_target(s) == module.routine_entry("tail")
+
+    # Relaxed in a new file: the site's call now reaches __bincfi_ij (CALL, then RET).
+    relaxed = tmp_path / "relaxed"
+    relaxed.write_bytes(module.with_relaxed({site}))
+    relaxed.chmod(0o755)
+    after = run(relaxed)
+    assert (after.returncode, after.stdout) == (0, b"ok\n"), after.stderr
+    m2 = RewrittenModule.from_path(relaxed)
+    s2 = m2.site(site)
+    assert (s2.routine, s2.relaxed, m2.relaxed_count) == ("ij", True, 1)
+    assert m2.call_target(s2) == m2.routine_entry("ij")
+
+    # Undone, it is the original rewrite again; relaxed at rewrite time, the relaxed file.
+    assert m2.with_relaxed(set()) == copy.read_bytes()
+    again = tmp_path / "again"
+    rewrite(original, again, relax={site})
+    assert again.read_bytes() == relaxed.read_bytes()
+
+
+def test_only_indirect_jumps_can_be_relaxed(assemble, tmp_path):
+    from bincfi.rewrite.emit import RewriteError
+    from bincfi.rewrite.sites import RewrittenModule, SiteError
+
+    body = r"""
+    .globl _start
+_start:
+    lea f(%rip), %rax
+    call *%rax
+    SAY ok
+    EXIT 0
+f:  ret
+"""
+    original = assemble(PRELUDE + body, kind="static-pie")
+    copy = tmp_path / "copy"
+    r = rewrite(original, copy)
+    (icall,) = [a for a, k in r.analysis.branches.items() if k.value == "icall"]
+    with pytest.raises(RewriteError, match="only indirect jumps"):
+        rewrite(original, tmp_path / "x", relax={icall})
+    module = RewrittenModule.from_path(copy)
+    with pytest.raises(SiteError, match="only indirect jumps"):
+        module.with_relaxed({icall})
+    with pytest.raises(SiteError, match="not an indirect branch site"):
+        module.with_relaxed({icall + 1})

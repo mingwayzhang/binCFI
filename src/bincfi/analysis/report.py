@@ -30,6 +30,9 @@ def to_json(a: Analysis) -> dict[str, Any]:
         "targets": {c.name: _hex(t.of_class(c)) for c in TargetClass},
         "misaligned_targets": {f"{addr:#x}": str(c) for addr, c in sorted(t.misaligned.items())},
         "branches": {k.value: _hex(addr for addr, kind in a.branches.items() if kind is k) for k in BranchKind},
+        "jump_evidence": {
+            f"{addr:#x}": [f.name for f in type(ev) if f in ev] for addr, ev in sorted(a.jump_evidence.items())
+        },
         "kcfi_checks": _hex(a.kcfi_checks),
         "jump_tables": [
             {

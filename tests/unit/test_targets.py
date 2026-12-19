@@ -78,7 +78,7 @@ def test_pie_relative_table_with_bound(assemble):
     assert jt.form.table == jt.form.base
     assert set(jt.targets) == cases(a.image)
     assert cases(a.image) <= a.targets.of_class(TargetClass.CC)
-    assert a.branches[jt.site] is BranchKind.IJ
+    assert a.branches[jt.site] is BranchKind.JTAB
 
 
 def test_index_normalised_before_the_load(assemble):
@@ -276,3 +276,133 @@ def test_ldso_resolver_jumps_are_plt_class():
     r11 = [addr for addr, k in a.branches.items() if k is BranchKind.PLT and a.dis.at(addr).reg_ops == ("r11",)]
     assert len(r11) == 6
     assert not a.targets.misaligned
+
+
+# -- labelling indirect jumps --------------------------------------------------------------
+
+
+JUMP_SHAPES = (
+    "    .text\n    .globl _start\n_start:\n    ret\n"
+    + FUNC.format("frameless_tail")
+    + """
+    mov (%rdi), %rax
+    jmp *%rax
+"""
+    + END
+    + FUNC.format("epilogue_tail")
+    + """
+    push %rbx
+    .cfi_adjust_cfa_offset 8
+    .cfi_offset %rbx, -16
+    mov %rdi, %rbx
+    call *(%rbx)
+    mov 8(%rbx), %rax
+    pop %rbx
+    .cfi_adjust_cfa_offset -8
+    .cfi_restore %rbx
+    jmp *%rax
+"""
+    + END
+    + FUNC.format("in_frame")
+    + """
+    push %rbx
+    .cfi_adjust_cfa_offset 8
+    jmp *(%rdi)
+"""
+    + END
+    + FUNC.format("pop_jmp")
+    + """
+    pop %rcx
+    .cfi_adjust_cfa_offset -8
+    jmp *%rcx
+"""
+    + END
+    + FUNC.format("switch_stack")
+    + """
+    mov 8(%rdi), %rsp
+    jmp *(%rdi)
+"""
+    + END
+    + FUNC.format("unread_table")
+    + """
+    notrack jmp *%rax
+"""
+    + END
+    + FUNC.format("header_load")
+    + """
+    mov 0x18(%rdi), %rax
+    jmp *%rax
+"""
+    + END
+    + "    .globl no_fde\nno_fde:\n    jmp *%rax\n"
+)
+
+
+def _jump_in(a, name: str) -> int:
+    start = sym(a.image, name)
+    for insn in a.dis.insns[a.dis.index_of(start) :]:
+        if insn.flow is Flow.JMP and insn.indirect:
+            return insn.addr
+    raise AssertionError(f"no indirect jump in {name}")
+
+
+def test_jump_labels(assemble):
+    from bincfi.analysis.targets import JumpEvidence as E
+
+    # static-pie: the ELF header is mapped at 0 and e_entry is a code address, as in libc.
+    a = analyze(ElfImage.from_path(assemble(JUMP_SHAPES, kind="static-pie")))
+    want = {
+        "frameless_tail": (BranchKind.TAIL, E.ENTRY_HEIGHT),
+        "epilogue_tail": (BranchKind.TAIL, E.ENTRY_HEIGHT),
+        "in_frame": (BranchKind.IJ, E(0)),  # CFA = %rsp+16: the function still has a frame
+        "pop_jmp": (BranchKind.IJ, E(0)),  # a return split into pop and jmp: CFA = %rsp
+        "switch_stack": (BranchKind.IJ, E.ENTRY_HEIGHT | E.STACK_SWITCH),  # stale CFI, as in swapcontext
+        "unread_table": (BranchKind.IJ, E.ENTRY_HEIGHT | E.NOTRACK),
+        "header_load": (BranchKind.TAIL, E.ENTRY_HEIGHT),  # glibc's __overflow shape: not a table at 0x18
+        "no_fde": (BranchKind.IJ, E.NO_FDE),
+    }
+    got = {name: (a.branches[_jump_in(a, name)], a.jump_evidence[_jump_in(a, name)]) for name in want}
+    assert got == want
+    assert not a.jump_tables
+    assert BranchKind.TAIL.target_class == BranchKind.JTAB.target_class == CALL_CLASS
+    assert BranchKind.IJ.target_class == RET_CLASS | CALL_CLASS
+
+
+def test_ldso_tail_call_into_libc_is_labelled():
+    """The jump that broke Figure 2 at every start: ld.so tail-calls __libc_early_init through
+    a pointer from its own symbol lookup."""
+    from tests.groundtruth import debug_file_for, function_ranges
+
+    a = analyze(ElfImage.from_path(LDSO))
+    dbg = debug_file_for(a.image)
+    if dbg is None:
+        pytest.skip("libc6-dbg not installed")
+    lo, hi = function_ranges(dbg)["_dl_call_libc_early_init"]
+    (site,) = [x for x, k in a.branches.items() if lo <= x < hi and a.dis.at(x).flow is Flow.JMP]
+    assert a.branches[site] is BranchKind.TAIL
+
+
+def test_non_pie_personality_and_canonical_plt_entries(tmp_path):
+    """In a position-dependent C++ program the CIE names the personality routine with an
+    absolute 4-byte pointer to the program's PLT entry, and that PLT entry, like the one of
+    any function whose address the program takes, is the function's address in the whole
+    process (libstdc++'s vtables resolve to it). Neither is found by scanning data."""
+    import subprocess
+
+    src = tmp_path / "x.cc"
+    src.write_text(
+        "#include <cstdio>\n#include <stdexcept>\n"
+        "int main(int argc, char **) {\n"
+        '  try { if (argc > 5) throw std::runtime_error("x"); }\n'
+        "  catch (const std::exception &e) { std::puts(e.what()); }\n"
+        "}\n"
+    )
+    exe = tmp_path / "x"
+    subprocess.run(["g++", "-O2", "-fno-pie", "-no-pie", "-o", exe, src], check=True)
+    image = ElfImage.from_path(exe)
+    plt = {s.name: s.value for s in image.canonical_plt_entries}
+    assert "__gxx_personality_v0" in plt, plt
+    a = analyze(image)
+    assert a.targets.classes[plt["__gxx_personality_v0"]] & TargetClass.CK
+    for name, addr in plt.items():
+        assert a.targets.classes[addr] & TargetClass.ES, name

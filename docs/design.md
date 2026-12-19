@@ -28,19 +28,32 @@ The paper's prototype targets **32-bit x86 only** and is built on 2013-era tools
 
 **Phase 2 (deferred):** the performance problems with C++ code.
 
-## CFI policy (paper, Figure 2, with one change for x86-64)
+## CFI policy (paper, Figure 2, with indirect jumps labelled by what they do)
 
-| Target class | RET | indirect JMP | PLT and indirect CALL |
+| Target class | RET | PLT, indirect CALL, tail call, jump-table dispatch | other indirect JMP |
 |---|---|---|---|
-| Return addresses (RA) | ✓ | ✓ | |
-| Exception landing pads (EH) | ✓ | ✓ | |
-| Exported symbols (ES) | | ✓ (changed, 2026-12-18) | ✓ |
+| Return addresses (RA) | ✓ | | ✓ |
+| Exception landing pads (EH) | ✓ | | ✓ |
+| Exported symbols (ES) | | ✓ | ✓ |
 | Code-pointer constants (CK) | ✓ | ✓ | ✓ |
 | Computed code pointers (CC, for example jump tables) | ✓ | ✓ | ✓ |
 
-Each module has two module translation tables (MTTs): the RET table (RA, EH, CK, CC) and the CALL table (ES, CK, CC). Lookups **keep their class when they cross into another module**. For example, a hijacked `ret` can't reach `system()` in libc unless that address is also a code-pointer constant there.
+Each module has two module translation tables (MTTs): the RET table (RA, EH, CK, CC) and the CALL table (ES, CK, CC). Both map an original address to the same translated address; membership is the check. Lookups **keep their class when they cross into another module**. For example, a hijacked `ret` can't reach `system()` in libc unless that address is also a code-pointer constant there.
 
-**Indirect jumps may reach either table (a change from the paper).** The paper gives IJ the RET targets because "returns are sometimes broken up into a pop and jump". The same reasoning applies to calls: x86-64 compilers turn `return fp(args)` into `jmp *%reg`, so a tail call may go wherever a call may. When the pointer comes from symbol resolution (GOT, `dlsym`, ld.so's own lookups) the target is only an exported symbol, so the paper's IJ column gives false violations. The first whole-process run hit one at every startup: ld.so's `_dl_call_libc_early_init` tail-calls `__libc_early_init` through `jmp *%rax`, from `_dl_lookup_direct`. The same change covers ld.so's lazy-binding `jmp *%r11` (PLT class in the paper). An IJ lookup probes the RET table first and the CALL table only on a miss, so the common case costs nothing extra. RET keeps its column: returns are the main ROP vector, and a hijacked indirect jump gains nothing a hijacked indirect call does not already have.
+**Indirect jumps (changed from the paper, agreed 2026-12-19).** The paper gives every indirect jump the RET column, because "returns are sometimes broken up into a pop and jump". Measured on glibc 2.39, almost no indirect jump is a return in disguise: most are jump-table dispatches or tail calls (`return fp(x)` compiled as `jmp *%reg`), and a tail call through a pointer from symbol resolution (`dlsym`, an imported function's address in PIC code, ld.so's own lookups) reaches a function that is only an exported symbol. Under Figure 2 that is a false violation; the first whole-process run hit one at every start (ld.so's `_dl_call_libc_early_init` → `__libc_early_init`, then `_dl_add_to_namespace_list` → `pthread_mutex_unlock`). The analysis therefore labels each indirect jump (`analysis/targets.py`, `label_jumps`):
+
+| Label | Recognised by | Checks |
+|---|---|---|
+| jump-table dispatch | the jump-table analysis found an indexed table in a real section | CALL table only (its targets are CC) |
+| tail call | `.eh_frame` at the jump: CFA = %rsp+8 with the return address at CFA−8 (the frame is gone); no `notrack` prefix; the function never loads %rsp from elsewhere (longjmp, setcontext, swapcontext, an unwinder's context install) | CALL table only |
+| other | anything else: pop + jmp, longjmp, context switches, no unwind information | CALL table, then RET table |
+
+Measured against the compiler's own tail-call records (`DW_AT_call_tail_call` in libc6-dbg): every tail call through a pointer in ld.so (13) and libc (86) is labelled, and no other jump is; 2 jumps in ld.so and 29 in libc stay "other". A tail call or a jump-table dispatch can reach no return address or landing pad: in libc it has 4,442 possible targets, against 16,977 under Figure 2's jump column and 19,047 under the interim union (ld.so: 265, 1,727, 1,747). A mislabelled jump would be a loud false violation, never a silent hole; the remedy is an override (below). Returns keep the RET column.
+
+**Site metadata and overrides.** Every indirect call, PLT jump and indirect jump becomes a call to the lookup routine for its policy (`__bincfi_icall`, `__bincfi_plt`, `__bincfi_tail`, `__bincfi_jtab`, `__bincfi_ij`). The three jump routines share one calling protocol, so a jump's policy is the rel32 of one `call`. A non-allocated section, `.bincfi.sites`, records for each site its label, the evidence for it, and where that call is (`rewrite/sites.py`). An override relaxes a jump to `__bincfi_ij`:
+- It is recorded per original in the store, `<store>/overrides/<build-id>` (`0x<site> <reason>` lines), so a fresh rewrite (a new binCFI version) applies it again.
+- `bincfi override add|remove|list <original> <site>` updates that file and patches the store copy: a new file, renamed over the old one. A store file is never written in place (processes that have it mapped would see the change), and no run-time switch relaxes a site.
+- `bincfi sites <rewritten>` lists the sites and their policy; `bincfi rewrite --relax <site>` relaxes outside the store.
 
 ## Recommended approach (key decisions)
 
@@ -85,9 +98,9 @@ Each module has two module translation tables (MTTs): the RET table (RA, EH, CK,
   - `munmap`: removes GTT entries inside the range (`dlclose`). `close`: forgets the fd.
   - The modules the kernel maps (the main program, ld.so itself, the vDSO) are registered by ld.so's new entry stub from the auxiliary vector.
   - No private `link_map` offsets are used. The runtime's state lives in ld.so's data segment and is read-only except while a hook updates it.
-- **Link page:** every rewritten module has a one-page read-write segment just above its original image. It holds the dispatchers for RET (offset 0), CALL/PLT (8) and IJ (16, either class). A lookup whose target is outside the module calls the dispatcher for its class from there. A null pointer means the module was not loaded by the binCFI loader: the target is let through, and the first time a warning is printed (the byte at offset 24 records it; the page is writable in that case).
+- **Link page:** every rewritten module has a one-page read-write segment just above its original image. It holds the dispatchers for RET (offset 0), CALL (8; PLT, indirect calls, tail calls, jump tables) and other indirect jumps (16; CALL, then RET). A lookup whose target is outside the module calls the dispatcher for its class from there. A null pointer means the module was not loaded by the binCFI loader: the target is let through, and the first time a warning is printed (the byte at offset 24 records it; the page is writable in that case).
 - **Entry-point compensation:** only for ld.so itself. When ld.so is run as a program (`ld.so prog`), it recognises that case by `AT_ENTRY` being its own entry point; the entry stub replaces `AT_ENTRY` = the new entry with the original one. Executables keep their entry points.
-- **Lazy-binding `ret`:** not needed on x86-64. glibc 2.39's `_dl_runtime_resolve*` already ends in `jmp *%r11` (6 sites); with the IJ change above, those jumps reach the CALL table, as the paper's PLT class did.
+- **Lazy-binding `ret`:** not needed on x86-64. glibc 2.39's `_dl_runtime_resolve*` already ends in `jmp *%r11` (6 sites); those jumps are PLT class (CALL table), as the paper's resolver jump was.
 - **IFUNC resolvers are ES targets.** ld.so calls them through the CALL class while relocating. (pyelftools names `STT_GNU_IFUNC` "`STT_LOOS`"; until M3 the 63 IFUNC exports of libc were missing from ES, which only mattered once cross-module calls were checked.)
 - **Code injected into ld.so:**
   - **Freestanding C** for the hooks (`-ffreestanding -nostdlib -fPIC -fno-stack-protector`, raw system calls, no libc), plus small assembly wrappers that save every register.
@@ -271,15 +284,16 @@ This covers signal handlers, `sa_restorer`, vDSO returns (including `time`/`gett
 ### M3: ld.so, GTT, store, module check
 1. Rewrite `ld-linux-x86-64.so.2`; its entry point becomes a stub that saves the initial stack pointer (auxiliary vector, environment, `AT_SECURE`), registers the kernel-mapped modules and fills their link pages, then continues at the translated `_start`.
 2. `runtime/ldso/*.c` (freestanding C, compiled with `gcc -S` and assembled into ld.so's code segment; its state is a struct in ld.so's data segment) plus assembly: the syscall hooks above, the GTT (sorted module ranges, binary search), and the two class-preserving dispatchers.
-3. `src/bincfi/store.py`: naming by build-id (`<root>/f2/<bid[0:2]>/<rest>`), atomic writes. `src/bincfi/deploy.py` and the CLI: `bincfi run [--loader] [--store] prog args`, `bincfi store put|path`, `sudo bincfi install-loader`, `bincfi audit prog` (dependencies from `ld.so --list`), and `bincfi rewrite` setting `PT_INTERP` to `/lib64/ld-bincfi64.so.2` for executables (`--loader PATH`, `--keep-interp`).
+3. `src/bincfi/store.py`: naming by build-id (`<root>/f<header format>/<bid[0:2]>/<rest>`, `f3` since the site metadata), atomic writes. `src/bincfi/deploy.py` and the CLI: `bincfi run [--loader] [--store] prog args`, `bincfi store put|path`, `sudo bincfi install-loader`, `bincfi audit prog` (dependencies from `ld.so --list`), and `bincfi rewrite` setting `PT_INTERP` to `/lib64/ld-bincfi64.so.2` for executables (`--loader PATH`, `--keep-interp`).
 4. `runtime/ldso/rt.c` `rt_openat`: ELF check, `PT_BINCFI` check, build-id, store lookup, owner and mode checks on the store file, build-id check on its binCFI header, fd swap with `dup3`.
 5. `rt_mmap`/`report_original`: the module check before anything of an original module is mapped (`deny`) or when it is (`warn`, once per path; `quiet`), `BINCFI_LOG` (opened per message, lines carry the pid), and the wrong-loader warning in every module's cross-module path (`lookup.s`, null link pointer).
-6. ld.so's lazy-binding jumps: covered by the IJ change. gdb (`r_brk`, the SystemTap probes in ld.so) moves to M7 with the rest of gdb support.
+6. ld.so's lazy-binding jumps: PLT class. gdb (`r_brk`, the SystemTap probes in ld.so) moves to M7 with the rest of gdb support.
 7. Tests (`tests/modcheck/`): dlopen/dlclose/reload, an original plugin warned once, `quiet`, `deny` stopping before a library's constructor runs, `BINCFI_LOG`, a hijack into a dlopen'ed module, `LD_PRELOAD`, NSS through `getpwnam`, stale and group/other-writable store files, the wrong loader, a kernel-loaded program through `PT_INTERP`. The corpus runs whole-process under the loader (`tests/e2e/test_rewrite_corpus.py`); cross-module hijacks in `tests/security/`.
 8. `scripts/coreutils_check.py` runs `make check` with every process protected whole (`--loader bincfi`, the default).
 
 ### M4: Shared libraries
-`bincfi prewarm <prog>` rewrites the program's dependencies, plus anything listed in a `dlopen` manifest, into the store. Things to handle: IFUNC resolvers (CALL/PLT lookup in ld.so), `__restore_rt`, TLS descriptors (`_dl_tlsdesc_*` are CK in ld.so), `ucontext`, C++ landing pads across modules, vDSO returns through the overlay.
+1. (Done 2026-12-19) Indirect-jump labels, `.bincfi.sites`, overrides (see "CFI policy"); with them two M1 fixes: a jump-table "table" must lie in an allocated section (four libc tail calls were read as one-entry tables at address 0x18, in the ELF header), and the non-PIE data scan skips linking and unwinding metadata (it read `.dynsym`, so every exported function counted as a code-pointer constant). Instead, an executable's canonical PLT entries (undefined `.dynsym` functions with a value) are ES and the personality routines CIEs name directly are CK.
+2. `bincfi prewarm <prog>` rewrites the program's dependencies, plus anything listed in a `dlopen` manifest, into the store. Things to handle: IFUNC resolvers (CALL/PLT lookup in ld.so), `__restore_rt`, TLS descriptors (`_dl_tlsdesc_*` are CK in ld.so), `ucontext`, C++ landing pads across modules, vDSO returns through the overlay.
 
 ### M5: Special syscall handling (`src/bincfi/rewrite/syscalls.py`, `runtime/sys/*.c`)
 Comes after M4 because its hooks sit at the `syscall` instructions inside the instrumented libc, and redirecting an exec needs the instrumented ld.so and the store (M3).

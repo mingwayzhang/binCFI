@@ -4,13 +4,21 @@ Target classes, per module:
 
     RA  return addresses: the instruction after every call
     EH  exception landing pads (.gcc_except_table)
-    ES  exported functions (.dynsym)
+    ES  exported functions (.dynsym), and an executable's canonical PLT entries
     CK  code-pointer constants: relocations, RIP-relative `lea`s, and in non-PIE code
         absolute immediates and pointer-sized values in data
     CC  computed code pointers: jump-table entries
 
-Policy: RET and indirect JMP may reach RA | EH | CK | CC; PLT jumps and indirect CALL may
-reach ES | CK | CC. Every target must be an instruction boundary of the disassembly.
+Policy (docs/design.md, "Policy"): RET may reach RA | EH | CK | CC; PLT jumps and indirect
+CALL may reach ES | CK | CC. Indirect jumps are labelled by what they do (`label_jumps`):
+
+    jump-table dispatch     the analysis found an indexed table there  ES | CK | CC
+    tail call               the frame is gone (.eh_frame), no stack    ES | CK | CC
+                            switch in the function
+    any other               a return split into pop + jmp, longjmp,    either class
+                            a context switch, no unwind information
+
+Every target must be an instruction boundary of the disassembly.
 """
 
 from __future__ import annotations
@@ -19,7 +27,8 @@ import enum
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 
-from bincfi.analysis.jumptables import _dest, reg64
+from bincfi.analysis.eh import EhInfo
+from bincfi.analysis.jumptables import JumpTable, _dest, reg64
 from bincfi.disasm import Disassembly, Flow, Insn
 from bincfi.elf import ElfImage
 from bincfi.elf import constants as C
@@ -39,13 +48,29 @@ CALL_CLASS = TargetClass.ES | TargetClass.CK | TargetClass.CC
 
 class BranchKind(enum.Enum):
     RET = "ret"  # checked against RET_CLASS
-    IJ = "ijmp"  # indirect jump: RET_CLASS
+    IJ = "ijmp"  # indirect jump that is neither of the two below: either class
     IC = "icall"  # indirect call: CALL_CLASS
     PLT = "plt"  # PLT-style jump to another function's entry: CALL_CLASS
+    TAIL = "tail"  # indirect jump that is a tail call: CALL_CLASS
+    JTAB = "jtab"  # jump-table dispatch: CALL_CLASS (its targets are CC)
 
     @property
     def target_class(self) -> TargetClass:
-        return CALL_CLASS if self in (BranchKind.IC, BranchKind.PLT) else RET_CLASS
+        if self is BranchKind.RET:
+            return RET_CLASS
+        if self is BranchKind.IJ:
+            return RET_CLASS | CALL_CLASS
+        return CALL_CLASS
+
+
+class JumpEvidence(enum.IntFlag):
+    """What the analysis knows about an indirect jump (recorded per site in .bincfi.sites)."""
+
+    ENTRY_HEIGHT = 1  # .eh_frame: CFA = %rsp + 8, return address at CFA - 8 (frame gone)
+    NOTRACK = 2  # CET `notrack` prefix: the compiler's mark for a jump-table dispatch
+    NO_FDE = 4  # no .eh_frame entry covers the jump
+    STACK_SWITCH = 8  # the function loads %rsp from somewhere other than its own frame
+    JUMP_TABLE = 16  # the jump-table analysis found an indexed table for this jump
 
 
 PLT_SECTIONS = (".plt", ".plt.sec", ".plt.got")
@@ -158,11 +183,39 @@ def instruction_code_pointers(image: ElfImage, dis: Disassembly, reachable: set[
     return code, data
 
 
+# Allocated sections that hold linking and unwinding metadata, not program data: their
+# values are not pointers the program loads and branches through. The code addresses in
+# them that are reached are taken from their meaning instead: exported functions and
+# canonical PLT entries (ES, from .dynsym), personality routines (CK, from the CIEs), and the
+# loader's DT_INIT/DT_FINI and init arrays (CK, entry_points).
+METADATA_SECTION_TYPES = frozenset(
+    {
+        "SHT_DYNSYM",
+        "SHT_SYMTAB",
+        "SHT_STRTAB",
+        "SHT_HASH",
+        "SHT_GNU_HASH",
+        "SHT_GNU_versym",
+        "SHT_GNU_verdef",
+        "SHT_GNU_verneed",
+        "SHT_RELA",
+        "SHT_REL",
+        "SHT_RELR",
+        "SHT_NOTE",
+        "SHT_DYNAMIC",
+    }
+)
+METADATA_SECTION_NAMES = frozenset({".interp", ".eh_frame", ".eh_frame_hdr", ".gnu.hash", ".relr.dyn"})
+
+
 def scanned_code_pointers(image: ElfImage, dis: Disassembly) -> set[int]:
-    """Position-dependent modules: 8-byte values at any offset of non-executable data, and of
-    gaps (data inside code), that point at an instruction boundary."""
+    """Position-dependent modules: 8-byte values at any offset of non-executable program data
+    (not linking or unwinding metadata), and of gaps (data inside code), that point at an
+    instruction boundary."""
     blobs: list[bytes] = []
     for s in image.sections:
+        if s.type in METADATA_SECTION_TYPES or s.name in METADATA_SECTION_NAMES:
+            continue
         if s.allocated and not s.executable and s.type != "SHT_NOBITS" and s.size:
             blobs.append(image.read(s.addr, s.size))
     for g in dis.gaps:
@@ -207,3 +260,75 @@ def classify_branches(image: ElfImage, dis: Disassembly) -> dict[int, BranchKind
             else:
                 kinds[insn.addr] = BranchKind.IJ
     return kinds
+
+
+# -- labelling indirect jumps ------------------------------------------------------------
+
+
+def _moves_stack(insn: Insn) -> bool:
+    """`insn` sets %rsp to something other than an adjustment of the current frame: a load
+    from memory, a copy of another register (other than %rbp), an exchange, `pop %rsp`. This
+    is how longjmp, setcontext and an unwinder's context install switch stacks; their unwind
+    information may not follow (glibc's swapcontext keeps saying CFA = %rsp + 8)."""
+    if insn.mnemonic == "xchg":
+        return "rsp" in insn.reg_ops
+    first = insn.op_str.split(",", 1)[0].strip()
+    if first not in ("rsp", "esp", "sp", "spl"):
+        return False
+    mn = insn.mnemonic
+    if mn in ("cmp", "test", "push", "bt"):
+        return False
+    if mn in ("add", "sub") and (insn.imms or (len(insn.reg_ops) == 2 and insn.mem is None)):
+        return False  # constant adjustment or alloca
+    if mn == "and" and insn.imms:
+        return False  # realignment, CFA kept in %rbp
+    if mn == "lea" and insn.mem is not None and insn.mem.base in ("rsp", "rbp") and insn.mem.index is None:
+        return False
+    if mn == "mov" and insn.reg_ops == ("rsp", "rbp"):
+        return False
+    return True
+
+
+def label_jumps(
+    dis: Disassembly, eh: EhInfo, branches: dict[int, BranchKind], tables: list[JumpTable]
+) -> dict[int, JumpEvidence]:
+    """Turn indirect jumps (`BranchKind.IJ`) into jump-table dispatches (JTAB) and tail calls
+    (TAIL) where the evidence says so, in place; the rest stay IJ and may reach either class.
+    Returns the evidence for every indirect jump that was considered.
+
+    A tail call is a jump where the function's frame is gone (CFA = %rsp + 8 with the return
+    address at CFA - 8: the callee will return to our caller), in a function that never
+    loads %rsp from elsewhere, without a `notrack` prefix (which marks a jump table the
+    analysis could not read). Measured against libc6-dbg's DW_AT_call_tail_call records on
+    glibc 2.39: every tail call through a pointer in ld.so (13) and libc (86) is found, and
+    no other jump is taken for one."""
+    indexed = {jt.site for jt in tables if jt.form.indexed}
+    switches: dict[int, bool] = {}
+    evidence: dict[int, JumpEvidence] = {}
+    for addr, kind in list(branches.items()):
+        if kind is not BranchKind.IJ:
+            continue
+        insn = dis.at(addr)
+        ev = JumpEvidence(0)
+        if addr in indexed:
+            ev |= JumpEvidence.JUMP_TABLE
+        if insn is not None and "notrack" in insn.prefixes.split():
+            ev |= JumpEvidence.NOTRACK
+        frames = eh.frame_entries_containing(addr)
+        state = eh.frame_state(addr) if frames else None
+        if state is None:
+            ev |= JumpEvidence.NO_FDE
+        else:
+            if state.at_entry_height:
+                ev |= JumpEvidence.ENTRY_HEIGHT
+            frame = max(frames, key=lambda f: f.start)
+            if frame.start not in switches:
+                switches[frame.start] = any(_moves_stack(i) for i in dis.between(frame.code_start, frame.end))
+            if switches[frame.start]:
+                ev |= JumpEvidence.STACK_SWITCH
+        if ev & JumpEvidence.JUMP_TABLE:
+            branches[addr] = BranchKind.JTAB
+        elif ev & JumpEvidence.ENTRY_HEIGHT and not ev & (JumpEvidence.NOTRACK | JumpEvidence.STACK_SWITCH):
+            branches[addr] = BranchKind.TAIL
+        evidence[addr] = ev
+    return evidence

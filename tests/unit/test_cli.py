@@ -29,7 +29,7 @@ def test_analyze_summary_and_json(tmp_path, capsys: pytest.CaptureFixture[str]) 
     assert data["kind"] == "pie" and data["disassembly"]["gaps"] == []
     assert set(data["targets"]) == {"RA", "EH", "ES", "CK", "CC"}
     assert data["targets"]["RA"] and data["jump_tables"]
-    assert set(data["branches"]) == {"ret", "ijmp", "icall", "plt"}
+    assert set(data["branches"]) == {"ret", "ijmp", "icall", "plt", "tail", "jtab"}
 
 
 def test_analyze_rejects_non_elf(tmp_path, capsys: pytest.CaptureFixture[str]) -> None:

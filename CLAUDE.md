@@ -59,12 +59,14 @@ make -C tests/corpus -j          # build the test corpus (needs gcc, g++, clang)
 make -C tests/corpus CONFIGS=gcc-pie-O2   # one configuration only
 uv run bincfi --help             # the CLI
 uv run bincfi analyze /usr/bin/ls [-o ls.json]   # M1: disassembly, targets by class, jump tables
-uv run bincfi rewrite /usr/bin/ls -o /tmp/ls.cfi [--keep-asm DIR] [--original-code int3|keep] [--keep-interp | --loader PATH]
+uv run bincfi rewrite /usr/bin/ls -o /tmp/ls.cfi [--keep-asm DIR] [--original-code int3|keep] [--keep-interp | --loader PATH] [--relax SITE]
                                  # executables get PT_INTERP /lib64/ld-bincfi64.so.2 unless --keep-interp
 uv run bincfi rewrite /lib64/ld-linux-x86-64.so.2 -o /tmp/ld.so.cfi   # the instrumented loader (or: sudo .venv/bin/bincfi install-loader)
 uv run bincfi store put /lib/x86_64-linux-gnu/libc.so.6 [--store DIR]   # rewritten copy into the store (default ~/.cache/bincfi/store)
 BINCFI_STORE=DIR /tmp/ld.so.cfi /usr/bin/ls      # whole process under binCFI (or: bincfi run --loader /tmp/ld.so.cfi ls)
 uv run bincfi audit /usr/bin/ls                  # which modules the store has
+uv run bincfi sites FILE [--all] [--site ADDR]   # a rewritten file's indirect-branch sites: label, policy, evidence, relaxed
+uv run bincfi override add|remove|list ORIGINAL [SITE...] [--reason TEXT]   # relax a mislabelled jump to CALL-then-RET (store copy patched by rename)
 uv run scripts/coreutils_check.py [--original-code keep] [--loader system]   # coreutils make check, whole-process by default; builds coreutils 9.4 under ~/.cache/bincfi
 uv run scripts/fetch_debuginfo.py $(dpkg -L coreutils | grep /usr/bin/)   # debug symbols for ground-truth tests
 ```

@@ -1,7 +1,8 @@
 """Exception-handling metadata: .eh_frame FDE ranges and C++ landing pads.
 
 FDE start addresses are strong evidence of function starts; the disassembler uses them as
-anchors. Landing pads (from each FDE's LSDA in .gcc_except_table) are the paper's EH target
+anchors. The unwind rule at an address (`frame_state`) tells whether the function's frame is
+gone there, which is how an indirect jump is recognised as a tail call. Landing pads (from each FDE's LSDA in .gcc_except_table) are the paper's EH target
 class: the unwinder transfers control to them, so they must be valid targets of returns and
 indirect jumps.
 
@@ -62,6 +63,29 @@ class FrameEntry:
     @property
     def code_start(self) -> int:
         return self.start + 1 if self.signal_frame else self.start
+
+
+# DWARF register numbers (x86-64 psABI).
+DW_REG_RBP = 6
+DW_REG_RSP = 7
+
+
+@dataclass(frozen=True)
+class FrameState:
+    """The unwind rule in effect at one address: CFA = register + offset (DWARF register
+    numbers; None if the CFA is a DWARF expression), and where the return address is saved
+    (CFA + `ra_offset`, None for any other rule)."""
+
+    cfa_reg: int | None
+    cfa_offset: int | None
+    ra_offset: int | None
+
+    @property
+    def at_entry_height(self) -> bool:
+        """The stack is as the call left it: CFA = %rsp + 8 with the return address at CFA - 8.
+        The function's own frame is gone; a jump from here is a tail call, unless the code
+        has moved %rsp somewhere its unwind information does not describe."""
+        return self.cfa_reg == DW_REG_RSP and self.cfa_offset == 8 and self.ra_offset == -8
 
 
 @dataclass(frozen=True)
@@ -183,7 +207,7 @@ class EhInfo:
         self.image = image
 
     @cached_property
-    def frame_entries(self) -> list[FrameEntry]:
+    def _fdes(self) -> list[tuple[FrameEntry, FDE]]:
         if self.image.section(".eh_frame") is None:
             # Without section headers we would locate .eh_frame through PT_GNU_EH_FRAME;
             # not needed for any binary we have met so far.
@@ -199,9 +223,90 @@ class EhInfo:
             if isinstance(e, FDE):
                 start = e.header["initial_location"]
                 signal = b"S" in (e.cie.header.get("augmentation") or b"")
-                out.append(FrameEntry(start, start + e.header["address_range"], e.lsda_pointer, signal))
-        out.sort(key=lambda f: f.start)
+                out.append((FrameEntry(start, start + e.header["address_range"], e.lsda_pointer, signal), e))
+        out.sort(key=lambda fe: fe[0].start)
         return out
+
+    @cached_property
+    def frame_entries(self) -> list[FrameEntry]:
+        return [f for f, _ in self._fdes]
+
+    @cached_property
+    def personality_routines(self) -> set[int]:
+        """Personality routines that CIEs name directly ("P" augmentation): the unwinder
+        calls them through these pointers. An indirect one names a data slot instead, whose
+        value a relocation (or the position-dependent data scan) provides. pyelftools gives
+        the raw encoded value, so the augmentation is decoded here."""
+        sec = self.image.section(".eh_frame")
+        out: set[int] = set()
+        seen: set[int] = set()
+        for _, fde in self._fdes:
+            cie = fde.cie
+            if cie.offset in seen:
+                continue
+            seen.add(cie.offset)
+            aug = cie.header.get("augmentation") or b""
+            if not aug.startswith(b"z") or b"P" not in aug:
+                continue
+            try:
+                r = _Reader(self.image, sec.addr + cie.offset)
+                if r._fixed("<I") == 0xFFFFFFFF:
+                    r._fixed("<Q")
+                r._fixed("<I")  # CIE id
+                version = r.u8()
+                while r.u8():  # augmentation string
+                    pass
+                if b"eh" in aug:
+                    r._fixed("<Q")
+                r.uleb128()  # code alignment
+                r.sleb128()  # data alignment
+                r.u8() if version == 1 else r.uleb128()  # return address register
+                r.uleb128()  # augmentation data length
+                for ch in aug[1:]:
+                    if ch == ord("P"):
+                        enc = r.u8()
+                        v = r.encoded(enc & ~DW_EH_PE_indirect)
+                        if not enc & DW_EH_PE_indirect:
+                            out.add(v)
+                        break
+                    if ch in b"LR":
+                        r.u8()
+                    elif ch not in b"SB":
+                        break
+            except (LsdaError, ValueError, IndexError, struct.error):
+                continue  # an encoding we do not decode: the data scans may still find it
+        return out
+
+    @cached_property
+    def _fde_at(self) -> dict[int, FDE]:
+        return {f.start: e for f, e in self._fdes}
+
+    def frame_state(self, addr: int) -> FrameState | None:
+        """The unwind rule at `addr`, or None if no FDE covers it (or it cannot be decoded).
+        With overlapping FDEs, the one that starts last wins."""
+        frames = self.frame_entries_containing(addr)
+        if not frames:
+            return None
+        frame = max(frames, key=lambda f: f.start)
+        fde = self._fde_at[frame.start]
+        try:
+            decoded = fde.get_decoded()
+        except (DWARFError, ValueError, KeyError):  # malformed CFA instructions
+            return None
+        row = None
+        for r in decoded.table:
+            if r["pc"] > addr:
+                break
+            row = r
+        if row is None:
+            return None
+        cfa = row.get("cfa")
+        ra_reg = fde.cie.header.get("return_address_register", 16)
+        ra = row.get(ra_reg)
+        ra_offset = ra.arg if ra is not None and ra.type == "OFFSET" else None
+        if cfa is None or cfa.expr is not None:
+            return FrameState(None, None, ra_offset)
+        return FrameState(cfa.reg, cfa.offset, ra_offset)
 
     @cached_property
     def _sorted_frames(self) -> tuple[list[int], list[FrameEntry]]:

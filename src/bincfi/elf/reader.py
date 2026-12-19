@@ -404,6 +404,15 @@ class ElfImage:
             if s.defined and s.is_function and s.bind in ("STB_GLOBAL", "STB_WEAK") and s.visibility in ("STV_DEFAULT", "STV_PROTECTED")
         ]
 
+    @cached_property
+    def canonical_plt_entries(self) -> list[Symbol]:
+        """Undefined functions in .dynsym with a nonzero value. In an executable that takes
+        such a function's address in position-dependent code, the linker makes the
+        executable's PLT entry the function's address for the whole process: the loader
+        resolves other modules' non-PLT references (GOT entries, vtables) to it, and dlsym
+        returns it. It is reached like an exported function."""
+        return [s for s in self.dynamic_symbols if not s.defined and s.is_function and s.value]
+
     # ----- relocations ---------------------------------------------------------------------
 
     @cached_property

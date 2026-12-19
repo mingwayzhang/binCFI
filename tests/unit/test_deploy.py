@@ -19,7 +19,8 @@ needs_gcc = pytest.mark.skipif(shutil.which("gcc") is None, reason="gcc not inst
 
 @pytest.fixture(scope="module")
 def built(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
-    """A small PIE and a shared library with an exported IFUNC."""
+    """A small PIE, a shared library with an exported IFUNC, and a PIE with a tail call
+    through a function pointer."""
     if shutil.which("gcc") is None:
         pytest.skip("gcc not installed")
     d = tmp_path_factory.mktemp("deploy")
@@ -32,14 +33,21 @@ def built(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
     )
     subprocess.run(["gcc", "-O2", "-o", d / "prog", d / "prog.c"], check=True)
     subprocess.run(["gcc", "-O2", "-fPIC", "-shared", "-o", d / "lib.so", d / "lib.c"], check=True)
-    return {"prog": d / "prog", "lib": d / "lib.so"}
+    (d / "tail.c").write_text(
+        "#include <stdio.h>\n"
+        "int (*hook)(const char *);\n"  # set at run time: its slot has no relocation
+        "__attribute__((noinline)) int call_hook(const char *s) { return hook(s); }\n"
+        'int main(void) { hook = puts; return call_hook("hi") < 0; }\n'
+    )
+    subprocess.run(["gcc", "-O2", "-o", d / "tail", d / "tail.c"], check=True)
+    return {"prog": d / "prog", "lib": d / "lib.so", "tail": d / "tail"}
 
 
 # -- store -------------------------------------------------------------------------------
 
 
 def test_store_path_layout(tmp_path):
-    assert store.path_for(tmp_path, "44900829b3") == tmp_path / "f2" / "44" / "900829b3"
+    assert store.path_for(tmp_path, "44900829b3") == tmp_path / "f3" / "44" / "900829b3"
     with pytest.raises(ValueError):
         store.path_for(tmp_path, "../x")
     with pytest.raises(ValueError):
@@ -141,3 +149,45 @@ def test_store_and_audit_commands(built, tmp_path, capsys):
     out = capsys.readouterr().out
     assert "prog" in out and "instrumented" in out
     assert "libc.so.6" in out and "missing" in out
+
+
+def test_sites_and_override_commands(built, tmp_path, capsys):
+    from bincfi.rewrite.sites import RewrittenModule
+
+    root, prog = tmp_path / "store", built["tail"]
+    assert main(["store", "put", str(prog), "--store", str(root)]) == 0
+    copy = store.lookup(root, prog)
+    capsys.readouterr()
+    assert main(["sites", str(copy)]) == 0
+    out = capsys.readouterr().out
+    tails = [line.split()[0] for line in out.splitlines()[1:] if line.split()[1] == "tail"]
+    assert len(tails) == 1, out  # call_hook's `jmp *%rax`
+    site = int(tails[0], 16)
+
+    assert main(["override", "add", str(prog), hex(site), "--reason", "needs RET targets", "--store", str(root)]) == 0
+    assert "updated" in capsys.readouterr().out
+    module = RewrittenModule.from_path(copy)
+    s = module.site(site)
+    assert (s.routine, s.relaxed, module.relaxed_count) == ("ij", True, 1)
+    assert subprocess.run([copy], capture_output=True, check=False).stdout == b"hi\n"
+    assert main(["override", "list", str(prog), "--store", str(root)]) == 0
+    assert capsys.readouterr().out == f"{site:#x} needs RET targets\n"
+
+    # A fresh rewrite keeps the decision; removing it restores the label's routine.
+    assert main(["store", "put", str(prog), "--force", "--store", str(root)]) == 0
+    assert RewrittenModule.from_path(copy).site(site).relaxed
+    assert main(["override", "remove", str(prog), hex(site), "--store", str(root)]) == 0
+    s = RewrittenModule.from_path(copy).site(site)
+    assert (s.routine, s.relaxed) == ("tail", False)
+    assert not store.overrides_path(root, ElfImage.from_path(prog).build_id).exists()
+
+    # Not an indirect jump: refused, nothing recorded.
+    capsys.readouterr()
+    assert main(["override", "add", str(prog), "0x1", "--store", str(root)]) == 2
+    assert "not an indirect branch site" in capsys.readouterr().err
+    assert not store.overrides_path(root, ElfImage.from_path(prog).build_id).exists()
+
+    # bincfi rewrite --relax does the same for a copy outside the store.
+    out = tmp_path / "tail.cfi"
+    assert main(["rewrite", str(prog), "-o", str(out), "--keep-interp", "--relax", hex(site), "-q"]) == 0
+    assert RewrittenModule.from_path(out).site(site).relaxed

@@ -45,7 +45,14 @@ def cmd_rewrite(args: argparse.Namespace) -> int:
         interp = None
         if image.kind in ("exec", "pie") and image.interp is not None and not args.keep_interp:
             interp = str(args.loader)
-        result = rewrite(args.elf, args.output, keep_asm=args.keep_asm, original_code=args.original_code, interp=interp)
+        result = rewrite(
+            args.elf,
+            args.output,
+            keep_asm=args.keep_asm,
+            original_code=args.original_code,
+            interp=interp,
+            relax=set(args.relax or ()),
+        )
     except (OSError, UnsupportedBinary, RewriteError, AssemblyError, ElfWriteError, ValueError) as exc:
         print(f"bincfi: {exc}", file=sys.stderr)
         return 2
@@ -107,6 +114,78 @@ def cmd_store(args: argparse.Namespace) -> int:
     return status
 
 
+def cmd_sites(args: argparse.Namespace) -> int:
+    from collections import Counter
+
+    from bincfi.rewrite.sites import RELAXABLE, RewrittenModule, SiteError, describe
+
+    try:
+        module = RewrittenModule.from_path(args.file)
+    except (OSError, SiteError, ValueError) as exc:
+        print(f"bincfi: {exc}", file=sys.stderr)
+        return 2
+    counts = Counter(s.kind.value for s in module.sites)
+    print(
+        f"{args.file}: {len(module.sites)} indirect branch sites ("
+        + ", ".join(f"{k} {n}" for k, n in sorted(counts.items()))
+        + f"), {module.relaxed_count} relaxed"
+    )
+    for s in module.sites:
+        if (args.all or s.kind in RELAXABLE) and (args.site is None or s.site == args.site):
+            print("  " + describe(s))
+    return 0
+
+
+def cmd_override(args: argparse.Namespace) -> int:
+    from bincfi import store
+    from bincfi.elf import ElfImage, UnsupportedBinary
+    from bincfi.rewrite.sites import RELAXABLE, RewrittenModule, SiteError
+
+    root = _store_root(args)
+    try:
+        bid = store.build_id_of(args.original)
+        entries = store.read_overrides(root, bid)
+        if args.action == "list":
+            for site, reason in sorted(entries.items()):
+                print(f"{site:#x} {reason}".rstrip())
+            if not entries:
+                print(f"{args.original}: no overrides")
+            return 0
+        if not args.sites:
+            print("bincfi: name at least one site (original address, e.g. 0x5828f)", file=sys.stderr)
+            return 2
+        if args.action == "add":
+            for site in args.sites:
+                entries[site] = args.reason or ""
+        else:
+            missing = [s for s in args.sites if s not in entries]
+            if missing:
+                print(f"bincfi: not overridden: {', '.join(hex(s) for s in missing)}", file=sys.stderr)
+                return 2
+            for site in args.sites:
+                del entries[site]
+        # Check the sites before recording anything: against the store copy if there is
+        # one, otherwise against a fresh analysis of the original.
+        copy = store.path_for(root, bid)
+        if copy.is_file():
+            RewrittenModule.from_path(copy).with_relaxed(set(entries))
+        elif args.action == "add":
+            from bincfi.analysis.module import analyze
+
+            branches = analyze(ElfImage.from_path(args.original)).branches
+            for site in args.sites:
+                if branches.get(site) not in RELAXABLE:
+                    raise SiteError(f"{site:#x} is not an indirect jump of {args.original}")
+        path = store.write_overrides(root, bid, entries)
+        patched = store.relax(root, bid)
+    except (OSError, UnsupportedBinary, SiteError, ValueError) as exc:
+        print(f"bincfi: {exc}", file=sys.stderr)
+        return 2
+    print(f"overrides: {path} ({len(entries)} relaxed)")
+    print(f"store copy: {patched} updated" if patched else "store copy: none yet (bincfi store put applies the overrides)")
+    return 0
+
+
 def cmd_install_loader(args: argparse.Namespace) -> int:
     from bincfi import deploy
 
@@ -136,6 +215,13 @@ def cmd_audit(args: argparse.Namespace) -> int:
     return 1 if missing or not loader_ok else 0
 
 
+def _hex(text: str) -> int:
+    try:
+        return int(text, 16)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a hexadecimal address: {text!r}") from None
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="bincfi", description=__doc__)
     parser.add_argument("--version", action="version", version=f"bincfi {__version__}")
@@ -162,6 +248,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--loader", type=Path, default=LOADER, help=f"interpreter for a rewritten executable (default {LOADER})"
     )
     p.add_argument("--keep-interp", action="store_true", help="keep the original interpreter (no cross-module checks)")
+    p.add_argument(
+        "--relax",
+        type=_hex,
+        action="append",
+        metavar="SITE",
+        help="let this indirect jump (original address) reach both target classes; repeatable",
+    )
     p.add_argument("-q", "--quiet", action="store_true", help="print nothing on success")
     p.set_defaults(func=cmd_rewrite)
 
@@ -179,6 +272,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--force", action="store_true", help="rewrite even if the store has a copy")
     p.add_argument("--original-code", choices=("int3", "keep"), default="int3")
     p.set_defaults(func=cmd_store)
+
+    p = sub.add_parser("sites", help="list the indirect branch sites of a rewritten module and their policy")
+    p.add_argument("file", type=Path, help="a rewritten module (store copy or bincfi rewrite output)")
+    p.add_argument("--all", action="store_true", help="also list indirect calls and PLT jumps")
+    p.add_argument("--site", type=_hex, help="only this site (original address)")
+    p.set_defaults(func=cmd_sites)
+
+    p = sub.add_parser("override", help="relax indirect jumps of a module in the store (both target classes)")
+    p.add_argument("action", choices=("add", "remove", "list"))
+    p.add_argument("original", type=Path, help="the original module")
+    p.add_argument("sites", nargs="*", type=_hex, help="original addresses of indirect jumps")
+    p.add_argument("--reason", help="why (kept in the overrides file)")
+    p.add_argument("--store", type=Path, help="store directory (default: $BINCFI_STORE or ~/.cache/bincfi/store)")
+    p.set_defaults(func=cmd_override)
 
     p = sub.add_parser("install-loader", help=f"rewrite the system loader into {LOADER} (needs root)")
     p.add_argument("--dest", type=Path, default=LOADER)
@@ -198,7 +305,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.command is None:
         parser.print_help()
         return 1
-    return args.func(args)
+    try:
+        return args.func(args)
+    except BrokenPipeError:  # output piped into `head` and the like
+        import os
+
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 0
 
 
 if __name__ == "__main__":

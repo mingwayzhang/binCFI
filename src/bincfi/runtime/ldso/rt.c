@@ -49,10 +49,10 @@ enum { AT_PHDR = 3, AT_PHNUM = 5, AT_BASE = 7, AT_ENTRY = 9, AT_SECURE = 23, AT_
 enum { PT_LOAD = 1, PT_NOTE = 4, PT_PHDR = 6, PT_BINCFI = 0x62434649 };
 enum { PAGE = 4096 };
 
-#define FORMAT 2
+#define FORMAT 3
 #define STATE_MAGIC 0x5254494643424eUL /* "NBCFITR" */
 
-/* The binCFI header of a rewritten module (rewrite/emit.py, format 2). */
+/* The binCFI header of a rewritten module (rewrite/emit.py, format 3). */
 struct hdr {
     char magic[8];
     u32 format, flags;
@@ -62,15 +62,17 @@ struct hdr {
     u32 segment, span;
     u32 r_ret, r_plt, r_icall, r_ij;
     u32 link, data_size;
-    u8 reserved[24];
+    u32 r_tail, r_jtab, relaxed;
+    u8 reserved[12];
     u8 bid_len;
     u8 bid[31];
 };
 _Static_assert(sizeof(struct hdr) == 128, "binCFI header size");
 
 enum { K_FREE, K_REWRITTEN, K_ORIGINAL, K_VDSO };
-/* CLS_IJMP: an indirect jump may be a return (pop; jmp) or a tail call, so it may reach
-   either class (docs/design.md, "Policy"). */
+/* CLS_IJMP: an indirect jump the analysis could not label (not a tail call, not a jump-table
+   dispatch) may reach either class: CALL first, then RET (docs/design.md, "Policy"). Tail
+   calls and jump-table dispatches use CLS_CALL. */
 enum { CLS_RET = 0, CLS_CALL = 1, CLS_IJMP = 2 };
 enum { MODE_WARN = 0, MODE_QUIET = 1, MODE_DENY = 2 };
 
@@ -312,8 +314,8 @@ HID u64 rt_dispatch(u64 target, i64 cls) {
     if (m.kind == K_ORIGINAL) return target;   /* not instrumented; reported when it was mapped */
     if (m.kind == K_VDSO) return cls != CLS_RET ? target : 0;
     u64 r = 0;
-    if (cls != CLS_CALL) r = mtt_lookup(&m, target, m.mtt_ret, m.ret_log2);
-    if (!r && cls != CLS_RET) r = mtt_lookup(&m, target, m.mtt_call, m.call_log2);
+    if (cls != CLS_RET) r = mtt_lookup(&m, target, m.mtt_call, m.call_log2);
+    if (!r && cls != CLS_CALL) r = mtt_lookup(&m, target, m.mtt_ret, m.ret_log2);
     return r;
 }
 
@@ -388,7 +390,7 @@ static int swap_in(struct state *s, i64 fd, i64 flags, const u8 *bid, i32 bidlen
     }
     name[k] = 0;
     u64 n = cat(path, 0, sizeof path, s->store);
-    n = cat(path, n, sizeof path, "/f2/");
+    n = cat(path, n, sizeof path, "/f3/");
     cat(path, n, sizeof path, name);
     i64 sfd = sc4(SYS_openat, AT_FDCWD, path, O_CLOEXEC, 0);
     if (sfd < 0) return 0;

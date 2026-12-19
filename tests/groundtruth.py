@@ -246,3 +246,41 @@ def debug_truth(image: ElfImage) -> Truth | None:
     with open(dbg, "rb") as f:
         elf = ELFFile(io.BytesIO(f.read()))
         return decode_functions(image, _symbols(elf))
+
+
+def function_ranges(debug: Path) -> dict[str, tuple[int, int]]:
+    """Function symbols of a detached debug file: name -> [start, end)."""
+    with open(debug, "rb") as f:
+        elf = ELFFile(io.BytesIO(f.read()))
+        out = {}
+        for s in _symbols(elf):
+            if s["st_info"]["type"] == "STT_FUNC" and s["st_value"] and s["st_size"]:
+                out.setdefault(s.name, (s["st_value"], s["st_value"] + s["st_size"]))
+        return out
+
+
+def tail_call_returns(debug: Path) -> set[int]:
+    """Where the compiler recorded a tail call (DW_TAG_call_site with DW_AT_call_tail_call):
+    the address after the jump. Read with readelf, which is much faster than pyelftools on
+    libc's debug information."""
+    import subprocess
+
+    proc = subprocess.Popen(["readelf", "--debug-dump=info", str(debug)], stdout=subprocess.PIPE, text=True, errors="replace")
+    assert proc.stdout is not None
+    out: set[int] = set()
+    in_site, pc, tail = False, None, False
+    for line in proc.stdout:
+        if "Abbrev Number" in line:
+            if in_site and tail and pc is not None:
+                out.add(pc)
+            in_site = "call_site)" in line and "parameter" not in line
+            pc, tail = None, False
+        elif in_site:
+            if "DW_AT_call_return_pc" in line or "DW_AT_low_pc" in line:
+                pc = int(line.rsplit(":", 1)[1].strip(), 16)
+            elif "tail_call" in line:
+                tail = True
+    if in_site and tail and pc is not None:
+        out.add(pc)
+    proc.wait()
+    return out

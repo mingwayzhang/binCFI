@@ -10,10 +10,12 @@ from bincfi.analysis.jumptables import JumpTable, find_jump_tables
 from bincfi.analysis.kcfi import find_kcfi_checks
 from bincfi.analysis.targets import (
     BranchKind,
+    JumpEvidence,
     Targets,
     TargetClass,
     classify_branches,
     instruction_code_pointers,
+    label_jumps,
     relocation_code_pointers,
     scanned_code_pointers,
 )
@@ -32,6 +34,7 @@ class Analysis:
     jump_tables: list[JumpTable]
     seconds: float
     kcfi_checks: list[int]  # clang kCFI check sites; such binaries are not supported
+    jump_evidence: dict[int, JumpEvidence]  # per indirect jump (IJ, TAIL, JTAB): why it got its label
 
 
 def _first_at_or_after(dis: Disassembly, addr: int) -> int:
@@ -68,9 +71,10 @@ def analyze(image: ElfImage) -> Analysis:
     dis = disassemble(image, anchors, reloc_ptrs)
 
     targets = Targets()
-    targets.add(dis, (s.value for s in image.exported_functions if image.in_code(s.value)), TargetClass.ES)
+    exported = [*image.exported_functions, *image.canonical_plt_entries]
+    targets.add(dis, (s.value for s in exported if image.in_code(s.value)), TargetClass.ES)
     targets.add(dis, eh.landing_pads, TargetClass.EH)
-    ck = reloc_ptrs | entry_points(image)
+    ck = reloc_ptrs | entry_points(image) | eh.personality_routines
     if not image.is_position_independent:
         ck |= scanned_code_pointers(image, dis)
     targets.add(dis, ck, TargetClass.CK)
@@ -109,4 +113,5 @@ def analyze(image: ElfImage) -> Analysis:
     calls = (i for i in dis if i.flow is Flow.CALL and i.addr in reachable)
     targets.add(dis, (i.end for i in calls), TargetClass.RA)
     kcfi = find_kcfi_checks(dis, reachable)
-    return Analysis(image, eh, dis, reachable, targets, branches, tables, time.monotonic() - t0, kcfi)
+    evidence = label_jumps(dis, eh, branches, tables)
+    return Analysis(image, eh, dis, reachable, targets, branches, tables, time.monotonic() - t0, kcfi, evidence)

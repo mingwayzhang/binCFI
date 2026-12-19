@@ -555,9 +555,15 @@ def _read(image: ElfImage, addr: int, size: int, signed: bool) -> int | None:
 def find_jump_tables(image: ElfImage, dis: Disassembly, sites: list[Insn]) -> list[JumpTable]:
     walker = Walker(image, dis)
     refs = referenced_addresses(image, dis)
+    # A table lies in a section. A load through a pointer register whose origin the walk
+    # cannot see (`mov 0x18(%rbx),%rax` with %rbx a FILE *) otherwise looks like a table at
+    # 0x18 indexed by %rbx, inside the ELF header (glibc's __overflow: libc's e_entry).
+    sections = [(s.addr, s.end) for s in image.sections if s.allocated and s.size]
     out = []
     for jmp in sites:
         for form in walker.resolve(jmp):
+            if sections and form.table is not None and not any(lo <= form.table < hi for lo, hi in sections):
+                continue
             targets = enumerate_form(image, dis, form, refs)
             if targets:
                 out.append(JumpTable(jmp.addr, form, targets))

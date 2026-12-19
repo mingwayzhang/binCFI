@@ -142,6 +142,10 @@ class Disassembly:
             return i
         raise KeyError(addr)
 
+    def between(self, start: int, end: int) -> list[Insn]:
+        """Instructions that start in [start, end)."""
+        return self.insns[bisect.bisect_left(self._addrs, start) : bisect.bisect_left(self._addrs, end)]
+
     def containing(self, addr: int) -> Insn | None:
         """The instruction whose bytes include `addr`."""
         i = bisect.bisect_right(self._addrs, addr) - 1

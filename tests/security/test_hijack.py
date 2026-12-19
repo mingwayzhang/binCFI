@@ -28,7 +28,10 @@ static void say(const char *s) { ssize_t n = write(1, s, strlen(s)); (void)n; }
 /* The hijack primitives are assembly so that every optimisation level behaves the same.
  *   smash(where): overwrite this call's own return address with `where`, then return,
  *                 as after a stack buffer overflow.
- *   icall_return_address(): take a return address off the stack and call it. */
+ *   icall_return_address(): take a return address off the stack and call it.
+ *   tail_to(where): a tail call to `where` (unwind information says the frame is gone, so
+ *                   binCFI labels the jump a tail call: CALL-class targets only).
+ *   tail_return_address(): take a return address off the stack and tail-call it. */
 __asm__(
     "    .text\n"
     "    .globl smash\n"
@@ -58,9 +61,37 @@ __asm__(
     "    ret\n"
     "    .size icall_return_address, .-icall_return_address\n"
     "    .local ra_pass\n"
-    "    .comm ra_pass, 1, 1\n");
+    "    .comm ra_pass, 1, 1\n"
+    "    .globl tail_to\n"
+    "    .hidden tail_to\n"
+    "    .type tail_to, @function\n"
+    "tail_to:\n"
+    "    .cfi_startproc\n"
+    "    jmp *%rdi\n"
+    "    .cfi_endproc\n"
+    "    .size tail_to, .-tail_to\n"
+    "    .globl tail_return_address\n"
+    "    .hidden tail_return_address\n"
+    "    .type tail_return_address, @function\n"
+    "tail_return_address:\n"
+    "    sub $8, %rsp\n"
+    "    call get_ra\n"
+    "1:  cmpb $0, tail_pass(%rip)\n"
+    "    jne 2f\n"
+    "    movb $1, tail_pass(%rip)\n"
+    "    mov %rax, %rdi\n"
+    "    call tail_to\n"              /* tail_to jumps to 1b: a return address */
+    "    ud2\n"
+    "2:  and $-16, %rsp\n"
+    "    call second_pass\n"
+    "    ud2\n"
+    "    .size tail_return_address, .-tail_return_address\n"
+    "    .local tail_pass\n"
+    "    .comm tail_pass, 1, 1\n");
 void smash(void *where);
 void icall_return_address(void);
+long tail_to(void *where);
+void tail_return_address(void);
 
 __attribute__((used)) void second_pass(void) {
     say("second pass\n");
@@ -98,12 +129,23 @@ static int ret_into_libc(void) {
     return 1;
 }
 
+/* Not a hijack: a tail call through a pointer from dlsym to getppid, which is only an
+ * exported symbol of libc (libc never takes its address). Allowed: a tail call may go
+ * wherever a call may. */
+static int tail_into_libc(void) {
+    long r = tail_to(dlsym(RTLD_DEFAULT, "getppid"));
+    say(r == getppid() ? "tail call ok\n" : "wrong\n");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) return 2;
     if (!strcmp(argv[1], "fp")) return fp_into_body();
     if (!strcmp(argv[1], "ret")) return ret_into_body();
     if (!strcmp(argv[1], "icall-ra")) { icall_return_address(); return 1; }
     if (!strcmp(argv[1], "ret-libc")) return ret_into_libc();
+    if (!strcmp(argv[1], "tail-ra")) { tail_return_address(); return 1; }
+    if (!strcmp(argv[1], "tail-libc")) return tail_into_libc();
     return 2;
 }
 """
@@ -148,6 +190,7 @@ def run(path: Path, arg: str) -> subprocess.CompletedProcess:
         ("fp", "icall", b"body ran\n"),
         ("ret", "ret", b"landed\n"),
         ("icall-ra", "icall", b"second pass\n"),
+        ("tail-ra", "tail call", b"second pass\n"),
     ],
 )
 def test_hijack_is_stopped(programs, variant, mode, scenario, branch, original_says):
@@ -179,7 +222,24 @@ def test_whole_process_hijacks_are_stopped(programs, cfi_runtime, variant):
     ld.so opens it, and every hijack ends in a violation without any other warning."""
     exe, _ = programs[variant, "int3"]
     cfi_runtime.put(exe)
-    for scenario, branch in [("fp", "icall"), ("ret", "ret"), ("icall-ra", "icall"), ("ret-libc", "ret")]:
+    for scenario, branch in [
+        ("fp", "icall"),
+        ("ret", "ret"),
+        ("icall-ra", "icall"),
+        ("ret-libc", "ret"),
+        ("tail-ra", "tail call"),
+    ]:
         after = cfi_runtime.run([exe, scenario])
         assert after.returncode == -signal.SIGABRT, (scenario, after)
         assert after.stderr.startswith(f"binCFI: CFI violation: {branch} at 0x".encode()), (scenario, after.stderr)
+
+
+@pytest.mark.parametrize("variant", VARIANTS)
+def test_tail_call_into_another_module(programs, cfi_runtime, variant):
+    """A tail call to an exported-only function of libc, through a pointer from dlsym, is
+    checked against libc's CALL table and allowed (under the paper's Figure 2, where an
+    indirect jump checks the RET table, it would be a false violation)."""
+    exe, _ = programs[variant, "int3"]
+    cfi_runtime.put(exe)
+    after = cfi_runtime.run([exe, "tail-libc"])
+    assert (after.returncode, after.stdout, after.stderr) == (0, b"tail call ok\n", b""), after

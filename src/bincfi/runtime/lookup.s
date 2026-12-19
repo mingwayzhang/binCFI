@@ -17,7 +17,14 @@
 #   ret      site: call __bincfi_ret                         F = rsp+16
 #   plt      site: pushq OP; call __bincfi_plt               F = rsp+16
 #   icall    site: pushq OP; call __bincfi_icall             F = rsp+8; (F) := original return
-#   ijmp     site: lea -128(%rsp),%rsp; pushq OP; call __bincfi_ij   F = rsp+144
+#   jumps    site: lea -128(%rsp),%rsp; pushq OP; call __bincfi_{tail,jtab,ij}   F = rsp+144
+#
+# Which routine a site calls is its policy (docs/design.md, "Policy"): an indirect jump
+# labelled a tail call or a jump-table dispatch calls __bincfi_tail or __bincfi_jtab, which
+# accept CALL-class targets only; any other indirect jump calls __bincfi_ij, which looks in
+# the CALL table and then in the RET table. The three share one protocol, so a site can be
+# moved between them by rewriting the call's rel32 (an override relaxes a site to
+# __bincfi_ij); .bincfi.sites records where each site's call is.
 #
 # ret, plt and icall are function-boundary transfers: memory below the stack pointer is dead
 # there (the SysV red zone belongs to a leaf function, and a call or return ends it), and
@@ -33,11 +40,8 @@
 #
 # Targets outside the module go to ld.so's cross-module dispatcher for the branch's class,
 # whose address the loader writes into the module's link page (__bincfi_link_ret,
-# __bincfi_link_call, __bincfi_link_ijmp) when it maps the module. An indirect jump may
-# reach the targets of either class: it can be a return split into pop and jmp (the paper's
-# reason for giving IJ the RET targets) or a tail call, which x86-64 compilers emit for
-# `return fp(...)`; a tail call through a pointer from symbol resolution (GOT, dlsym, ld.so's
-# own lookups) reaches a function that is only an exported symbol. The dispatcher takes the target in %rax and
+# __bincfi_link_call, __bincfi_link_ijmp: CALL class, then RET class) when it maps the
+# module. The dispatcher takes the target in %rax and
 # returns the translated target, or 0 for a violation; it may clobber %rcx, %rdx and flags
 # and preserves everything else. It is called 128 bytes below the routine's stack pointer,
 # so the routine's scratch slots survive. A null link pointer means the module was not
@@ -163,8 +167,13 @@ __bincfi_icall:
 	lea	.Lbincfi_kind_icall(%rip), %rdi
 	jmp	.Lbincfi_report
 
-	.type	__bincfi_ij, @function
-__bincfi_ij:
+# An indirect-jump routine (the "jumps" protocol above): flags saved with lahf/seto, the
+# translated target popped by `ret $128`. Looks the target up in the CALL table and, with
+# `both` = 1, then in the RET table; targets outside the module go to the dispatcher in
+# `slot`. `kind` names the policy in a violation report.
+.macro BINCFI_JUMP name, kind, slot, both
+	.type	\name, @function
+\name:
 	mov	%rax, -8(%rsp)
 	mov	%rcx, -16(%rsp)
 	mov	%rdx, -24(%rsp)
@@ -172,10 +181,13 @@ __bincfi_ij:
 	seto	%al				# OF -> %al
 	mov	%rax, -32(%rsp)
 	mov	8(%rsp), %rax
-	BINCFI_LOOKUP __bincfi_mtt_ret, __bincfi_ret_shift, __bincfi_ret_mask, .Lij_other, .Lij_call
-.Lij_found:
+.if \both
+	BINCFI_LOOKUP __bincfi_mtt_call, __bincfi_call_shift, __bincfi_call_mask, .Ljother\@, .Ljret\@
+.else
+	BINCFI_LOOKUP __bincfi_mtt_call, __bincfi_call_shift, __bincfi_call_mask, .Ljother\@, .Ljbad\@
+.endif
+.Ljfound\@:
 	mov	%rax, 8(%rsp)
-.Lij_out:
 	mov	-32(%rsp), %rax
 	add	$0x7f, %al			# OF := (%al == 1)
 	sahf
@@ -184,16 +196,23 @@ __bincfi_ij:
 	mov	-24(%rsp), %rdx
 	lea	8(%rsp), %rsp
 	ret	$128
-.Lij_call:					# not a return-class target: a tail call may go
-	mov	8(%rsp), %rax			# wherever a call may
-	BINCFI_LOOKUP __bincfi_mtt_call, __bincfi_call_shift, __bincfi_call_mask, .Lij_bad, .Lij_bad
-	jmp	.Lij_found
-.Lij_other:
-	BINCFI_OTHER __bincfi_link_ijmp, .Lij_bad
-	jmp	.Lij_found
-.Lij_bad:
-	lea	.Lbincfi_kind_ij(%rip), %rdi
+.if \both
+.Ljret\@:					# not a CALL-class target: a return split into
+	mov	8(%rsp), %rax			# pop and jmp, longjmp, a context switch
+	BINCFI_LOOKUP __bincfi_mtt_ret, __bincfi_ret_shift, __bincfi_ret_mask, .Ljbad\@, .Ljbad\@
+	jmp	.Ljfound\@
+.endif
+.Ljother\@:
+	BINCFI_OTHER \slot, .Ljbad\@
+	jmp	.Ljfound\@
+.Ljbad\@:
+	lea	\kind(%rip), %rdi
 	jmp	.Lbincfi_report
+.endm
+
+	BINCFI_JUMP __bincfi_tail, .Lbincfi_kind_tail, __bincfi_link_call, 0
+	BINCFI_JUMP __bincfi_jtab, .Lbincfi_kind_jtab, __bincfi_link_call, 0
+	BINCFI_JUMP __bincfi_ij, .Lbincfi_kind_ij, __bincfi_link_ijmp, 1
 
 # CFI violation: print "binCFI: CFI violation: <kind> at <site> to <target>" with raw
 # system calls and abort (SIGABRT with the default action, as abort(3) does). %rdi = kind
@@ -321,6 +340,8 @@ __bincfi_ij:
 .Lbincfi_kind_plt:	.asciz	"plt"
 .Lbincfi_kind_icall:	.asciz	"icall"
 .Lbincfi_kind_ij:	.asciz	"ijmp"
+.Lbincfi_kind_tail:	.asciz	"tail call"
+.Lbincfi_kind_jtab:	.asciz	"jump table"
 .Lbincfi_msg_loader:	.ascii	"binCFI: WARNING: not loaded by the binCFI loader: "
 			.ascii	"control transfers to other modules are not checked\n"
 .Lbincfi_msg_loader_end:

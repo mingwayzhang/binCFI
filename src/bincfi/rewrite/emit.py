@@ -18,23 +18,29 @@ Per instruction:
   - direct call: transparent, i.e. push the *original* return address, then jmp. Unwinding,
     exceptions and `__builtin_return_address` keep seeing original addresses;
   - ret, indirect call, indirect jump: through a lookup routine (see runtime/lookup.s for
-    the protocol). Indirect calls are transparent too.
+    the protocol). Indirect calls are transparent too. An indirect jump calls the routine
+    for its label (analysis.targets.label_jumps): __bincfi_tail, __bincfi_jtab or
+    __bincfi_ij; a relaxed site (an override) calls __bincfi_ij.
 
-A `.bincfi.map` section lists (original, translated) offsets for every instruction.
+Non-allocated sections: `.bincfi.map` lists (original, translated) offsets for every
+instruction; `.bincfi.sites` describes every indirect branch site but returns
+(rewrite/sites.py).
 
-Header (format 2), all offsets relative to the module's load base:
+Header (format 3), all offsets relative to the module's load base:
     0  "BINCFI\\0\\0"          8  u32 format, u32 flags (bit 0: position independent;
                                               bit 1: original code kept, not int3-filled)
    16  u32 mtt_ret, log2      24  u32 mtt_call, log2
    32  u32 code_lo, code_hi   (original executable range)
    40  u32 segment, span      (start of the binCFI area, i.e. the data segment; end of the image)
-   48  u32 ret, plt, icall, ijmp   (lookup routine entry points)
+   48  u32 ret, plt, icall, ij   (lookup routine entry points)
    64  u32 link, data_size    (the link page; the data segment's size)
+   72  u32 tail, jtab         (lookup routine entry points)
+   80  u32 relaxed            (number of relaxed sites)
    96  u8 build-id length, build-id bytes (at most 31)
 
 The link page (first page of the data segment) holds three pointers that ld.so's runtime
 fills when it maps the module, then makes read-only: the cross-module dispatchers for RET
-(offset 0), CALL/PLT (offset 8) and IJ, which accepts either class (offset 16). A lookup whose target lies
+(offset 0), CALL/PLT (offset 8) and IJ, which tries CALL, then RET (offset 16). A lookup whose target lies
 outside the module calls the dispatcher of its class; a null pointer means the module was
 not loaded by the binCFI loader: the target is let through, after a warning the first time
 (the byte at offset 24 records that it was given; the page is writable in that case).
@@ -50,9 +56,10 @@ from bincfi.analysis.module import Analysis
 from bincfi.analysis.targets import CALL_CLASS, RET_CLASS, BranchKind
 from bincfi.disasm import Flow, Insn
 from bincfi.disasm.insn import LEGACY_PREFIXES
+from bincfi.rewrite import sites
 from bincfi.rewrite.mtt import HashTable, build_table
 
-FORMAT = 2
+FORMAT = 3
 HEADER_SIZE = 128
 FLAG_PIC = 1
 FLAG_KEEP_ORIGINAL = 2
@@ -158,8 +165,21 @@ def _branch_operand(insn: Insn, rsp_adjust: int = 0) -> str:
 
 class Emitter:
     def __init__(
-        self, analysis: Analysis, layout: Layout, annotate: bool = False, keep_original: bool = False, ldso=None
+        self,
+        analysis: Analysis,
+        layout: Layout,
+        annotate: bool = False,
+        keep_original: bool = False,
+        ldso=None,
+        relax: frozenset[int] = frozenset(),
     ):
+        for addr in sorted(relax):
+            kind = analysis.branches.get(addr)
+            if kind not in sites.RELAXABLE:
+                what = f"an {kind.value} site" if kind is not None else "not an indirect branch"
+                raise RewriteError(f"cannot relax {addr:#x}: {what}; only indirect jumps can be relaxed")
+        self.relax = relax
+        self.site_records: list[tuple[int, BranchKind, str]] = []  # (site, kind, routine)
         self.a = analysis
         self.keep_original = keep_original
         self.ldso = ldso  # rewrite.ldso.LdsoRuntime when rewriting ld.so
@@ -199,6 +219,12 @@ class Emitter:
 
     def _site(self, insn: Insn, *extra: int) -> str:
         return "\t.long " + ", ".join(f"{v:#x}" for v in (insn.addr, *extra))
+
+    def _lookup_call(self, insn: Insn, kind: BranchKind, routine: str, *extra: int) -> None:
+        """The call into a lookup routine, labelled so .bincfi.sites can locate it."""
+        self.out.append(f".Ls_{insn.addr:x}:\n\tcall __bincfi_{routine}")
+        self.out.append(self._site(insn, *extra))
+        self.site_records.append((insn.addr, kind, routine))
 
     # -- one instruction -------------------------------------------------------------------
 
@@ -266,16 +292,21 @@ class Emitter:
             return
         if kind is BranchKind.IC:
             self.stats.kinds["icall"] += 1
-            self.out.append(f"\tpushq {_branch_operand(insn)}\n\tcall __bincfi_icall")
-            self.out.append(self._site(insn, insn.end))
+            self.out.append(f"\tpushq {_branch_operand(insn)}")
+            self._lookup_call(insn, kind, "icall", insn.end)
         elif kind is BranchKind.PLT:
             self.stats.kinds["plt"] += 1
-            self.out.append(f"\tpushq {_branch_operand(insn)}\n\tcall __bincfi_plt")
-            self.out.append(self._site(insn))
+            self.out.append(f"\tpushq {_branch_operand(insn)}")
+            self._lookup_call(insn, kind, "plt")
+        elif kind in sites.RELAXABLE:
+            routine = sites.RELAXED_ROUTINE if insn.addr in self.relax else sites.DEFAULT_ROUTINE[kind]
+            self.stats.kinds[kind.value] += 1
+            if insn.addr in self.relax:
+                self.stats.kinds["relaxed"] += 1
+            self.out.append(f"\tlea -128(%rsp), %rsp\n\tpushq {_branch_operand(insn, 128)}")
+            self._lookup_call(insn, kind, routine)
         else:
-            self.stats.kinds["ijmp"] += 1
-            self.out.append(f"\tlea -128(%rsp), %rsp\n\tpushq {_branch_operand(insn, 128)}\n\tcall __bincfi_ij")
-            self.out.append(self._site(insn))
+            self._unsupported(insn, f"indirect branch of kind {kind.value}")
 
     def _ret(self, insn: Insn) -> None:
         if insn.mnemonic != "ret":
@@ -365,6 +396,7 @@ class Emitter:
             f"\t.long {self.layout.data:#x}, __bincfi_span",
             f"\t.long __bincfi_ret{rel}, __bincfi_plt{rel}, __bincfi_icall{rel}, __bincfi_ij{rel}",
             f"\t.long {self.layout.data:#x}, {self.layout.data_size:#x}",
+            f"\t.long __bincfi_tail{rel}, __bincfi_jtab{rel}, {len(self.relax)}",
             "\t.org __bincfi_header+96",
             f"\t.byte {len(bid)}" + "".join(f", {b:#04x}" for b in bid),
             f"\t.org __bincfi_header+{HEADER_SIZE}",
@@ -409,11 +441,21 @@ class Emitter:
             '\t.section .bincfi.map,"",@progbits',
         ]
         out += [f"\t.long {i.addr:#x}, {_label(i.addr)}-__bincfi_base" for i in self.dis.insns]
+        out.append(f'\t.section {sites.SECTION},"",@progbits')
+        out += sites.header_lines(len(self.site_records))
+        evidence = self.a.jump_evidence
+        for addr, kind, routine in sorted(self.site_records, key=lambda r: r[0]):
+            out += sites.record(addr, f".Ls_{addr:x}-__bincfi_base", kind, routine, evidence.get(addr, 0), addr in self.relax)
         out.append("")
         return EmittedModule("\n".join(out), self.layout, ret_table, call_table, self.stats)
 
 
 def emit_module(
-    analysis: Analysis, layout: Layout | None = None, annotate: bool = False, keep_original: bool = False, ldso=None
+    analysis: Analysis,
+    layout: Layout | None = None,
+    annotate: bool = False,
+    keep_original: bool = False,
+    ldso=None,
+    relax: frozenset[int] = frozenset(),
 ) -> EmittedModule:
-    return Emitter(analysis, layout or plan_layout(analysis), annotate, keep_original, ldso).emit()
+    return Emitter(analysis, layout or plan_layout(analysis), annotate, keep_original, ldso, relax).emit()

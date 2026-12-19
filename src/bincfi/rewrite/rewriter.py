@@ -13,7 +13,7 @@ from bincfi.disasm import Flow
 from bincfi.elf import ElfImage, UnsupportedBinary
 from bincfi.elf import writer
 from bincfi.rewrite.assemble import assemble
-from bincfi.rewrite import ldso
+from bincfi.rewrite import ldso, sites
 from bincfi.rewrite.emit import HEADER_SIZE, EmitStats, emit_module, plan_layout
 from bincfi.rewrite.overlay import Overlay, build_overlay
 
@@ -88,10 +88,13 @@ def rewrite(
     annotate: bool = False,
     original_code: str = "int3",
     interp: str | None = None,
+    relax: set[int] | frozenset[int] = frozenset(),
 ) -> RewriteResult:
     """`original_code` is what happens to the original code bytes other than the jumps at
     indirect targets (and the islands and int3 fallbacks those need): "int3" overwrites the
-    ones that belong to reachable instructions or padding, "keep" leaves them all as they are."""
+    ones that belong to reachable instructions or padding, "keep" leaves them all as they are.
+    `relax` lists indirect jumps (original addresses) that check both tables whatever their
+    label (overrides; docs/design.md, "Policy")."""
     if original_code not in ORIGINAL_CODE_MODES:
         raise ValueError(f"original_code must be one of {', '.join(ORIGINAL_CODE_MODES)}")
     keep = original_code == "keep"
@@ -119,7 +122,9 @@ def rewrite(
         rt = ldso.prepare(a, state=layout.data + ldso.PAGE)
     else:
         layout = plan_layout(a)
-    em = emit_module(a, layout, annotate=annotate or keep_asm is not None, keep_original=keep, ldso=rt)
+    em = emit_module(
+        a, layout, annotate=annotate or keep_asm is not None, keep_original=keep, ldso=rt, relax=frozenset(relax)
+    )
     seconds["emit"] = time.monotonic() - t
 
     t = time.monotonic()
@@ -142,7 +147,7 @@ def rewrite(
         content=code,
         header_offset=0,
         header_size=HEADER_SIZE,
-        extra_sections=[(".bincfi.map", mapping)],
+        extra_sections=[(".bincfi.map", mapping), (sites.SECTION, asm.sections[sites.SECTION])],
     )
     rw = writer.DataSegment(vaddr=em.layout.data, content=bytes(em.layout.data_size))
     entry = em.layout.code + asm.symbols["__bincfi_rt_start"] if rt is not None else None
