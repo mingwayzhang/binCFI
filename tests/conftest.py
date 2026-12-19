@@ -72,3 +72,52 @@ def assemble(tmp_path_factory: pytest.TempPathFactory):
         return out
 
     return build
+
+
+SYSTEM_LOADER = Path("/lib64/ld-linux-x86-64.so.2")
+SYSTEM_LIBC = Path("/lib/x86_64-linux-gnu/libc.so.6")
+
+
+class CfiRuntime:
+    """The instrumented ld.so and a store of rewritten modules, for running whole processes
+    under binCFI. `run([prog, args...])` runs `<loader> prog args...` with BINCFI_STORE set."""
+
+    def __init__(self, loader: Path, store: Path):
+        self.loader = loader
+        self.store = store
+
+    def put(self, original: str | Path, **rewrite_options) -> Path:
+        from bincfi import store
+
+        found = store.lookup(self.store, original)
+        return found if found is not None else store.put(self.store, original, **rewrite_options)
+
+    def env(self, **extra: str) -> dict[str, str]:
+        import os
+
+        env = {k: v for k, v in os.environ.items() if not k.startswith("BINCFI_")}
+        env["BINCFI_STORE"] = str(self.store)
+        env.update(extra)
+        return env
+
+    def run(self, argv, env: dict[str, str] | None = None, timeout: float = 60, **kw):
+        import subprocess
+
+        return subprocess.run(
+            [str(self.loader), *map(str, argv)], env=env or self.env(), capture_output=True, timeout=timeout, check=False, **kw
+        )
+
+
+@pytest.fixture(scope="session")
+def cfi_runtime(tmp_path_factory: pytest.TempPathFactory) -> CfiRuntime:
+    """The system loader rewritten, and a store holding rewritten libc (~10 s, once per run)."""
+    from bincfi.rewrite.rewriter import rewrite
+
+    if not SYSTEM_LOADER.exists() or not SYSTEM_LIBC.exists():
+        pytest.skip("needs the x86-64 glibc loader and libc")
+    d = tmp_path_factory.mktemp("cfi-runtime")
+    loader = d / "ld.so.cfi"
+    rewrite(SYSTEM_LOADER, loader)
+    rt = CfiRuntime(loader, d / "store")
+    rt.put(SYSTEM_LIBC)
+    return rt

@@ -75,6 +75,11 @@ class Section:
         return self.addr <= vaddr < self.addr + self.size
 
 
+# pyelftools names the OS-specific values generically; binCFI uses the GNU names.
+_GNU_TYPES = {"STT_LOOS": "STT_GNU_IFUNC"}
+_GNU_BINDS = {"STB_LOOS": "STB_GNU_UNIQUE"}
+
+
 @dataclass(frozen=True)
 class Symbol:
     name: str
@@ -338,8 +343,8 @@ class ElfImage:
             sym.name,
             e["st_value"],
             e["st_size"],
-            e["st_info"]["type"],
-            e["st_info"]["bind"],
+            _GNU_TYPES.get(e["st_info"]["type"], e["st_info"]["type"]),
+            _GNU_BINDS.get(e["st_info"]["bind"], e["st_info"]["bind"]),
             e["st_other"]["visibility"],
             e["st_shndx"],
         )

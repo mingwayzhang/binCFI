@@ -31,10 +31,39 @@
 # anything within 128 bytes below %rsp survives a signal. All scratch slots, and the
 # translated target read by the final `jmp *-8(%rsp)`, are within that distance.
 #
-# Targets outside the module are other modules' business. In M2 they are let through; M3
-# replaces .L*_other with a lookup in the global translation table kept by ld.so.
+# Targets outside the module go to ld.so's cross-module dispatcher for the branch's class,
+# whose address the loader writes into the module's link page (__bincfi_link_ret,
+# __bincfi_link_call, __bincfi_link_ijmp) when it maps the module. An indirect jump may
+# reach the targets of either class: it can be a return split into pop and jmp (the paper's
+# reason for giving IJ the RET targets) or a tail call, which x86-64 compilers emit for
+# `return fp(...)`; a tail call through a pointer from symbol resolution (GOT, dlsym, ld.so's
+# own lookups) reaches a function that is only an exported symbol. The dispatcher takes the target in %rax and
+# returns the translated target, or 0 for a violation; it may clobber %rcx, %rdx and flags
+# and preserves everything else. It is called 128 bytes below the routine's stack pointer,
+# so the routine's scratch slots survive. A null link pointer means the module was not
+# loaded by the binCFI loader: the target is let through.
 
 	.balign 16
+
+# %rax = absolute target outside the module. Leaves the translated target in %rax (the
+# target itself without a binCFI loader, after warning once), or jumps to `bad`.
+.macro BINCFI_OTHER slot, bad
+	mov	\slot(%rip), %rcx
+	test	%rcx, %rcx
+	jz	65f
+	lea	-128(%rsp), %rsp
+	call	*%rcx
+	lea	128(%rsp), %rsp
+	test	%rax, %rax
+	jz	\bad
+	jmp	66f
+65:	cmpb	$0, __bincfi_link_warned(%rip)
+	jne	66f
+	lea	-128(%rsp), %rsp
+	call	.Lbincfi_wrong_loader
+	lea	128(%rsp), %rsp
+66:
+.endm
 
 # %rax = absolute target. Leaves the absolute translated target in %rax, or jumps to
 # `other` (target outside this module, %rax unchanged) or `bad` (target inside this module
@@ -67,7 +96,8 @@ __bincfi_ret:
 	mov	%rcx, -16(%rsp)
 	mov	%rdx, -24(%rsp)
 	mov	8(%rsp), %rax
-	BINCFI_LOOKUP __bincfi_mtt_ret, __bincfi_ret_shift, __bincfi_ret_mask, .Lret_out, .Lret_bad
+	BINCFI_LOOKUP __bincfi_mtt_ret, __bincfi_ret_shift, __bincfi_ret_mask, .Lret_other, .Lret_bad
+.Lret_found:
 	mov	%rax, 8(%rsp)
 .Lret_out:
 	mov	-8(%rsp), %rax
@@ -75,6 +105,9 @@ __bincfi_ret:
 	mov	-24(%rsp), %rdx
 	lea	16(%rsp), %rsp
 	jmp	*-8(%rsp)
+.Lret_other:
+	BINCFI_OTHER __bincfi_link_ret, .Lret_bad
+	jmp	.Lret_found
 .Lret_bad:
 	lea	.Lbincfi_kind_ret(%rip), %rdi
 	jmp	.Lbincfi_report
@@ -85,7 +118,8 @@ __bincfi_plt:
 	mov	%rcx, -16(%rsp)
 	mov	%rdx, -24(%rsp)
 	mov	8(%rsp), %rax
-	BINCFI_LOOKUP __bincfi_mtt_call, __bincfi_call_shift, __bincfi_call_mask, .Lplt_out, .Lplt_bad
+	BINCFI_LOOKUP __bincfi_mtt_call, __bincfi_call_shift, __bincfi_call_mask, .Lplt_other, .Lplt_bad
+.Lplt_found:
 	mov	%rax, 8(%rsp)
 .Lplt_out:
 	mov	-8(%rsp), %rax
@@ -93,6 +127,9 @@ __bincfi_plt:
 	mov	-24(%rsp), %rdx
 	lea	16(%rsp), %rsp
 	jmp	*-8(%rsp)
+.Lplt_other:
+	BINCFI_OTHER __bincfi_link_call, .Lplt_bad
+	jmp	.Lplt_found
 .Lplt_bad:
 	lea	.Lbincfi_kind_plt(%rip), %rdi
 	jmp	.Lbincfi_report
@@ -109,7 +146,7 @@ __bincfi_icall:
 	lea	__bincfi_base(%rip), %rcx
 	add	%rcx, %rdx
 	mov	%rdx, 8(%rsp)			# transparent call: the original return address
-	BINCFI_LOOKUP __bincfi_mtt_call, __bincfi_call_shift, __bincfi_call_mask, .Licall_out, .Licall_bad
+	BINCFI_LOOKUP __bincfi_mtt_call, __bincfi_call_shift, __bincfi_call_mask, .Licall_other, .Licall_bad
 .Licall_out:
 	mov	%rax, (%rsp)
 	mov	-8(%rsp), %rax
@@ -117,6 +154,9 @@ __bincfi_icall:
 	mov	-24(%rsp), %rdx
 	lea	8(%rsp), %rsp
 	jmp	*-8(%rsp)
+.Licall_other:
+	BINCFI_OTHER __bincfi_link_call, .Licall_bad
+	jmp	.Licall_out
 .Licall_bad:
 	mov	-32(%rsp), %rax
 	mov	%rax, 8(%rsp)
@@ -132,7 +172,8 @@ __bincfi_ij:
 	seto	%al				# OF -> %al
 	mov	%rax, -32(%rsp)
 	mov	8(%rsp), %rax
-	BINCFI_LOOKUP __bincfi_mtt_ret, __bincfi_ret_shift, __bincfi_ret_mask, .Lij_out, .Lij_bad
+	BINCFI_LOOKUP __bincfi_mtt_ret, __bincfi_ret_shift, __bincfi_ret_mask, .Lij_other, .Lij_call
+.Lij_found:
 	mov	%rax, 8(%rsp)
 .Lij_out:
 	mov	-32(%rsp), %rax
@@ -143,6 +184,13 @@ __bincfi_ij:
 	mov	-24(%rsp), %rdx
 	lea	8(%rsp), %rsp
 	ret	$128
+.Lij_call:					# not a return-class target: a tail call may go
+	mov	8(%rsp), %rax			# wherever a call may
+	BINCFI_LOOKUP __bincfi_mtt_call, __bincfi_call_shift, __bincfi_call_mask, .Lij_bad, .Lij_bad
+	jmp	.Lij_found
+.Lij_other:
+	BINCFI_OTHER __bincfi_link_ijmp, .Lij_bad
+	jmp	.Lij_found
 .Lij_bad:
 	lea	.Lbincfi_kind_ij(%rip), %rdi
 	jmp	.Lbincfi_report
@@ -211,6 +259,27 @@ __bincfi_ij:
 	syscall
 	hlt
 
+# The module was not loaded by the binCFI loader (its link page is empty, and writable):
+# say so once. Preserves every register but %rcx and flags.
+.Lbincfi_wrong_loader:
+	movb	$1, __bincfi_link_warned(%rip)
+	push	%rax
+	push	%rdi
+	push	%rsi
+	push	%rdx
+	push	%r11
+	mov	$2, %edi
+	lea	.Lbincfi_msg_loader(%rip), %rsi
+	mov	$(.Lbincfi_msg_loader_end - .Lbincfi_msg_loader), %edx
+	mov	$1, %eax			# write(2, msg, len)
+	syscall
+	pop	%r11
+	pop	%rdx
+	pop	%rsi
+	pop	%rdi
+	pop	%rax
+	ret
+
 # Append the NUL-terminated string at %rsi to the buffer at %rdi (advances %rdi).
 .Lbincfi_puts:
 	movb	(%rsi), %al
@@ -252,4 +321,7 @@ __bincfi_ij:
 .Lbincfi_kind_plt:	.asciz	"plt"
 .Lbincfi_kind_icall:	.asciz	"icall"
 .Lbincfi_kind_ij:	.asciz	"ijmp"
+.Lbincfi_msg_loader:	.ascii	"binCFI: WARNING: not loaded by the binCFI loader: "
+			.ascii	"control transfers to other modules are not checked\n"
+.Lbincfi_msg_loader_end:
 	.balign 16

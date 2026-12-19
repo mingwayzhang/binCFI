@@ -13,7 +13,8 @@ from bincfi.disasm import Flow
 from bincfi.elf import ElfImage, UnsupportedBinary
 from bincfi.elf import writer
 from bincfi.rewrite.assemble import assemble
-from bincfi.rewrite.emit import HEADER_SIZE, EmitStats, emit_module
+from bincfi.rewrite import ldso
+from bincfi.rewrite.emit import HEADER_SIZE, EmitStats, emit_module, plan_layout
 from bincfi.rewrite.overlay import Overlay, build_overlay
 
 
@@ -86,6 +87,7 @@ def rewrite(
     keep_asm: str | os.PathLike | None = None,
     annotate: bool = False,
     original_code: str = "int3",
+    interp: str | None = None,
 ) -> RewriteResult:
     """`original_code` is what happens to the original code bytes other than the jumps at
     indirect targets (and the islands and int3 fallbacks those need): "int3" overwrites the
@@ -111,7 +113,13 @@ def rewrite(
         )
 
     t = time.monotonic()
-    em = emit_module(a, annotate=annotate or keep_asm is not None, keep_original=keep)
+    rt = None
+    if ldso.is_ldso(image):
+        layout = plan_layout(a, data_pages=1 + ldso.STATE_PAGES)
+        rt = ldso.prepare(a, state=layout.data + ldso.PAGE)
+    else:
+        layout = plan_layout(a)
+    em = emit_module(a, layout, annotate=annotate or keep_asm is not None, keep_original=keep, ldso=rt)
     seconds["emit"] = time.monotonic() - t
 
     t = time.monotonic()
@@ -136,7 +144,9 @@ def rewrite(
         header_size=HEADER_SIZE,
         extra_sections=[(".bincfi.map", mapping)],
     )
-    data = writer.build(original, overlay.patches, seg)
+    rw = writer.DataSegment(vaddr=em.layout.data, content=bytes(em.layout.data_size))
+    entry = em.layout.code + asm.symbols["__bincfi_rt_start"] if rt is not None else None
+    data = writer.build(original, overlay.patches, seg, rw, interp=interp, entry=entry)
     writer.write_file(output, data, path.stat().st_mode & 0o7777)
     seconds["write"] = time.monotonic() - t
 

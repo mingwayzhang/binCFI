@@ -5,15 +5,19 @@ patches change), because translated code, the overlay, unwind tables and debug i
 refer to original addresses. Tools that add a segment by shifting the file (LIEF does, for
 ET_DYN) cannot be used. Instead:
 
-  - the new content goes at the end of the file, page aligned, as a new PT_LOAD placed
-    after the last original PT_LOAD (the loader requires them in address order);
+  - the new content goes at the end of the file, page aligned, as new PT_LOADs placed
+    after the last original PT_LOAD (the loader requires them in address order): an
+    optional read-write data segment (the module's link page; ld.so's runtime state), then
+    the read-execute code segment;
   - the program header table moves to the start of that segment (the kernel and ld.so
     find it through the PT_LOAD covering e_phoff, and PT_PHDR is updated to match);
   - a PT_BINCFI header points at the binCFI record inside the segment;
   - the section header table is rewritten at the end of the file with extra sections, so
     objdump, readelf and gdb show the new code;
   - the x86 IBT/SHSTK feature bits are cleared: transparent calls push original return
-    addresses that a hardware shadow stack would reject.
+    addresses that a hardware shadow stack would reject;
+  - PT_INTERP can be pointed at another loader whose path is no longer than the original:
+    the string is rewritten in place (the kernel reads it up to the first NUL).
 
 The original file is only read.
 """
@@ -34,6 +38,7 @@ SHDR = struct.Struct("<IIQQQQIIQQ")
 NOTE = struct.Struct("<III")
 
 PT_LOAD = 1
+PT_INTERP = 3
 PT_NOTE = 4
 PT_PHDR = 6
 PT_GNU_PROPERTY = 0x6474E553
@@ -59,6 +64,13 @@ class NewSegment:
     flags: int = C.PF_R | C.PF_X
     section_name: str = ".bincfi.text"
     extra_sections: list[tuple[str, bytes]] = field(default_factory=list)  # non-allocated
+
+
+@dataclass
+class DataSegment:
+    vaddr: int  # page aligned, above every original PT_LOAD and below the code segment
+    content: bytes  # a whole number of pages, file-backed (ld.so's hooks see it mapped)
+    section_name: str = ".bincfi.data"
 
 
 def _align(x: int, a: int) -> int:
@@ -90,8 +102,17 @@ def _clear_cet(out: bytearray, phdrs: list[list[int]]) -> bool:
     return changed
 
 
-def build(original: bytes, patches: list[tuple[int, bytes]], seg: NewSegment, page: int = 0x1000) -> bytes:
-    """The rewritten file's bytes."""
+def build(
+    original: bytes,
+    patches: list[tuple[int, bytes]],
+    seg: NewSegment,
+    data: DataSegment | None = None,
+    interp: str | None = None,
+    entry: int | None = None,
+    page: int = 0x1000,
+) -> bytes:
+    """The rewritten file's bytes. `data`, if given, becomes a read-write PT_LOAD below the
+    code segment; `interp` replaces the PT_INTERP path, in place."""
     if original[:4] != b"\x7fELF" or original[4] != 2 or original[5] != 1:
         raise ElfWriteError("not a 64-bit little-endian ELF file")
     eh = list(EHDR.unpack_from(original, 0))
@@ -100,8 +121,13 @@ def build(original: bytes, patches: list[tuple[int, bytes]], seg: NewSegment, pa
         raise ElfWriteError("unexpected program or section header size")
     phdrs = [list(PHDR.unpack_from(original, phoff + i * PHDR.size)) for i in range(phnum)]
     loads = [p for p in phdrs if p[0] == PT_LOAD]
-    if seg.vaddr % page or seg.vaddr < max(p[3] + p[6] for p in loads):
+    top = max(p[3] + p[6] for p in loads)
+    if seg.vaddr % page or seg.vaddr < top:
         raise ElfWriteError("new segment must be page aligned and above every PT_LOAD")
+    if data is not None and (
+        data.vaddr % page or len(data.content) % page or data.vaddr < top or data.vaddr + len(data.content) > seg.vaddr
+    ):
+        raise ElfWriteError("data segment must be whole pages between the original image and the code segment")
 
     out = bytearray(original)
 
@@ -111,19 +137,35 @@ def build(original: bytes, patches: list[tuple[int, bytes]], seg: NewSegment, pa
                 return p[2] + vaddr - p[3]
         raise ElfWriteError(f"patch at {vaddr:#x} is not backed by file bytes")
 
-    for vaddr, data in patches:
-        off = file_offset(vaddr, len(data))
-        out[off : off + len(data)] = data
+    for vaddr, patch in patches:
+        off = file_offset(vaddr, len(patch))
+        out[off : off + len(patch)] = patch
     _clear_cet(out, phdrs)
+    if interp is not None:
+        pi = next((p for p in phdrs if p[0] == PT_INTERP), None)
+        if pi is None:
+            raise ElfWriteError("cannot set an interpreter: the file has no PT_INTERP")
+        new = interp.encode()
+        if len(new) + 1 > pi[5] or b"\0" in new:
+            raise ElfWriteError(f"interpreter path {interp!r} is longer than the original ({pi[5] - 1} bytes)")
+        out[pi[2] : pi[2] + pi[5]] = new + bytes(pi[5] - len(new))
 
-    # The new segment.
+    # The new segments: data (read-write), then code.
+    new_loads = []
+    data_off = None
+    if data is not None:
+        data_off = _align(len(out), page)
+        out += bytes(data_off - len(out)) + data.content
+        size = len(data.content)
+        new_loads.append([PT_LOAD, C.PF_R | C.PF_W, data_off, data.vaddr, data.vaddr, size, size, page])
     seg_off = _align(len(out), page)
     out += bytes(seg_off - len(out))
-    new_phnum = phnum + 2
+    new_phnum = phnum + 1 + len(new_loads) + 1
     if new_phnum * PHDR.size > seg.phdr_space:
         raise ElfWriteError("not enough room reserved for the program header table")
-    seg_size = seg.phdr_space + len(seg.content)
-    new_load = [PT_LOAD, seg.flags, seg_off, seg.vaddr, seg.vaddr, seg_size, seg_size, page]
+    content = seg.content
+    seg_size = seg.phdr_space + len(content)
+    new_loads.append([PT_LOAD, seg.flags, seg_off, seg.vaddr, seg.vaddr, seg_size, seg_size, page])
     hdr_vaddr = seg.vaddr + seg.phdr_space + seg.header_offset
     bincfi = [C.PT_BINCFI, C.PF_R, seg_off + seg.phdr_space + seg.header_offset, hdr_vaddr, hdr_vaddr, seg.header_size, seg.header_size, 8]
     new_phdrs = []
@@ -134,10 +176,10 @@ def build(original: bytes, patches: list[tuple[int, bytes]], seg: NewSegment, pa
             p = [PT_PHDR, p[1], seg_off, seg.vaddr, seg.vaddr, size, size, 8]
         new_phdrs.append(p)
         if i == last_load:
-            new_phdrs.append(new_load)
+            new_phdrs.extend(new_loads)
     new_phdrs.append(bincfi)
     table = b"".join(PHDR.pack(*p) for p in new_phdrs)
-    out += table + bytes(seg.phdr_space - len(table)) + seg.content
+    out += table + bytes(seg.phdr_space - len(table)) + content
 
     # Section headers: originals, the new code section, extra non-allocated sections, and a
     # new .shstrtab holding the added names.
@@ -152,6 +194,10 @@ def build(original: bytes, patches: list[tuple[int, bytes]], seg: NewSegment, pa
             return at
 
         code_off = seg_off + seg.phdr_space
+        if data is not None:
+            shdrs.append(
+                [name(data.section_name), SHT_PROGBITS, C.SHF_ALLOC | C.SHF_WRITE, data.vaddr, data_off, len(data.content), 0, 0, page, 0]
+            )
         shdrs.append(
             [name(seg.section_name), SHT_PROGBITS, C.SHF_ALLOC | C.SHF_EXECINSTR, seg.vaddr + seg.phdr_space, code_off, len(seg.content), 0, 0, 64, 0]
         )
@@ -168,6 +214,8 @@ def build(original: bytes, patches: list[tuple[int, bytes]], seg: NewSegment, pa
         eh[6], eh[12] = new_shoff, len(shdrs)
 
     eh[5], eh[10] = seg_off, new_phnum
+    if entry is not None:
+        eh[4] = entry
     EHDR.pack_into(out, 0, *eh)
     return bytes(out)
 

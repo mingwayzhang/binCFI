@@ -28,17 +28,19 @@ The paper's prototype targets **32-bit x86 only** and is built on 2013-era tools
 
 **Phase 2 (deferred):** the performance problems with C++ code.
 
-## CFI policy (paper, Figure 2)
+## CFI policy (paper, Figure 2, with one change for x86-64)
 
-| Target class | RET and indirect JMP | PLT and indirect CALL |
-|---|---|---|
-| Return addresses (RA) | ✓ | |
-| Exception landing pads (EH) | ✓ | |
-| Exported symbols (ES) | | ✓ |
-| Code-pointer constants (CK) | ✓ | ✓ |
-| Computed code pointers (CC, for example jump tables) | ✓ | ✓ |
+| Target class | RET | indirect JMP | PLT and indirect CALL |
+|---|---|---|---|
+| Return addresses (RA) | ✓ | ✓ | |
+| Exception landing pads (EH) | ✓ | ✓ | |
+| Exported symbols (ES) | | ✓ (changed, 2026-12-18) | ✓ |
+| Code-pointer constants (CK) | ✓ | ✓ | ✓ |
+| Computed code pointers (CC, for example jump tables) | ✓ | ✓ | ✓ |
 
-Each module has two module translation tables (MTTs), one per column. Lookups **keep their class when they cross into another module**. For example, a hijacked `ret` can't reach `system()` in libc unless that address is also a code-pointer constant there.
+Each module has two module translation tables (MTTs): the RET table (RA, EH, CK, CC) and the CALL table (ES, CK, CC). Lookups **keep their class when they cross into another module**. For example, a hijacked `ret` can't reach `system()` in libc unless that address is also a code-pointer constant there.
+
+**Indirect jumps may reach either table (a change from the paper).** The paper gives IJ the RET targets because "returns are sometimes broken up into a pop and jump". The same reasoning applies to calls: x86-64 compilers turn `return fp(args)` into `jmp *%reg`, so a tail call may go wherever a call may. When the pointer comes from symbol resolution (GOT, `dlsym`, ld.so's own lookups) the target is only an exported symbol, so the paper's IJ column gives false violations. The first whole-process run hit one at every startup: ld.so's `_dl_call_libc_early_init` tail-calls `__libc_early_init` through `jmp *%rax`, from `_dl_lookup_direct`. The same change covers ld.so's lazy-binding `jmp *%r11` (PLT class in the paper). An IJ lookup probes the RET table first and the CALL table only on a miss, so the common case costs nothing extra. RET keeps its column: returns are the main ROP vector, and a hijacked indirect jump gains nothing a hijacked indirect call does not already have.
 
 ## Recommended approach (key decisions)
 
@@ -60,10 +62,11 @@ Each module has two module translation tables (MTTs), one per column. Lookups **
 
 ### Deployment: transparent, nothing rewritten in place
 - **Store:** `~/.cache/bincfi/store/` (configurable). Each rewritten file is named by its **original's build-id + the binCFI version + a hash of the config**; the layout is under "`wait` mode: the `bincfid` service". Files are written to a temporary name and renamed when complete, so a reader never sees a partial file. Original files are opened read-only and never modified.
-- **Original programs:** keep running exactly as before, with the system ld.so and the original libraries. Nothing system-wide changes and no root is needed.
+- **Original programs:** keep running exactly as before, with the system ld.so and the original libraries.
+- **The instrumented loader (decided 2026-12-18): one system-wide copy at `/lib64/ld-bincfi64.so.2`, installed once by root** (`sudo bincfi install-loader`, again after glibc updates). It is shared by all users and finds each user's store at run time (`$XDG_CACHE_HOME/bincfi/store`, else `$HOME/.cache/bincfi/store`); both are ignored for setuid programs (`AT_SECURE`). The path is shorter than `/lib64/ld-linux-x86-64.so.2`, so rewritten executables get it by an in-place edit of the `PT_INTERP` string. A path in a world-writable directory would let another user plant a loader, so it must stay in a root-owned directory.
 - **Running a program protected:**
-  - `bincfi run <prog> [args]` executes `<store>/ld.so <prog> [args]`, using the instrumented ld.so.
-  - Or `bincfi rewrite <prog> -o <out>` produces a standalone rewritten executable whose `PT_INTERP` points at the instrumented ld.so in the store.
+  - `bincfi run <prog> [args]` executes `/lib64/ld-bincfi64.so.2 <prog> [args]` (or another instrumented loader given with `--loader`, as the tests do).
+  - Or `bincfi rewrite <prog> -o <out>` produces a standalone rewritten executable whose `PT_INTERP` is `/lib64/ld-bincfi64.so.2`.
 - **How libraries are found (open-time swap):** the instrumented ld.so searches for libraries **exactly as normal** (same paths, `ld.so.cache`, RUNPATH, `LD_LIBRARY_PATH`). Every `syscall` instruction in ld.so (55 sites; 3 of them load the `openat` number as a constant) is wrapped by a check for `openat`.
   1. When ld.so opens an ELF file that doesn't have `PT_BINCFI`, the hook reads its build-id note with `pread`.
   2. If the store has a rewritten copy, the hook swaps in a file descriptor for that copy before ld.so reads or maps anything. This covers `bincfi run`, where ld.so opens the program itself.
@@ -76,9 +79,16 @@ Each module has two module translation tables (MTTs), one per column. Lookups **
 
 ### ld.so: instrumented like every other module; loader changes made as binary hooks, not a source patch
 - **ld.so gets the same instrumentation as every other module.** Its code runs before it relocates itself, which is fine because our injected code uses only RIP-relative and base-relative addressing.
-- **GTT maintenance:** a call to `bincfi_gtt_update` is inserted at `_dl_debug_state` (exported, `GLIBC_PRIVATE`; checked). ld.so calls it with `RT_CONSISTENT` after every load or unload, before any new module's relocation, IFUNC resolvers or init code.
-- **Entry-point compensation:** not needed, because executables keep their entry points.
-- **Lazy-binding `ret`:** not needed on x86-64. glibc 2.39's `_dl_runtime_resolve*` already ends in `jmp *%r11` (6 sites); those are put in the **PLT class**, as the paper did after its change.
+- **GTT maintenance (revised 2026-12-18): from ld.so's own system calls, not from `_dl_debug_state`.** Measured with gdb on glibc 2.39: at `dlopen`, `RT_CONSISTENT` comes before relocation, but **at startup it comes after relocation**, and libraries' IFUNC resolvers (and their calls back into ld.so) run during relocation. So the GTT is maintained by hooks on ld.so's `syscall` sites (ld.so has 55; the relevant ones load a constant number: openat ×3, mmap ×3, munmap ×2, close ×1):
+  - `openat`: open-time swap and module check (below); remembers which fds are ELF modules and their binCFI headers.
+  - `mmap` of a remembered fd: registers the module's range in the GTT; when the mapping covers the module's **link page** with write permission, writes the three dispatcher pointers into it and makes the page read-only. This happens before any of the module's code can run, at startup and at `dlopen` alike.
+  - `munmap`: removes GTT entries inside the range (`dlclose`). `close`: forgets the fd.
+  - The modules the kernel maps (the main program, ld.so itself, the vDSO) are registered by ld.so's new entry stub from the auxiliary vector.
+  - No private `link_map` offsets are used. The runtime's state lives in ld.so's data segment and is read-only except while a hook updates it.
+- **Link page:** every rewritten module has a one-page read-write segment just above its original image. It holds the dispatchers for RET (offset 0), CALL/PLT (8) and IJ (16, either class). A lookup whose target is outside the module calls the dispatcher for its class from there. A null pointer means the module was not loaded by the binCFI loader: the target is let through, and the first time a warning is printed (the byte at offset 24 records it; the page is writable in that case).
+- **Entry-point compensation:** only for ld.so itself. When ld.so is run as a program (`ld.so prog`), it recognises that case by `AT_ENTRY` being its own entry point; the entry stub replaces `AT_ENTRY` = the new entry with the original one. Executables keep their entry points.
+- **Lazy-binding `ret`:** not needed on x86-64. glibc 2.39's `_dl_runtime_resolve*` already ends in `jmp *%r11` (6 sites); with the IJ change above, those jumps reach the CALL table, as the paper's PLT class did.
+- **IFUNC resolvers are ES targets.** ld.so calls them through the CALL class while relocating. (pyelftools names `STT_GNU_IFUNC` "`STT_LOOS`"; until M3 the 63 IFUNC exports of libc were missing from ES, which only mattered once cross-module calls were checked.)
 - **Code injected into ld.so:**
   - **Freestanding C** for the hooks (`-ffreestanding -nostdlib -fPIC -fno-stack-protector`, raw system calls, no libc), plus small assembly wrappers that save every register.
   - The lookup routines that run on every jump stay hand-written assembly.
@@ -90,13 +100,9 @@ Each module has two module translation tables (MTTs), one per column. Lookups **
 - `LD_PRELOAD` and `LD_LIBRARY_PATH`.
 - `apt upgrade` making rewritten copies stale.
 
-**Two checkpoints in the instrumented ld.so** (binary hooks only, public interfaces only):
-1. **At open (the open-time swap above):** a store hit uses the rewritten copy. On a miss, the mode decides what happens (below).
-2. **At `RT_CONSISTENT` (the final check):**
-   - It walks `_r_debug` (exported `_r_debug@@GLIBC_2.2.5`, checked) using the public `<link.h>` fields (`r_map`, `r_next` for `dlmopen` namespaces, `l_addr`, `l_name`, `l_ld`, `l_next`). No private `link_map` offsets are used.
-   - Each module is classified through its `PT_BINCFI` program header. For a shared library or PIE, the ELF header is at `l_addr` (after checking the magic bytes). For the main program, it uses `AT_PHDR` from the auxiliary vector, which ld.so's entry stub saves.
-   - Results: **instrumented** goes into the GTT; the **vDSO** is expected and recorded silently; **original** or **stale** gets warned about or denied, according to the mode.
-   - This runs before any code of the new module runs, so `deny` really is a block.
+**The check happens at open time in the instrumented ld.so** (binary hooks only; revised 2026-12-18, replacing a second checkpoint at `RT_CONSISTENT`, which at startup comes only after relocation):
+- When ld.so opens an ELF file, the `openat` hook classifies it from its program headers: **instrumented** (has `PT_BINCFI`), **original with a store copy** (swapped in), **original without one** (warned about or denied according to the mode), or **stale** (a store copy whose build-id no longer matches). The vDSO and the kernel-mapped modules are classified by the entry stub.
+- This runs before anything of the module is mapped, so `deny` really is a block: ld.so's open fails and the process stops before any of that module's code runs.
 
 **Modes:** `BINCFI_UNINSTRUMENTED=quiet|warn|deny|wait` (default `warn`), plus `BINCFI_LOG=<file>`.
 
@@ -263,14 +269,14 @@ This covers signal handlers, `sa_restorer`, vDSO returns (including `time`/`gett
 6. `bincfi rewrite <elf> -o <out> [--keep-asm DIR]`; e2e across the corpus matrix and system coreutils; `scripts/coreutils_check.py` (coreutils `make check`); `tests/security/`.
 
 ### M3: ld.so, GTT, store, module check
-1. Rewrite `ld-linux-x86-64.so.2`; its entry point becomes the translated `_start`, whose stub saves the initial stack pointer (to find the auxiliary vector, the environment and `AT_SECURE`).
-2. `runtime/gtt.S` + `runtime/ldso/*.c` (freestanding C): `bincfi_gtt_update` at the `_dl_debug_state` hook; `bincfi_gtt_lookup` as a binary search plus a one-entry cache that keeps the class.
-3. `src/bincfi/store.py`: naming by build-id, atomic writes, permission checks. `bincfi run`, and `bincfi rewrite` with `PT_INTERP` pointing at the store's ld.so.
-4. `runtime/ldso/opensw.c`: the `openat` wrapper around ld.so's `syscall` sites (ELF check, `PT_BINCFI` check, build-id, store lookup, fd swap).
-5. `runtime/ldso/modcheck.c`: the `RT_CONSISTENT` check, the modes `quiet|warn|deny`, `BINCFI_LOG`, and the wrong-loader warning in every module's cross-module path.
-6. PLT class for the `_dl_runtime_resolve*` `jmp *%r11` sites; update `r_brk` so gdb keeps working.
-7. Tests (`tests/modcheck/`): an original plugin loaded with `dlopen`, NSS through `getpwnam`, `LD_PRELOAD`, a stale copy, the wrong loader, `deny` stopping before a library's constructor runs.
-8. `bincfi audit <prog>`.
+1. Rewrite `ld-linux-x86-64.so.2`; its entry point becomes a stub that saves the initial stack pointer (auxiliary vector, environment, `AT_SECURE`), registers the kernel-mapped modules and fills their link pages, then continues at the translated `_start`.
+2. `runtime/ldso/*.c` (freestanding C, compiled with `gcc -S` and assembled into ld.so's code segment; its state is a struct in ld.so's data segment) plus assembly: the syscall hooks above, the GTT (sorted module ranges, binary search), and the two class-preserving dispatchers.
+3. `src/bincfi/store.py`: naming by build-id (`<root>/f2/<bid[0:2]>/<rest>`), atomic writes. `src/bincfi/deploy.py` and the CLI: `bincfi run [--loader] [--store] prog args`, `bincfi store put|path`, `sudo bincfi install-loader`, `bincfi audit prog` (dependencies from `ld.so --list`), and `bincfi rewrite` setting `PT_INTERP` to `/lib64/ld-bincfi64.so.2` for executables (`--loader PATH`, `--keep-interp`).
+4. `runtime/ldso/rt.c` `rt_openat`: ELF check, `PT_BINCFI` check, build-id, store lookup, owner and mode checks on the store file, build-id check on its binCFI header, fd swap with `dup3`.
+5. `rt_mmap`/`report_original`: the module check before anything of an original module is mapped (`deny`) or when it is (`warn`, once per path; `quiet`), `BINCFI_LOG` (opened per message, lines carry the pid), and the wrong-loader warning in every module's cross-module path (`lookup.s`, null link pointer).
+6. ld.so's lazy-binding jumps: covered by the IJ change. gdb (`r_brk`, the SystemTap probes in ld.so) moves to M7 with the rest of gdb support.
+7. Tests (`tests/modcheck/`): dlopen/dlclose/reload, an original plugin warned once, `quiet`, `deny` stopping before a library's constructor runs, `BINCFI_LOG`, a hijack into a dlopen'ed module, `LD_PRELOAD`, NSS through `getpwnam`, stale and group/other-writable store files, the wrong loader, a kernel-loaded program through `PT_INTERP`. The corpus runs whole-process under the loader (`tests/e2e/test_rewrite_corpus.py`); cross-module hijacks in `tests/security/`.
+8. `scripts/coreutils_check.py` runs `make check` with every process protected whole (`--loader bincfi`, the default).
 
 ### M4: Shared libraries
 `bincfi prewarm <prog>` rewrites the program's dependencies, plus anything listed in a `dlopen` manifest, into the store. Things to handle: IFUNC resolvers (CALL/PLT lookup in ld.so), `__restore_rt`, TLS descriptors (`_dl_tlsdesc_*` are CK in ld.so), `ucontext`, C++ landing pads across modules, vDSO returns through the overlay.
@@ -298,7 +304,7 @@ Comes after M4 because its hooks sit at the `syscall` instructions inside the in
    - `jobs.py`: keys, joining in-flight jobs, failure cache.
    - `scheduler.py`: priorities and dependency prefetch.
    - `worker.py`: rlimits, clean environment, verify-then-rename.
-   - `store.py`: shared with the CLI and with the path rule in `opensw.c`.
+   - `store.py`: shared with the CLI and with the path rule in `runtime/ldso/rt.c`.
    - `cli.py`: `daemon`/`store` subcommands.
    - `packaging/systemd/bincfid.{socket,service}`.
 2. `runtime/ldso/waitc.c` (freestanding client):
@@ -351,8 +357,8 @@ Schedule:
 ```
 binCFI/
   pyproject.toml  CLAUDE.md  PROGRESS.md  docs/design.md
-  src/bincfi/{cli.py, config.py, policy.py, store.py, elf/, disasm/, analysis/, rewrite/, daemon/}
-  src/bincfi/runtime/{lookup.s, gtt.S, ldso/{opensw.c, modcheck.c, waitc.c}, sys/{dispatch.c, exec.c, sigaction.c, mprot.c}}
+  src/bincfi/{cli.py, store.py, deploy.py, elf/, disasm/, analysis/, rewrite/, daemon/ (M6)}
+  src/bincfi/runtime/{lookup.s, ldso/{rt.c, rt.s, waitc.c (M6)}, sys/ (M5)}
   tests/{unit/, corpus/, e2e/, security/, modcheck/, syscalls/, wait/, apps/<app>/{scenario.sh, inputs/}}
   scripts/
 ```
@@ -369,7 +375,7 @@ binCFI/
 
 ## Risks to watch
 - **Data inside code** (hand-written assembly): with `--original-code int3`, the overlay overwrites only bytes classified as code; `--original-code keep` changes only the target jumps and their islands.
-- **Hooks depend on glibc internals:** `_dl_debug_state` and ld.so's `openat` sites. The module check uses only public `<link.h>`, the auxiliary vector and raw system calls. Keep the source-patch fallback.
+- **Hooks depend on glibc internals:** ld.so's `openat`/`mmap`/`munmap`/`close` syscall sites and how it maps segments (one fd-backed mmap per PT_LOAD). The module check uses only public `<link.h>`, the auxiliary vector and raw system calls. Keep the source-patch fallback.
 - **Long waits in `wait` mode:** rewriting libc takes minutes, and ld.so holds its loader lock while it waits, so other threads calling `dlopen` stall. Mitigation: `bincfi prewarm`, heartbeats, `BINCFI_WAIT_TIMEOUT`.
 - **Trusting the store:** ld.so maps what the store or service gives it. Mitigated by the permission, owner and build-id checks and by ignoring everything under `AT_SECURE`.
 - **Return sites packed too close for a trampoline:** use an island, or `int3` plus a SIGTRAP handler, and report how many.

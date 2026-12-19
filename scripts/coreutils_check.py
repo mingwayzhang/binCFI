@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
 """Run GNU coreutils' own test suite against rewritten coreutils programs.
 
-    uv run scripts/coreutils_check.py [--jobs N] [--workdir DIR] [--keep-going]
+    uv run scripts/coreutils_check.py [--jobs N] [--workdir DIR] [--original-code int3|keep]
+                                      [--loader bincfi|system]
 
 1. Downloads the coreutils release tarball (checked against a pinned SHA-256) into
    WORKDIR (default ~/.cache/bincfi/coreutils), outside the repository.
 2. Builds it in WORKDIR/orig.
 3. Copies the build tree to WORKDIR/cfi and replaces every program in cfi/src with its
    rewritten version (`bincfi rewrite orig/src/X -o cfi/src/X`; the originals are only read).
-   Shared libraries (libstdbuf.so) stay original until M4.
+   With --loader bincfi (the default), every process is protected whole: the system loader
+   is rewritten into WORKDIR/ld.so.cfi, the programs' PT_INTERP names it (through a short
+   private symlink, standing in for /lib64/ld-bincfi64.so.2), and libc and libstdbuf.so
+   are rewritten into WORKDIR/store. Modules that were loaded uninstrumented are logged to
+   WORKDIR/bincfi.log and listed at the end. With --loader system the programs keep the
+   system loader and original libraries (M2).
 4. Runs `make check` in both trees and compares the per-test results (the .trs files of
    automake's parallel test driver).
 
@@ -23,7 +29,9 @@ import os
 import shutil
 import subprocess
 import sys
+import re
 import tarfile
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
@@ -92,7 +100,7 @@ def programs(src: Path) -> list[Path]:
     return out
 
 
-def make_cfi_tree(workdir: Path, orig: Path, original_code: str) -> tuple[Path, list[str]]:
+def make_cfi_tree(workdir: Path, orig: Path, original_code: str, interp: str | None) -> tuple[Path, list[str]]:
     cfi = workdir / "cfi"
     shutil.rmtree(cfi, ignore_errors=True)
     log("copying the build tree")
@@ -106,19 +114,39 @@ def make_cfi_tree(workdir: Path, orig: Path, original_code: str) -> tuple[Path, 
     for p in progs:
         dst = cfi / "src" / p.name
         try:
-            rewrite(p, dst, original_code=original_code)
+            rewrite(p, dst, original_code=original_code, interp=interp)
         except Exception as exc:  # report and keep the original in the copy
             failed.append(f"{p.name}: {type(exc).__name__}: {exc}")
             shutil.copy2(p, dst)
     return cfi, failed
 
 
-def run_check(tree: Path, jobs: int) -> dict[str, str]:
+def make_runtime(workdir: Path, orig: Path, original_code: str) -> tuple[Path, Path]:
+    """The instrumented loader and a fresh store with every library the programs load."""
+    sys.path.insert(0, str(REPO / "src"))
+    from bincfi import deploy, store
+    from bincfi.rewrite.rewriter import rewrite
+
+    loader = workdir / "ld.so.cfi"
+    log("rewriting the loader")
+    rewrite(deploy.SYSTEM_LOADER, loader, original_code=original_code)
+    root = workdir / "store"
+    shutil.rmtree(root, ignore_errors=True)
+    libs = {path for p in programs(orig / "src") for _, path in deploy.dependencies(p) if path is not None}
+    libs |= set((orig / "src").glob("*.so"))
+    for lib in sorted(libs):
+        log(f"rewriting {lib} into the store")
+        store.put(root, lib, original_code=original_code)
+    return loader, root
+
+
+def run_check(tree: Path, jobs: int, env: dict[str, str] | None = None) -> dict[str, str]:
     log(f"make check in {tree.name}")
     t = time.monotonic()
     subprocess.run(
         ["make", f"-j{jobs}", "check", "VERBOSE=no"],
         cwd=tree,
+        env=env,
         stdout=open(tree / "check.out", "w"),
         stderr=subprocess.STDOUT,
         check=False,
@@ -137,16 +165,38 @@ def main() -> int:
     ap.add_argument("--workdir", type=Path, default=Path.home() / ".cache" / "bincfi" / "coreutils")
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
     ap.add_argument("--original-code", choices=("int3", "keep"), default="int3", help="passed to bincfi rewrite")
+    ap.add_argument(
+        "--loader",
+        choices=("bincfi", "system"),
+        default="bincfi",
+        help="run the rewritten programs as whole protected processes (default), or under the system loader",
+    )
     args = ap.parse_args()
     args.workdir.mkdir(parents=True, exist_ok=True)
 
     tarball = fetch(args.workdir)
     orig = build(args.workdir, tarball, args.jobs)
-    cfi, failed = make_cfi_tree(args.workdir, orig, args.original_code)
-    for f in failed:
-        log(f"REWRITE FAILED {f}")
-    before = run_check(orig, args.jobs)
-    after = run_check(cfi, args.jobs)
+    env = interp = link_dir = None
+    if args.loader == "bincfi":
+        loader, root = make_runtime(args.workdir, orig, args.original_code)
+        # PT_INTERP is edited in place, so the loader's path must be short: a symlink in a
+        # private directory (mode 0700) under /tmp.
+        link_dir = Path(tempfile.mkdtemp(prefix="bc", dir="/tmp"))
+        (link_dir / "ld").symlink_to(loader)
+        interp = str(link_dir / "ld")
+        bincfi_log = args.workdir / "bincfi.log"
+        bincfi_log.unlink(missing_ok=True)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("BINCFI_")}
+        env.update(BINCFI_STORE=str(root), BINCFI_LOG=str(bincfi_log))
+    try:
+        cfi, failed = make_cfi_tree(args.workdir, orig, args.original_code, interp)
+        for f in failed:
+            log(f"REWRITE FAILED {f}")
+        before = run_check(orig, args.jobs)
+        after = run_check(cfi, args.jobs, env)
+    finally:
+        if link_dir is not None:
+            shutil.rmtree(link_dir)
 
     def counts(r: dict[str, str]) -> str:
         c: dict[str, int] = {}
@@ -162,6 +212,12 @@ def main() -> int:
         note = f" (known: {KNOWN[t]})" if t not in unexpected else ""
         log(f"DIFFERS {t}: original {before.get(t)}, rewritten {after.get(t)}{note}")
     log(f"{len(diffs)} tests differ, {len(unexpected)} unexpectedly; logs in {orig}/tests and {cfi}/tests")
+    if args.loader == "bincfi":
+        text = bincfi_log.read_text(errors="replace") if bincfi_log.exists() else ""
+        originals = sorted({m.group(1) for m in re.finditer(r"not instrumented, CFI not enforced: (.*) \(pid", text)})
+        log(f"loader log {bincfi_log}: {len(text.splitlines())} lines")
+        for path in originals:
+            log(f"  loaded uninstrumented: {path}")
     return 1 if unexpected or failed else 0
 
 

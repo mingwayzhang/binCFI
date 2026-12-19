@@ -22,14 +22,22 @@ Per instruction:
 
 A `.bincfi.map` section lists (original, translated) offsets for every instruction.
 
-Header (format 1), all offsets relative to the module's load base:
+Header (format 2), all offsets relative to the module's load base:
     0  "BINCFI\\0\\0"          8  u32 format, u32 flags (bit 0: position independent;
                                               bit 1: original code kept, not int3-filled)
    16  u32 mtt_ret, log2      24  u32 mtt_call, log2
    32  u32 code_lo, code_hi   (original executable range)
-   40  u32 segment, span      (new segment start; end of the whole image)
+   40  u32 segment, span      (start of the binCFI area, i.e. the data segment; end of the image)
    48  u32 ret, plt, icall, ijmp   (lookup routine entry points)
-   64  u8 build-id length, build-id bytes (at most 31)
+   64  u32 link, data_size    (the link page; the data segment's size)
+   96  u8 build-id length, build-id bytes (at most 31)
+
+The link page (first page of the data segment) holds three pointers that ld.so's runtime
+fills when it maps the module, then makes read-only: the cross-module dispatchers for RET
+(offset 0), CALL/PLT (offset 8) and IJ, which accepts either class (offset 16). A lookup whose target lies
+outside the module calls the dispatcher of its class; a null pointer means the module was
+not loaded by the binCFI loader: the target is let through, after a warning the first time
+(the byte at offset 24 records that it was given; the page is writable in that case).
 """
 
 from __future__ import annotations
@@ -44,8 +52,8 @@ from bincfi.disasm import Flow, Insn
 from bincfi.disasm.insn import LEGACY_PREFIXES
 from bincfi.rewrite.mtt import HashTable, build_table
 
-FORMAT = 1
-HEADER_SIZE = 96
+FORMAT = 2
+HEADER_SIZE = 128
 FLAG_PIC = 1
 FLAG_KEEP_ORIGINAL = 2
 PAGE = 0x1000
@@ -68,9 +76,12 @@ def align_up(x: int, a: int) -> int:
 
 @dataclass(frozen=True)
 class Layout:
-    """Where the new segment goes, module-relative."""
+    """Where the new segments go, module-relative: the data segment (link page first), then
+    the code segment."""
 
-    segment: int  # page-aligned start of the new PT_LOAD
+    data: int  # page-aligned start of the read-write data segment
+    data_size: int  # whole pages
+    segment: int  # page-aligned start of the code PT_LOAD
     code: int  # start of the assembled section, after the program header table
     phnum: int  # program headers in the output file
 
@@ -79,12 +90,13 @@ class Layout:
         return self.code - self.segment
 
 
-def plan_layout(analysis: Analysis, extra_phdrs: int = 2) -> Layout:
+def plan_layout(analysis: Analysis, data_pages: int = 1, extra_phdrs: int = 3) -> Layout:
     image = analysis.image
     end = max(s.vaddr + s.memsz for s in image.load_segments)
-    segment = align_up(end, PAGE)
+    data = align_up(end, PAGE)
+    segment = data + data_pages * PAGE
     phnum = len(image.segments) + extra_phdrs
-    return Layout(segment, segment + align_up(phnum * PHDR_SIZE, 64), phnum)
+    return Layout(data, data_pages * PAGE, segment, segment + align_up(phnum * PHDR_SIZE, 64), phnum)
 
 
 @dataclass
@@ -145,9 +157,12 @@ def _branch_operand(insn: Insn, rsp_adjust: int = 0) -> str:
 
 
 class Emitter:
-    def __init__(self, analysis: Analysis, layout: Layout, annotate: bool = False, keep_original: bool = False):
+    def __init__(
+        self, analysis: Analysis, layout: Layout, annotate: bool = False, keep_original: bool = False, ldso=None
+    ):
         self.a = analysis
         self.keep_original = keep_original
+        self.ldso = ldso  # rewrite.ldso.LdsoRuntime when rewriting ld.so
         self.image = analysis.image
         self.dis = analysis.dis
         self.layout = layout
@@ -290,6 +305,11 @@ class Emitter:
                 self._indirect(insn)
             else:
                 self._direct(insn)
+        elif self.ldso is not None and insn.addr in self.ldso.hooks:
+            # ld.so's openat/mmap/munmap/close: the runtime's hook makes the system call. It is
+            # called below the red zone, which the function around the site may be using.
+            self.stats.kinds["syscall_hook"] += 1
+            self.out += ["\tlea -128(%rsp), %rsp", f"\tcall {self.ldso.hooks[insn.addr]}", "\tlea 128(%rsp), %rsp"]
         else:
             if insn.rip_ref is None:
                 self.stats.kinds["copy"] += 1
@@ -342,8 +362,10 @@ class Emitter:
             f"\t.long __bincfi_mtt_ret{rel}, {ret_table.log2}",
             f"\t.long __bincfi_mtt_call{rel}, {call_table.log2}",
             f"\t.long {lo:#x}, {hi:#x}",
-            f"\t.long {self.layout.segment:#x}, __bincfi_span",
+            f"\t.long {self.layout.data:#x}, __bincfi_span",
             f"\t.long __bincfi_ret{rel}, __bincfi_plt{rel}, __bincfi_icall{rel}, __bincfi_ij{rel}",
+            f"\t.long {self.layout.data:#x}, {self.layout.data_size:#x}",
+            "\t.org __bincfi_header+96",
             f"\t.byte {len(bid)}" + "".join(f", {b:#04x}" for b in bid),
             f"\t.org __bincfi_header+{HEADER_SIZE}",
         ]
@@ -358,6 +380,10 @@ class Emitter:
             "\t.text",
             "__bincfi_seg:",
             f"\t.set __bincfi_base, __bincfi_seg-{self.layout.code:#x}",
+            f"\t.set __bincfi_link_ret, __bincfi_base+{self.layout.data:#x}",
+            f"\t.set __bincfi_link_call, __bincfi_base+{self.layout.data + 8:#x}",
+            f"\t.set __bincfi_link_ijmp, __bincfi_base+{self.layout.data + 16:#x}",
+            f"\t.set __bincfi_link_warned, __bincfi_base+{self.layout.data + 24:#x}",
             f"\t.set __bincfi_ret_shift, {ret_table.shift}",
             f"\t.set __bincfi_ret_mask, {ret_table.mask}",
             f"\t.set __bincfi_call_shift, {call_table.shift}",
@@ -365,6 +391,13 @@ class Emitter:
         ]
         self._header(ret_table, call_table)
         out.append(importlib.resources.files("bincfi.runtime").joinpath("lookup.s").read_text())
+        if self.ldso is not None:
+            out += [
+                f"\t.set __bincfi_rt_state, __bincfi_base+{self.ldso.state:#x}",
+                f"\t.set __bincfi_rt_entry, {_label(self.image.entry)}",
+                f"\t.set __bincfi_rt_orig_entry, {_o(self.image.entry)}",
+                self.ldso.source,
+            ]
         out.append(".Lbincfi_bad_direct:\n\tud2")
         self._translation()
         self._table("__bincfi_mtt_ret", ret_table)
@@ -381,6 +414,6 @@ class Emitter:
 
 
 def emit_module(
-    analysis: Analysis, layout: Layout | None = None, annotate: bool = False, keep_original: bool = False
+    analysis: Analysis, layout: Layout | None = None, annotate: bool = False, keep_original: bool = False, ldso=None
 ) -> EmittedModule:
-    return Emitter(analysis, layout or plan_layout(analysis), annotate, keep_original).emit()
+    return Emitter(analysis, layout or plan_layout(analysis), annotate, keep_original, ldso).emit()

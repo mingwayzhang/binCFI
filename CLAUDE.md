@@ -28,11 +28,12 @@ binCFI is a new implementation, written from the published paper and this reposi
 
 <!-- 主要目录及其职责。/ Key directories and what lives in each. -->
 ```
-src/bincfi/      the tool: cli.py, elf/ (reader, writer), disasm/, analysis/, rewrite/ (emit, mtt, assemble, overlay, rewriter), runtime/ (lookup.s), daemon/ (later)
+src/bincfi/      the tool: cli.py, store.py, deploy.py, elf/ (reader, writer), disasm/, analysis/, rewrite/ (emit, mtt, assemble, overlay, rewriter, ldso), runtime/ (lookup.s; ldso/rt.c + rt.s: the loader's runtime), daemon/ (later)
 tests/unit/      unit tests
 tests/e2e/       harness.py (run original vs rewritten, hash originals) and end-to-end tests
 tests/analysis/  ground-truth tests (corpus .gt builds, libc6-dbg, debuginfod symbols); helper in tests/groundtruth.py
-tests/security/  hijack tests: corrupted pointers must end in a CFI violation
+tests/security/  hijack tests: corrupted pointers must end in a CFI violation (within and across modules)
+tests/modcheck/  the instrumented loader: dlopen/dlclose, warn/quiet/deny, store checks, wrong loader, PT_INTERP
 scripts/         fetch_debuginfo.py; coreutils_check.py (coreutils `make check` on rewritten programs)
 tests/corpus/    small feature programs (src/) and a Makefile building the gcc/clang x PIE/non-PIE x O0/O2 matrix
 docs/design.md   the approved design and milestone plan
@@ -45,7 +46,8 @@ docs/design.md   the approved design and milestone plan
 - Every e2e test checks that original files are unchanged (`compare_programs(..., watched_files=...)`).
 - Corpus programs must be deterministic and exit 0; `tests/e2e/test_corpus_baseline.py` enforces this.
 - Unit tests that need specific code shapes assemble them with the `assemble` fixture (`as` + `ld`, no compiler) rather than depending on the corpus. Runnable freestanding programs use kinds `exec` and `static-pie` (see tests/unit/test_rewrite_shapes.py).
-- A hijack test must compute its bad target at run time: any address the code takes as a constant (`lea f+4(%rip)`, even folded by the compiler) is a code-pointer target by policy.
+- A hijack test must compute its bad target at run time: any address the code takes as a constant (`lea f+4(%rip)`, even folded by the compiler) is a code-pointer target by policy. In a non-PIE program `&libc_function` is the program's own canonical PLT entry (a constant there): look it up with `dlsym`.
+- Whole-process tests use the `cfi_runtime` fixture (tests/conftest.py): the rewritten loader and a session store with rewritten libc; `cfi_runtime.run([prog, args])`.
 
 ## 常用命令 / Common Commands
 
@@ -57,8 +59,13 @@ make -C tests/corpus -j          # build the test corpus (needs gcc, g++, clang)
 make -C tests/corpus CONFIGS=gcc-pie-O2   # one configuration only
 uv run bincfi --help             # the CLI
 uv run bincfi analyze /usr/bin/ls [-o ls.json]   # M1: disassembly, targets by class, jump tables
-uv run bincfi rewrite /usr/bin/ls -o /tmp/ls.cfi [--keep-asm DIR] [--original-code int3|keep]   # M2: instrumented copy (libraries stay original until M4)
-uv run scripts/coreutils_check.py [--original-code keep]   # M2 exit check: builds coreutils 9.4 under ~/.cache/bincfi, ~15 min
+uv run bincfi rewrite /usr/bin/ls -o /tmp/ls.cfi [--keep-asm DIR] [--original-code int3|keep] [--keep-interp | --loader PATH]
+                                 # executables get PT_INTERP /lib64/ld-bincfi64.so.2 unless --keep-interp
+uv run bincfi rewrite /lib64/ld-linux-x86-64.so.2 -o /tmp/ld.so.cfi   # the instrumented loader (or: sudo .venv/bin/bincfi install-loader)
+uv run bincfi store put /lib/x86_64-linux-gnu/libc.so.6 [--store DIR]   # rewritten copy into the store (default ~/.cache/bincfi/store)
+BINCFI_STORE=DIR /tmp/ld.so.cfi /usr/bin/ls      # whole process under binCFI (or: bincfi run --loader /tmp/ld.so.cfi ls)
+uv run bincfi audit /usr/bin/ls                  # which modules the store has
+uv run scripts/coreutils_check.py [--original-code keep] [--loader system]   # coreutils make check, whole-process by default; builds coreutils 9.4 under ~/.cache/bincfi
 uv run scripts/fetch_debuginfo.py $(dpkg -L coreutils | grep /usr/bin/)   # debug symbols for ground-truth tests
 ```
 

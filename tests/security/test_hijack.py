@@ -17,6 +17,8 @@ import pytest
 from bincfi.rewrite.rewriter import rewrite
 
 SOURCE = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -34,6 +36,7 @@ __asm__(
     "    .type smash, @function\n"
     "smash:\n"
     "    mov %rdi, (%rsp)\n"
+    "    xor %edi, %edi\n"           /* a smashed return into _exit exits with status 0 */
     "    ret\n"
     "    .size smash, .-smash\n"
     "    .globl icall_return_address\n"
@@ -87,9 +90,11 @@ static int ret_into_body(void) {
     return 1;
 }
 
-/* A return into another module: libc's _exit, which is not a return target there. */
+/* A return into another module: libc's _exit, which is not a return target there. Looked
+ * up at run time: `&_exit` in a non-PIE program is the program's own canonical PLT entry, a
+ * code-pointer constant there. */
 static int ret_into_libc(void) {
-    smash((void *)_exit);
+    smash(dlsym(RTLD_DEFAULT, "_exit"));
     return 1;
 }
 
@@ -155,10 +160,26 @@ def test_hijack_is_stopped(programs, variant, mode, scenario, branch, original_s
     assert after.stdout == b""
 
 
-@pytest.mark.xfail(strict=True, reason="M3: targets in other modules are checked through ld.so's GTT")
 @pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("variant", VARIANTS)
-def test_return_into_another_module_is_stopped(programs, variant, mode):
+def test_return_into_another_module_is_stopped(programs, cfi_runtime, variant, mode):
+    """With ld.so and libc rewritten, a return into libc's _exit (an exported function, not a
+    return target) is checked against libc's RET table by the loader's dispatcher."""
     exe, copy = programs[variant, mode]
-    after = run(copy, "ret-libc")
+    before = run(exe, "ret-libc")
+    assert (before.returncode, before.stdout) == (0, b""), before
+    after = cfi_runtime.run([copy, "ret-libc"])
     assert after.returncode == -signal.SIGABRT, after
+    assert b"binCFI: CFI violation: ret at 0x" in after.stderr, after.stderr
+
+
+@pytest.mark.parametrize("variant", VARIANTS)
+def test_whole_process_hijacks_are_stopped(programs, cfi_runtime, variant):
+    """The original program run under the binCFI loader: it is swapped for its store copy when
+    ld.so opens it, and every hijack ends in a violation without any other warning."""
+    exe, _ = programs[variant, "int3"]
+    cfi_runtime.put(exe)
+    for scenario, branch in [("fp", "icall"), ("ret", "ret"), ("icall-ra", "icall"), ("ret-libc", "ret")]:
+        after = cfi_runtime.run([exe, scenario])
+        assert after.returncode == -signal.SIGABRT, (scenario, after)
+        assert after.stderr.startswith(f"binCFI: CFI violation: {branch} at 0x".encode()), (scenario, after.stderr)
