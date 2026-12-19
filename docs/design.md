@@ -92,6 +92,14 @@ Measured against the compiler's own tail-call records (`DW_AT_call_tail_call` in
   - `/proc/self/maps` shows the store path.
   - Under `bincfi run`, `/proc/self/exe` points to ld.so (not when the rewritten program is run directly).
   - Programs started with `execve` by a protected process are originals and would run unprotected. **Handled in M5** (special syscall handling).
+  - **Staleness after upgrades (accepted limitation, user 2026-12-19).**
+    - *Libraries and store copies* cannot go stale in use: the store is keyed by the build-id read from the file being opened, so an upgraded library is a store miss, handled by the mode (`quiet`/`warn` load the new original, `deny` stops, `wait` asks bincfid in M6). The build-id identifies the linked code, not the file: edits made after linking (`patchelf --set-rpath`, `objcopy`) keep it, and do not reach the swapped-in copy. Hashing the file at every load was rejected as too costly for what it adds (tens of ms per start for large libraries); `bincfi store verify` or bincfid may check sha256 instead.
+    - *The loader is stale after ld.so is upgraded* (decided with the user 2026-12-19). The kernel runs `/lib64/ld-bincfi64.so.2` from `PT_INTERP`, not through the store, and it is a rewrite of one build of ld.so, which shares GLIBC_PRIVATE internals with the libc of the same build. After `apt` upgrades libc6, the old loader would keep running the old ld.so (without the update's fixes; CVE-2023-4911 was an ld.so bug) next to the new libc: usually compatible within a release's point updates, not guaranteed. Two parts keep this short and visible:
+      1. **Refresh, as root:** `sudo bincfi install-loader --apt-hook` writes `/etc/apt/apt.conf.d/80bincfi-loader`, a `DPkg::Post-Invoke` hook that runs `bincfi install-loader --if-stale` after every dpkg run (it compares two build-ids and rewrites only when the system ld.so changed). apt runs it as root, so it is refused unless that bincfi installation (the program, its Python environment, the package) is root's and not writable by others: a user's virtualenv in the hook would hand that user root. `dpkg -i` run by hand bypasses apt's hooks: rerun `install-loader` then.
+      2. **Detect, at every start:** the loader compares the build-id it was made from (its binCFI header) with `/lib64/ld-linux-x86-64.so.2`'s (one open, a few preads) and reports a mismatch by the mode: `quiet` says nothing, `warn` and `wait` print "binCFI: WARNING: the binCFI loader is stale …" and proceed, `deny` stops (exit 127). This covers the window between dpkg unpacking libc6 and the hook, and systems without the hook. `BINCFI_SYSTEM_LOADER` names another file to compare with (tests; ignored under `AT_SECURE`).
+      The hook only follows glibc: a new binCFI version needs `install-loader` by hand to update the loader's runtime.
+    - *Rewritten executables written with `bincfi rewrite -o`* are pinned copies: they keep the old program's code after the original is upgraded (like a self-compiled binary); rewrite them again.
+  - **Set-id programs (accepted limitation, user 2026-12-19).** `bincfi rewrite` never carries setuid/setgid bits to the copy (nor file capabilities): granting them to a rewritten program is the administrator's decision (chown, chmod u+s). A set-id rewritten program runs with `AT_SECURE`, so the loader ignores the environment and the user's store: its own code is checked, its libraries load uninstrumented (with a warning each). No system store is planned.
 
 ### ld.so: instrumented like every other module; loader changes made as binary hooks, not a source patch
 - **ld.so gets the same instrumentation as every other module.** Its code runs before it relocates itself, which is fine because our injected code uses only RIP-relative and base-relative addressing.
@@ -212,6 +220,7 @@ Also:
    - Workers have resource limits and a clean environment. Hostile ELF input is a robustness problem; the ELF reader gets fuzzed in M7.
    - A system-wide root service for all users would need real sandboxing, and is out of scope for Phase 1.
 12. **The loader itself:** the instrumented ld.so can't be requested *through* ld.so. `bincfi run`, and exec-following in M5, first make sure the store's ld.so exists, by asking the service or rewriting it directly.
+13. **Keeping the loader current across glibc upgrades.** Done without the service (see "Known gaps", staleness): an apt hook run as root reinstalls the loader when the system ld.so changes, and the loader reports itself stale at start-up. The service is per-user (item 11) and cannot write `/lib64`; its part is the stores: after an upgrade, the new libc and the other upgraded libraries are store misses, which `wait` mode (or a prewarm, or `bincfi watch`) fills.
 
 ### Entry into rewritten code from code that isn't rewritten (only the kernel and the vDSO)
 The paper's prototype used `int3` traps plus a SIGTRAP handler. The new version uses an **original-code overlay**, written into the *rewritten copy's* original `.text`:
@@ -341,6 +350,7 @@ Comes after M4 because its hooks sit at the `syscall` instructions inside the in
    - **Consistency:** the original replaced (as `apt` would) during a job, with the snapshot keeping the result consistent.
    - **Safety:** the attacker cases from the M6 exit criteria; setuid (`AT_SECURE`) ignoring everything.
 4. Optional: `bincfi watch` (inotify) to refresh stale store entries after `apt upgrade`. It would only queue prewarm jobs into the same service.
+5. Upgrades (component 13): re-prewarm the libraries an upgrade replaced (the loader itself is refreshed by the apt hook, done 2026-12-19).
 
 ### M7: Hardening and evaluation
 `.eh_frame` for translated code, made by remapping the original FDEs through the instruction map. Benchmarks and security metrics via `scripts/eval_*.py`, with results in `docs/eval.md`. ROPgadget goes in an **optional `eval` group** (`uv run --group eval scripts/eval_rop.py`), to compare with the paper's §7.3.2 figure of about 93% of gadgets eliminated. The tool itself never imports it.

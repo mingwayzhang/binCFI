@@ -40,6 +40,7 @@ scripts/         fetch_debuginfo.py; coreutils_check.py (coreutils `make check` 
                  compare_analysis.py (working tree vs a revision), scan_system.py (robustness sweep), endbr_check.py (CALL table vs endbr64)
 tests/corpus/    small feature programs (src/) and a Makefile building the gcc/clang x PIE/non-PIE x O0/O2 matrix
 docs/design.md   the approved design and milestone plan
+docs/usage.md    the user guide, end to end (install, rewrite/prewarm/run, modes, violations, overrides, upgrades, limitations); keep it in step with the CLI
 docs/cases.md    every exceptional case fixed: transfer type, binary/function, shape, symptom, fix, justification, test, commit
 ```
 
@@ -71,6 +72,7 @@ uv run bincfi rewrite /usr/bin/ls -o /tmp/ls.cfi [--prewarm] [--keep-asm DIR] [-
                                  # executables get PT_INTERP /lib64/ld-bincfi64.so.2 unless --keep-interp: they run as ./ls.cfi
                                  # (--prewarm: also rewrite what it loads into the store; otherwise a note names what is missing)
 uv run bincfi rewrite /lib64/ld-linux-x86-64.so.2 -o /tmp/ld.so.cfi   # the instrumented loader (or: sudo .venv/bin/bincfi install-loader)
+sudo bincfi install-loader [--if-stale] [--apt-hook]   # install /lib64/ld-bincfi64.so.2; --apt-hook: reinstall after libc6 upgrades (needs a root-owned bincfi)
 uv run bincfi store put /lib/x86_64-linux-gnu/libc.so.6 [--store DIR]   # rewritten copy into the store (default ~/.cache/bincfi/store)
 BINCFI_STORE=DIR /tmp/ld.so.cfi /usr/bin/ls      # whole process under binCFI (or: bincfi run --loader /tmp/ld.so.cfi ls)
                                  # store copies of executables also run directly: "$(bincfi store path PROG | cut -d' ' -f2)" args

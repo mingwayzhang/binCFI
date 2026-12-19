@@ -152,7 +152,9 @@ def rewrite(
     rw = writer.DataSegment(vaddr=em.layout.data, content=bytes(em.layout.data_size))
     entry = em.layout.code + asm.symbols["__bincfi_rt_start"] if rt is not None else None
     data = writer.build(original, overlay.patches, seg, rw, interp=interp, entry=entry)
-    writer.write_file(output, data, path.stat().st_mode & 0o7777)
+    # Never setuid/setgid: granting privileges to the rewritten copy is the administrator's
+    # decision (chmod), not a side effect of rewriting (docs/design.md, "Known gaps").
+    writer.write_file(output, data, path.stat().st_mode & 0o1777)
     seconds["write"] = time.monotonic() - t
 
     return RewriteResult(

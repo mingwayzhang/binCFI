@@ -43,7 +43,7 @@ enum {
     SYS_openat = 257, SYS_dup3 = 292, SYS_getpid = 39, SYS_getcwd = 79,
 };
 enum { PROT_READ = 1, PROT_WRITE = 2 };
-enum { O_WRONLY = 1, O_CREAT = 0x40, O_APPEND = 0x400, O_CLOEXEC = 0x80000 };
+enum { O_RDONLY = 0, O_WRONLY = 1, O_CREAT = 0x40, O_APPEND = 0x400, O_CLOEXEC = 0x80000 };
 enum { AT_FDCWD = -100 };
 enum { AT_PHDR = 3, AT_PHNUM = 5, AT_BASE = 7, AT_ENTRY = 9, AT_SECURE = 23, AT_EXECFN = 31, AT_SYSINFO_EHDR = 33 };
 enum { PT_LOAD = 1, PT_NOTE = 4, PT_PHDR = 6, PT_BINCFI = 0x62434649 };
@@ -589,6 +589,31 @@ static void register_mapped(struct state *s, u64 base, const u8 *ph, u64 phnum, 
     add_mod(s, &m);
 }
 
+/* The loader is a rewrite of one build of ld.so, and ld.so and libc come from the same glibc
+   build. After an upgrade replaces the system ld.so (and libc), this loader is stale until
+   `bincfi install-loader` runs again (an apt hook does it; docs/design.md, "Known gaps").
+   Report it by the mode: quiet says nothing, warn and wait warn, deny stops. `other` (tests,
+   ignored under AT_SECURE) names the system loader to compare with. */
+static void check_current(struct state *s, const struct hdr *h, const char *other) {
+    const char *sys = other && *other ? other : "/lib64/ld-linux-x86-64.so.2";
+    i64 fd = sc4(SYS_openat, AT_FDCWD, sys, O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) return;
+    struct fdent e;
+    u8 bid[32];
+    i32 bidlen;
+    int ok = read_elf(fd, &e, bid, &bidlen);
+    sc1(SYS_close, fd);
+    if (!ok || !bidlen || !h->bid_len) return;
+    int same = bidlen == h->bid_len;
+    for (i32 i = 0; same && i < bidlen; i++) same = bid[i] == h->bid[i];
+    if (same || s->mode == MODE_QUIET) return;
+    if (s->mode == MODE_DENY) {
+        say("denied: the binCFI loader is stale (made from another build than ", sys, "): run `sudo bincfi install-loader`");
+        sc1(SYS_exit_group, 127);
+    }
+    say("WARNING: the binCFI loader is stale (made from another build than ", sys, "): run `sudo bincfi install-loader`");
+}
+
 HID void rt_init(u64 *sp) {
     struct state *s = ST();
     i64 argc = (i64)sp[0];
@@ -644,6 +669,8 @@ HID void rt_init(u64 *sp) {
     mod_from_hdr(&m, self, self, h);
     add_mod(s, &m);
     fill_link(self + h->link);
+
+    check_current(s, h, secure ? 0 : getenv_(envp, "BINCFI_SYSTEM_LOADER"));
 
     /* The main program, unless ld.so was run as the program (`ld.so prog`). */
     if (phdr && phnum) {

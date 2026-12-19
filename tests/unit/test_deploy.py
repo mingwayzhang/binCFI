@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from bincfi import store
+from bincfi import deploy, store
 from bincfi.cli import main
 from bincfi.elf import ElfImage
 
@@ -143,6 +143,17 @@ def test_store_copies_of_executables_get_the_bincfi_loader(built, tmp_path):
     assert _interp(store.put(root, built["lib"])) is None
     assert main(["store", "put", str(built["prog"]), "--store", str(root), "--force", "--loader", "/y/ld"]) == 0
     assert _interp(store.lookup(root, built["prog"])) == "/y/ld"
+
+
+def test_rewrite_does_not_grant_setuid(built, tmp_path, capsys):
+    """Set-id bits are the administrator's to grant on the rewritten copy."""
+    prog = tmp_path / "prog"
+    shutil.copy(built["prog"], prog)
+    prog.chmod(0o6755)
+    out = tmp_path / "prog.cfi"
+    assert main(["rewrite", str(prog), "-o", str(out), "-q", "--keep-interp"]) == 0
+    assert out.stat().st_mode & 0o7777 == 0o755
+    assert "the original is setuid/setgid, the copy is not" in capsys.readouterr().err
 
 
 def test_rewrite_refuses_a_loader_path_too_long(built, tmp_path, capsys):
@@ -390,3 +401,47 @@ def test_run_dynamic_program(prog_with_lib, cfi_runtime, tmp_path):
     env = cfi_runtime.env(BINCFI_UNINSTRUMENTED="deny")
     r = _bincfi("run", "--loader", cfi_runtime.loader, "--store", root, prog_with_lib["uses_lib"], env=env)
     assert (r.returncode, r.stdout, r.stderr) == (0, b"2\n", b""), r
+
+
+def test_install_loader_if_stale(tmp_path):
+    """`install-loader --if-stale` (what the apt hook runs) leaves a loader made from the
+    current source alone and rewrites one made from another build."""
+    import shutil
+
+    dest = tmp_path / "ld"
+    shutil.copy("/usr/bin/true", dest)  # stands in for a loader made from this source
+    before = dest.read_bytes()
+    r = _bincfi("install-loader", "--if-stale", "--source", "/usr/bin/true", "--dest", dest)
+    assert r.returncode == 0 and b"is current" in r.stdout, r
+    assert dest.read_bytes() == before
+    shutil.copy("/usr/bin/false", dest)  # another build: stale
+    r = _bincfi("install-loader", "--if-stale", "--source", "/usr/bin/true", "--dest", dest)
+    assert r.returncode == 0 and b"installed" in r.stdout, r
+    assert deploy.loader_is_current(dest, Path("/usr/bin/true"))
+    assert b"BINCFI" in dest.read_bytes()
+
+
+def test_apt_hook_text():
+    text = deploy.apt_hook_text(Path("/opt/bincfi/bin/bincfi"))
+    assert 'DPkg::Post-Invoke { "if [ -x /opt/bincfi/bin/bincfi ]; then /opt/bincfi/bin/bincfi install-loader --if-stale || true; fi"; };' in text
+    for bad in ("bincfi", "/opt/my bincfi/bin/bincfi", '/opt/x";rm/bincfi'):
+        with pytest.raises(ValueError):
+            deploy.apt_hook_text(Path(bad))
+
+
+def test_apt_hook_needs_a_root_owned_install(tmp_path):
+    """apt runs the hook as root: an installation the user can change (this virtualenv, the
+    source tree) must not be put there."""
+    import os
+    import shutil
+
+    if os.geteuid() == 0:
+        pytest.skip("runs as root")
+    assert deploy.untrusted_paths(Path("/usr/bin/ls")) == []
+    assert deploy.untrusted_paths(tmp_path)
+    dest = tmp_path / "ld"
+    shutil.copy("/usr/bin/true", dest)
+    hook = tmp_path / "hook"
+    r = _bincfi("install-loader", "--if-stale", "--apt-hook", "--apt-hook-file", hook, "--source", "/usr/bin/true", "--dest", dest)
+    assert r.returncode == 2 and b"not root's" in r.stderr, r
+    assert not hook.exists()

@@ -12,8 +12,13 @@ libraries, and the dynamic loader `ld.so`.
 Original files are never modified. Rewritten copies live in a separate store, and
 the original programs keep working as before.
 
-**Status:** early development (milestone M0). See [docs/design.md](docs/design.md)
-for the design and milestones, and [PROGRESS.md](PROGRESS.md) for current status.
+**Status:** in development. Executables, all their shared libraries and `ld.so` are rewritten and checked as a whole process (milestones M0–M4 done). Rewritten programs run directly (`./prog.cfi`) or through `bincfi run`. Not done yet: following `exec` into child programs (M5), and on-demand rewriting through a background service (M6). See [PROGRESS.md](PROGRESS.md).
+
+## Documentation
+
+- [docs/usage.md](docs/usage.md): **how to use binCFI end to end**: install, protect a program, check coverage, read a violation, upgrades, limitations.
+- [docs/design.md](docs/design.md): the design and milestones.
+- [docs/cases.md](docs/cases.md): every binary-specific case the analysis and rewriting handle, with the reason.
 
 ## Development
 

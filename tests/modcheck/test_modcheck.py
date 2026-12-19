@@ -251,6 +251,27 @@ def test_wrong_loader_is_reported_once(progs, cfi_runtime, tmp_path):
     assert after.stderr.count(b"binCFI: WARNING: not loaded by the binCFI loader") == 1, after.stderr
 
 
+def test_stale_loader_is_reported(progs, cfi_runtime):
+    """The loader compares the build-id it was made from with the system ld.so's at start-up
+    (docs/design.md, "Known gaps": after a glibc upgrade it is stale until reinstalled).
+    BINCFI_SYSTEM_LOADER stands in another file for the upgraded system ld.so."""
+    args = [progs.host, "reload", progs.a, progs.b]
+    expected = original(*args).stdout
+    stale = "binCFI: WARNING: the binCFI loader is stale (made from another build than /usr/bin/ls)"
+    for mode in ("warn", "wait"):
+        r = cfi_runtime.run(args, env=cfi_runtime.env(BINCFI_SYSTEM_LOADER="/usr/bin/ls", BINCFI_UNINSTRUMENTED=mode))
+        assert (r.returncode, r.stdout) == (0, expected), r
+        assert r.stderr.decode().count(stale) == 1, r.stderr
+    r = cfi_runtime.run(args, env=cfi_runtime.env(BINCFI_SYSTEM_LOADER="/usr/bin/ls", BINCFI_UNINSTRUMENTED="quiet"))
+    assert (r.returncode, r.stdout, r.stderr) == (0, expected, b""), r
+    r = cfi_runtime.run(args, env=cfi_runtime.env(BINCFI_SYSTEM_LOADER="/usr/bin/ls", BINCFI_UNINSTRUMENTED="deny"))
+    assert r.returncode == 127 and r.stdout == b"", r
+    assert b"binCFI: denied: the binCFI loader is stale" in r.stderr, r.stderr
+    # The real system loader: current, nothing said.
+    r = cfi_runtime.run(args, env=cfi_runtime.env(BINCFI_UNINSTRUMENTED="deny"))
+    assert (r.returncode, r.stdout, r.stderr) == (0, expected, b""), r
+
+
 @pytest.fixture
 def short_loader_path(cfi_runtime):
     """The loader under a path short enough for an in-place PT_INTERP edit (a test stand-in

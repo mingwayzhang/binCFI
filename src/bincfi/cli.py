@@ -63,6 +63,12 @@ def cmd_rewrite(args: argparse.Namespace) -> int:
             print(f"  interpreter: {interp}")
     if interp is not None and not Path(interp).exists():
         print(f"bincfi: note: {interp} is not installed yet: run `sudo bincfi install-loader`", file=sys.stderr)
+    if Path(args.elf).stat().st_mode & 0o6000:
+        print(
+            "bincfi: note: the original is setuid/setgid, the copy is not: an administrator grants that"
+            " (chown, chmod u+s); a set-id copy ignores the user's store, so its libraries load uninstrumented",
+            file=sys.stderr,
+        )
     root = _store_root(args)
     if args.prewarm:
         entries = deploy.prewarm(
@@ -240,12 +246,19 @@ def cmd_install_loader(args: argparse.Namespace) -> int:
     from bincfi import deploy
 
     try:
-        dest = deploy.install_loader(args.dest, args.source)
+        if args.if_stale and deploy.loader_is_current(args.dest, args.source):
+            print(f"{args.dest} is current (made from {args.source})")
+        else:
+            dest = deploy.install_loader(args.dest, args.source)
+            print(f"installed {dest} (from {args.source})")
+        if args.apt_hook:
+            bincfi = Path(sys.prefix) / "bin" / "bincfi"
+            hook = deploy.install_apt_hook(bincfi, args.apt_hook_file or deploy.APT_HOOK)
+            print(f"apt hook: {hook} (after each dpkg run: {bincfi} install-loader --if-stale)")
     except OSError as exc:
-        hint = " (needs root: sudo bincfi install-loader)" if isinstance(exc, PermissionError) else ""
+        hint = " (needs root: sudo bincfi install-loader)" if type(exc) is PermissionError and exc.errno else ""
         print(f"bincfi: {exc}{hint}", file=sys.stderr)
         return 2
-    print(f"installed {dest} (from {args.source})")
     return 0
 
 
@@ -403,6 +416,13 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("install-loader", help=f"rewrite the system loader into {LOADER} (needs root)")
     p.add_argument("--dest", type=Path, default=LOADER)
     p.add_argument("--source", type=Path, default=SYSTEM_LOADER)
+    p.add_argument("--if-stale", action="store_true", help="do nothing if the loader was made from the current system ld.so")
+    p.add_argument(
+        "--apt-hook",
+        action="store_true",
+        help="also install an apt hook that runs `install-loader --if-stale` after each dpkg run (bincfi must be root's)",
+    )
+    p.add_argument("--apt-hook-file", type=Path, default=None, help=argparse.SUPPRESS)
     p.set_defaults(func=cmd_install_loader)
 
     p = sub.add_parser("audit", help="list a program's modules and whether the store has them")

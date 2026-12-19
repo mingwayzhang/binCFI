@@ -1,0 +1,295 @@
+# Using binCFI
+
+This guide takes you from a fresh checkout to running programs with control-flow integrity (CFI) enforced. It covers installing the tool and the binCFI loader, protecting a program, checking that nothing runs unprotected, reading a CFI violation, and keeping things working across system upgrades.
+
+For how binCFI works inside, see [design.md](design.md).
+
+## What binCFI does
+
+binCFI writes a **rewritten copy** of an x86-64 ELF program or library. In the copy, every `ret`, indirect `call` and indirect `jmp` is checked against the targets the binary analysis found. A hijacked transfer, for example a corrupted function pointer or return address, stops the process instead of running the attacker's choice of code.
+
+Three things make it work:
+
+- **Rewritten copies.** Originals are never modified. The copy of a program is a file you choose (`bincfi rewrite -o`). Copies of libraries go into a per-user **store**, `~/.cache/bincfi/store`.
+- **The binCFI loader** (`/lib64/ld-bincfi64.so.2`). This is a rewritten copy of the system's `ld.so`. While it loads a program, it swaps in the store's copy of each library and connects the checks across modules.
+- **Whole-process protection.** Checks are fully effective only when the program, its libraries and the loader are all rewritten. The loader reports anything that isn't, and can refuse to run it.
+
+You don't need source code or debug information, and you don't need root except to install the loader once.
+
+## 1. Requirements and installation
+
+**System:** x86-64 Linux with glibc. binCFI is developed and tested on Ubuntu 24.04 (glibc 2.39). It needs:
+
+- GNU binutils (`as`);
+- gcc, to build the loader's runtime;
+- Python 3.12 or later;
+- [uv](https://docs.astral.sh/uv/).
+
+```bash
+sudo apt install build-essential          # binutils and gcc
+curl -LsSf https://astral.sh/uv/install.sh | sh
+```
+
+**binCFI**, from a checkout:
+
+```bash
+cd binCFI
+uv sync                                   # creates .venv with the dependencies (capstone, pyelftools)
+uv run bincfi --version
+```
+
+In this guide, `bincfi` means `uv run bincfi`, or equivalently `.venv/bin/bincfi`. Put `.venv/bin` on your `PATH` to type it directly.
+
+## 2. Install the binCFI loader (once, as root)
+
+Rewritten programs name `/lib64/ld-bincfi64.so.2` as their interpreter, the way normal programs name `/lib64/ld-linux-x86-64.so.2`. This command rewrites the system `ld.so` into that path:
+
+```bash
+sudo .venv/bin/bincfi install-loader
+```
+
+This is the only step that needs root. The loader is shared by all users, and each user has their own store.
+
+### Keeping the loader current across glibc upgrades (recommended)
+
+The loader is a rewrite of one build of `ld.so`. When `apt` upgrades `libc6`, the loader becomes stale. Every protected program then warns at start-up:
+
+```
+binCFI: WARNING: the binCFI loader is stale (made from another build than /lib64/ld-linux-x86-64.so.2): run `sudo bincfi install-loader`
+```
+
+Under `BINCFI_UNINSTRUMENTED=deny`, a stale loader refuses to run anything.
+
+To reinstall it automatically after every upgrade, install an apt hook. apt runs the hook as root, so binCFI refuses to install it from an installation your user can modify. Install binCFI somewhere only root can change, then add the hook:
+
+```bash
+sudo ~/.local/bin/uv venv /opt/bincfi --python /usr/bin/python3.12
+sudo ~/.local/bin/uv pip install --python /opt/bincfi/bin/python /path/to/binCFI
+sudo /opt/bincfi/bin/bincfi install-loader --apt-hook
+```
+
+What this does:
+
+- It writes `/etc/apt/apt.conf.d/80bincfi-loader`. After each dpkg run, the hook runs `bincfi install-loader --if-stale`, which rewrites the loader only when the system `ld.so` has changed.
+- To remove the hook, delete that file.
+- A `dpkg -i` run by hand bypasses apt hooks. After one, run `sudo bincfi install-loader --if-stale` yourself.
+- The hook follows glibc only. After updating binCFI itself, reinstall `/opt/bincfi` and run `install-loader` again.
+
+## 3. Protect a program and run it as usual
+
+The simplest workflow writes a protected copy of a program and fills your store with everything the program loads:
+
+```bash
+bincfi rewrite /usr/bin/sort -o sort.cfi --prewarm
+```
+
+```
+/usr/bin/sort -> sort.cfi
+  15931 instructions: call 930, copy 11740, icall 22, ijmp 2, jcc 1610, jmp 760, jtab 10, plt 122, ret 116, riprel 619
+  new segment 0x1b000, translated code + tables 120640 bytes
+  original code: int3, 66562 bytes changed
+  targets 1093: overlay jmp 1089, via island 4, chained 0, int3 fallback 0; unreachable bytes kept 0
+  time analyze 0.24s, emit 0.04s, assemble 0.02s, write 0.01s
+  interpreter: /lib64/ld-bincfi64.so.2
+  store: 6 modules (6 rewritten), /home/you/.cache/bincfi/store
+```
+
+Then run the copy like any program:
+
+```bash
+printf 'b\na\nc\n' | ./sort.cfi          # a, b, c
+```
+
+Each library is rewritten once and then reused by every program. The first `--prewarm` above took about 20 s, mostly for libc and libcrypto. Later programs that use the same libraries only rewrite what is new.
+
+Without `--prewarm`, the copy still runs, but `rewrite` tells you which libraries will load unprotected:
+
+```
+bincfi: note: not in the store /home/you/.cache/bincfi/store, so loaded uninstrumented: libcrypto.so.3, libc.so.6 (rewrite with --prewarm, or run `bincfi prewarm /usr/bin/sort`)
+```
+
+When you run such a copy, the loader warns once for each module it loads unprotected:
+
+```
+binCFI: WARNING: not instrumented, CFI not enforced: /lib/x86_64-linux-gnu/libcrypto.so.3
+binCFI: WARNING: not instrumented, CFI not enforced: /lib/x86_64-linux-gnu/libc.so.6
+```
+
+## 4. Or: run installed programs protected without making copies
+
+`bincfi run` runs a program as it is installed. The loader takes the program and its libraries from the store. First put them there with `prewarm`; you can name several programs:
+
+```bash
+bincfi prewarm /usr/bin/sort /usr/bin/head
+```
+
+```
+  cached      /lib/x86_64-linux-gnu/libcrypto.so.3
+  cached      /lib/x86_64-linux-gnu/libc.so.6
+  ...
+  rewritten   /usr/bin/head  (0.2 s)
+  rewritten   /usr/bin/sort  (0.4 s)
+8 modules: 2 rewritten, 6 cached; store /home/you/.cache/bincfi/store
+```
+
+```bash
+bincfi run sort data.txt
+bincfi run head -1 /etc/hostname
+```
+
+`rewrite --prewarm` stores the libraries but not the program itself, because its copy is the file you named with `-o`. `bincfi run sort` therefore needs `bincfi prewarm /usr/bin/sort` as well.
+
+**Libraries loaded with `dlopen`** don't appear in a program's dependency list, so `prewarm` also follows manifests:
+
+- By default it includes what glibc loads itself: the NSS modules named in `/etc/nsswitch.conf`, and libgcc_s.
+- Built-in manifests cover more: `--manifest perl`, `python3`, `binutils` and `gconv`.
+- You can pass your own file with `--manifest FILE`, one path or glob per line.
+
+```bash
+bincfi prewarm /usr/bin/perl --manifest perl
+```
+
+## 5. Make sure nothing runs unprotected
+
+**Before running**, `audit` compares a program's modules with the store:
+
+```bash
+bincfi audit /usr/bin/sort
+```
+
+```
+sort            instrumented  /usr/bin/sort
+libcrypto.so.3  instrumented  /lib/x86_64-linux-gnu/libcrypto.so.3
+libc.so.6       instrumented  /lib/x86_64-linux-gnu/libc.so.6
+loader /lib64/ld-bincfi64.so.2: installed; store /home/you/.cache/bincfi/store
+```
+
+`audit` sees only the declared dependencies. Modules loaded with `dlopen` show up at run time.
+
+**At run time**, the environment variable `BINCFI_UNINSTRUMENTED` tells the loader what to do with a module that has no store copy:
+
+| Value | What happens |
+|---|---|
+| `warn` (default) | Load the original and print one warning for each module. |
+| `quiet` | Load the original silently. |
+| `deny` | Stop before any of that module's code runs (exit status 127). |
+| `wait` | Planned: ask a background service to rewrite the module, then load it. For now it behaves like `warn`. |
+
+For example, with libcrypto missing from the store:
+
+```bash
+BINCFI_UNINSTRUMENTED=deny ./sort.cfi data.txt
+# binCFI: denied: not instrumented: /lib/x86_64-linux-gnu/libcrypto.so.3      (exit 127)
+```
+
+Use `deny` when you want a guarantee that the whole process is protected. Use `warn` while you're finding out what a program loads.
+
+Loader messages go to stderr. To send them to a file instead, set `BINCFI_LOG=/path/to/file`; each line is tagged with the process id.
+
+## 6. What a CFI violation looks like
+
+This small program has a function pointer that an attacker can corrupt (simulated here by an offset given on the command line). `secret` is only ever called directly, so it isn't a legitimate target of an indirect call:
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+
+__attribute__((noinline)) static void greet(void) { puts("hello"); }
+__attribute__((noinline)) static void secret(void) { puts("secret code ran!"); }
+
+int main(int argc, char **argv) {
+    void (*fn)(void) = greet;
+    if (argc > 2) secret();                 /* only ever called directly */
+    if (argc == 2)                          /* simulates a corrupted pointer */
+        fn = (void (*)(void))((char *)greet + strtol(argv[1], 0, 0));
+    fn();
+    return 0;
+}
+```
+
+```bash
+gcc -O2 -o demo demo.c
+nm demo | grep -E ' (greet|secret)'       # 11c0 greet, 11d0 secret: offset 16
+./demo 16                                 # the original: "secret code ran!"
+bincfi rewrite demo -o demo.cfi --prewarm -q
+./demo.cfi                                # hello
+./demo.cfi 16
+```
+
+```
+binCFI: CFI violation: icall at 0x60c57483b096 to 0x60c57483b1d0
+Aborted (core dumped)                     (exit status 134, SIGABRT)
+```
+
+The message gives the kind of transfer, where it happened and where it tried to go. The kind is one of:
+
+- `ret`;
+- `icall` (an indirect call);
+- `plt`;
+- a jump: `tail call`, `jump table` or `ijmp` (one the analysis could not label).
+
+Both addresses are run-time addresses. Subtract the module's load address (from `/proc/PID/maps`, or from a core dump) to get the site's address in the file. That offset matches what `bincfi sites` lists; here it is `0x1096`. The process stops with SIGABRT, so a core dump, if enabled, shows the state at the moment of the attack.
+
+## 7. If a legitimate program is stopped (false violations)
+
+The analysis is conservative. A violation in a program that wasn't under attack means the analysis missed a target or mislabelled a jump. Please report it with the message and the program.
+
+To see how each indirect branch in a rewritten file is checked:
+
+```bash
+bincfi sites sort.cfi            # indirect jumps; --all adds indirect calls and PLT jumps
+```
+
+```
+sort.cfi: 156 indirect branch sites (icall 22, ijmp 2, jtab 10, plt 122), 0 relaxed
+  0x45d5  jtab   CALL             evidence: notrack, jump table
+  0x74df  ijmp   CALL, then RET   evidence: no fde
+  ...
+```
+
+If the violation is at an indirect jump, you can relax that one site so it accepts either class of target:
+
+```bash
+bincfi override add /usr/lib/x86_64-linux-gnu/libfoo.so.1 0x1234 --reason "false violation in foo --bar"
+bincfi override list /usr/lib/x86_64-linux-gnu/libfoo.so.1
+```
+
+An override applies to the store copy of the original you name. The store copy is replaced, not edited in place. The override is kept and re-applied when the module is rewritten again. For a program's own copy, pass the jump to `rewrite` instead: `bincfi rewrite PROG -o OUT --relax 0x1234`.
+
+## 8. The store and upgrades
+
+- **Location:** `$BINCFI_STORE` if set, otherwise `$XDG_CACHE_HOME/bincfi/store`, otherwise `~/.cache/bincfi/store`. Every command takes `--store DIR`.
+- **Lookup:** copies are found by the original's **build-id**, a hash the linker records in each file. `bincfi store path FILE` shows a file's copy.
+- **Library upgrades:** an upgraded library has a new build-id, so its old copy is never used for it. The new version is simply missing from the store, so under `warn` it loads unprotected with a warning. Run `bincfi prewarm` again for your programs after an upgrade.
+- **Pinned copies:** a copy written with `rewrite -o` keeps the program's code from when it was made. Rewrite it again after the program is upgraded.
+- **Permissions:** the loader ignores store files that aren't regular files owned by you (or root), or that are writable by others.
+
+## 9. Limitations (current version)
+
+- **Child programs run unprotected.** A protected program that starts another program (`system`, `popen`, a shell running commands) starts the original. Following `exec` is planned (milestone M5).
+- **`/proc/self/exe` under `bincfi run`** names the loader, not the program, so programs that re-read themselves through it may misbehave. Running a `rewrite -o` copy directly doesn't have this problem.
+- **Static programs** have no loader. `bincfi run` executes their store copy, and a `rewrite -o` copy of one runs on its own.
+- **setuid/setgid programs:** `rewrite` never copies the set-id bits; an administrator grants them if wanted. A set-id copy runs with the loader ignoring your environment and store, so its libraries load unprotected, with a warning each.
+- **Very large libraries** such as libLLVM are currently too slow and memory-hungry to rewrite.
+- **Not supported:** 32-bit programs; modules built with kernel-style `-fsanitize=kcfi` (refused); Intel CET shadow stacks (turned off in rewritten copies).
+- **Debugging:** gdb works on rewritten programs, but breakpoints on original addresses aren't redirected to the translated code yet.
+
+## Command summary
+
+| Command | Purpose |
+|---|---|
+| `sudo bincfi install-loader [--if-stale] [--apt-hook]` | Install or refresh `/lib64/ld-bincfi64.so.2`; optionally the apt hook. |
+| `bincfi rewrite PROG -o OUT [--prewarm]` | Write a protected copy of a program, which runs as `./OUT`. |
+| `bincfi prewarm PROG... [--manifest NAME\|FILE]` | Rewrite programs and everything they load into the store. |
+| `bincfi run PROG [ARGS]` | Run an installed program with store copies. |
+| `bincfi audit PROG` | Show which of a program's modules the store has. |
+| `bincfi store put\|path FILE...` | Add one module to the store, or show where its copy is. |
+| `bincfi sites FILE` | List a rewritten file's indirect-branch sites and their checks. |
+| `bincfi override add\|remove\|list ORIGINAL [SITE...]` | Relax mislabelled jumps in a store copy. |
+| `bincfi analyze FILE [--json]` | Show the analysis only: targets by class, jump tables. |
+
+| Environment variable | Effect |
+|---|---|
+| `BINCFI_UNINSTRUMENTED=warn\|quiet\|deny\|wait` | What the loader does with an unprotected module or a stale loader. |
+| `BINCFI_LOG=FILE` | Write the loader's messages to a file instead of stderr. |
+| `BINCFI_STORE=DIR` | Use another store. |

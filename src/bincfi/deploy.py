@@ -66,6 +66,77 @@ def install_loader(dest: Path = LOADER, source: Path = SYSTEM_LOADER, **rewrite_
     return dest
 
 
+def loader_is_current(dest: Path = LOADER, source: Path = SYSTEM_LOADER) -> bool:
+    """Whether `dest` exists and was made from the build of ld.so now at `source` (the
+    rewrite keeps the original's build-id note; the loader makes the same check at start-up)."""
+    if not dest.exists():
+        return False
+    return ElfImage.from_path(dest).build_id == ElfImage.from_path(source).build_id
+
+
+APT_HOOK = Path("/etc/apt/apt.conf.d/80bincfi-loader")
+_SAFE_PATH = re.compile(r"[A-Za-z0-9_./+-]+")
+
+
+def apt_hook_text(bincfi: Path) -> str:
+    """An apt configuration file that runs `bincfi install-loader --if-stale` after every
+    dpkg run (DPkg::Post-Invoke): when an upgrade replaced the system ld.so, the loader is
+    rewritten from the new one. Cheap otherwise (two build-ids compared)."""
+    if not bincfi.is_absolute() or not _SAFE_PATH.fullmatch(str(bincfi)):
+        raise ValueError(f"{bincfi}: the apt hook needs an absolute path of plain characters")
+    return (
+        f"// binCFI: rewrite {LOADER} again when an upgrade replaces the system ld.so\n"
+        "// (written by `bincfi install-loader --apt-hook`; delete this file to stop it)\n"
+        f'DPkg::Post-Invoke {{ "if [ -x {bincfi} ]; then {bincfi} install-loader --if-stale || true; fi"; }};\n'
+    )
+
+
+def untrusted_paths(*roots: Path, limit: int = 5) -> list[str]:
+    """Paths under `roots` (recursively) or above them that are not owned by root or are
+    writable by group or others. Code that apt runs as root must not be changeable by a user:
+    a user-owned virtualenv or source tree in the hook would hand that user root."""
+    bad: list[str] = []
+
+    def check(p: Path) -> None:
+        try:
+            st = p.lstat()
+        except OSError:
+            return
+        sticky_dir = (st.st_mode & 0o1000) and p.is_dir()
+        if st.st_uid != 0 or (st.st_mode & 0o022 and not sticky_dir and not p.is_symlink()):
+            bad.append(str(p))
+
+    for root in roots:
+        root = Path(os.path.abspath(root))
+        for parent in [root, *root.parents]:
+            check(parent)
+        for dirpath, dirnames, filenames in os.walk(root):
+            for name in dirnames + filenames:
+                check(Path(dirpath) / name)
+                if len(bad) >= limit:
+                    return bad
+    return bad[:limit]
+
+
+def install_apt_hook(bincfi: Path, hook: Path = APT_HOOK) -> Path:
+    """Write the apt hook (needs root) after checking that the installation it would run as
+    root is root's: `bincfi` itself, its Python environment and the bincfi package."""
+    import sys
+
+    import bincfi as pkg
+
+    bad = untrusted_paths(Path(sys.prefix), Path(pkg.__file__).parent, bincfi)
+    if bad:
+        raise PermissionError(
+            "apt would run this bincfi as root, but these are not root's (or are writable by others): "
+            + ", ".join(bad)
+            + ". Install bincfi where only root can change it (for example a virtualenv under /opt made by root)"
+        )
+    hook.write_text(apt_hook_text(bincfi))
+    os.chmod(hook, 0o644)
+    return hook
+
+
 def dependencies(program: Path, loader: Path = SYSTEM_LOADER) -> list[tuple[str, Path | None]]:
     """The modules the loader would load for `program`, as (name, resolved path or None if not
     found), from the loader's trace mode, as ldd does (it maps them without running any of
