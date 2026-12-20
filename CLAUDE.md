@@ -36,7 +36,7 @@ scripts/         fetch_debuginfo.py; coreutils_check.py (coreutils `make check` 
                  compare_analysis.py (working tree vs a revision), scan_system.py (robustness sweep), endbr_check.py (CALL table vs endbr64)
 tests/corpus/    small feature programs (src/) and a Makefile building the gcc/clang x PIE/non-PIE x O0/O2 matrix
 docs/design.md   the approved design and milestone plan
-docs/usage.md    the user guide, end to end (install, rewrite/prewarm/run, modes, violations, overrides, upgrades, limitations); keep it in step with the CLI
+docs/usage.md    the user guide, end to end (install, rewrite/prewarm/run, modes, violations, overrides, upgrades, limitations, uninstall); keep it in step with the CLI
 docs/syscalls.md every system call binCFI handles (loader hooks, exec following, /proc/self/exe, executable memory, concurrency), what it does not, open items
 docs/cases.md    every exceptional case fixed: transfer type, binary/function, shape, symptom, fix, justification, test, commit
 ```

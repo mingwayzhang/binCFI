@@ -28,6 +28,7 @@ Next: on-demand rewriting through a background service (M6), then hardening and 
 **Security status: a research prototype, not for production use yet.**
 - **Coarse-grained:** it enforces the coarse-grained BinCFI policy, as in the paper.
 - **Known self-protection gaps:** an exploit that can already make policy-compliant calls with chosen arguments can turn the checks off. These are listed in [docs/syscalls.md](docs/syscalls.md) §9, and the fixes are planned for M7.
+- **Reporting a vulnerability:** privately, as described in [SECURITY.md](SECURITY.md).
 
 ## Requirements and quick start
 
@@ -41,7 +42,7 @@ sudo .venv/bin/bincfi install-loader       # once: the binCFI loader at /lib64/l
 ./ls.cfi -l                                # runs protected, libraries and ld.so included
 ```
 
-The full guide covers protecting installed programs without copies, deny mode, reading a violation, overrides, upgrades and limitations: [docs/usage.md](docs/usage.md).
+The full guide covers protecting installed programs without copies, deny mode, reading a violation, overrides, upgrades, limitations and uninstalling: [docs/usage.md](docs/usage.md).
 
 ## Documentation
 

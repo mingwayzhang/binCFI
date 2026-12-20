@@ -9,7 +9,7 @@ authors:
   - family-names: Zhang
     given-names: Mingwei
 version: 0.1.0
-date-released: 2026-12-20
+date-released: 2026-12-19
 license: BSD-2-Clause AND 0BSD
 repository-code: "https://github.com/mingwayzhang/binCFI"
 keywords:

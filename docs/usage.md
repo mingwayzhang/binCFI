@@ -1,6 +1,6 @@
 # Using binCFI
 
-This guide takes you from a fresh checkout to running programs with control-flow integrity (CFI) enforced. It covers installing the tool and the binCFI loader, protecting a program, checking that nothing runs unprotected, reading a CFI violation, and keeping things working across system upgrades.
+This guide takes you from a fresh checkout to running programs with control-flow integrity (CFI) enforced. It covers installing the tool and the binCFI loader, protecting a program, checking that nothing runs unprotected, reading a CFI violation, keeping things working across system upgrades, and uninstalling.
 
 For how binCFI works inside, see [design.md](design.md).
 
@@ -308,6 +308,22 @@ The system calls binCFI intercepts, and those it leaves alone, are listed in [sy
 - **Very large libraries** such as libLLVM are currently too slow and memory-hungry to rewrite.
 - **Not supported:** 32-bit programs; modules built with kernel-style `-fsanitize=kcfi` (refused); Intel CET shadow stacks (turned off in rewritten copies).
 - **Debugging:** gdb works on rewritten programs, but breakpoints on original addresses aren't redirected to the translated code yet.
+
+## 10. Uninstall
+
+Remove the apt hook first, if you installed it: it reinstalls a missing loader after the next dpkg run.
+
+```bash
+sudo rm -f /etc/apt/apt.conf.d/80bincfi-loader   # the apt hook (section 2)
+sudo rm -rf /opt/bincfi                          # the root-owned installation, if you made one for the hook
+sudo rm -f /lib64/ld-bincfi64.so.2               # the binCFI loader
+rm -rf ~/.cache/bincfi                           # your store (and the test caches); each user has their own
+```
+
+- If you set `BINCFI_STORE` or `XDG_CACHE_HOME`, the store is at that location instead (section 8).
+- Copies you made with `rewrite -o` are ordinary files: delete them. Without the loader they no longer start.
+- binCFI never modifies the original programs and libraries, so nothing else needs restoring.
+- Finally, delete the checkout and its `.venv`.
 
 ## Command summary
 
