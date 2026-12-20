@@ -2,9 +2,10 @@
 """The app suite's runtime: the instrumented loader and a store with every module the apps
 load, rewritten by the code under test (`bincfi prewarm` with the built-in manifests).
 
-Rewriting ~200 modules takes about a minute on 8 cores, so the result is kept under
-~/.cache/bincfi/test-apps/<hash of src/bincfi>/ and reused until the tool changes; older
-trees are removed when a new one is made.
+Rewriting the ~560 modules of all scenarios takes a few minutes on 8 cores, so the result is
+kept under ~/.cache/bincfi/test-apps/<hash of src/bincfi>/ and reused until the tool changes;
+older trees are removed when a new one is made. BINCFI_APPS=name,... selects scenarios (CI
+runs a subset): only their programs and manifests are rewritten, into a tree of their own.
 
 Store copies of the programs name the loader as their interpreter, so they also run on their
 own. /lib64/ld-bincfi64.so.2 is not installed by the tests; a short symlink in /tmp
@@ -13,6 +14,7 @@ own. /lib64/ld-bincfi64.so.2 is not installed by the tests; a short symlink in /
 
 from __future__ import annotations
 
+import glob
 import hashlib
 import os
 import shutil
@@ -27,57 +29,81 @@ SRC = Path(__file__).resolve().parents[2] / "src" / "bincfi"
 CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "bincfi" / "test-apps"
 SYSTEM_LOADER = Path("/lib64/ld-linux-x86-64.so.2")
 
-# Programs the scenarios run; the ones not installed are skipped (tests/apps/README.md).
-APPS = [
-    "/usr/bin/bash",
-    "/usr/bin/perl",
-    "/usr/bin/python3.12",
-    "/usr/bin/vim.basic",
-    "/usr/bin/git",
-    "/usr/bin/curl",
-    "/usr/bin/openssl",
-    "/usr/bin/ssh",
-    "/usr/bin/ssh-keygen",
-    "/usr/bin/pdftotext",
-    "/usr/bin/pdfinfo",
-    "/usr/bin/objdump",
-    "/usr/bin/readelf",
-    "/usr/bin/nm",
-    "/usr/bin/x86_64-linux-gnu-as",
-    "/usr/bin/x86_64-linux-gnu-ld.bfd",
-    "/usr/bin/lynx",
-    "/usr/bin/tshark",
-    "/usr/bin/sqlite3",
+B = "/usr/bin/"
+# Per scenario: the programs it runs protected (the ones not installed are skipped,
+# tests/apps/README.md) and the modules they load with dlopen: a built-in manifest name
+# (src/bincfi/manifests) or a glob. test_apps.py checks that each scenario's program is listed.
+SCENARIOS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    "bash": ((B + "bash",), ()),
+    # M5: children followed through exec; python3's subprocess needs lib-dynload modules
+    # (not the whole python3 manifest: on GitHub's runners its dist-packages glob reaches
+    # lldb, i.e. libLLVM and libclang-cpp).
+    "children": (tuple(B + p for p in ("bash", "dash", "sort", "uniq", "head", "grep", "tr", "env", "wc", "cat",
+                                       "perl", "python3.12")), ("/usr/lib/python3.12/lib-dynload/*.so",)),
+    "perl": ((B + "perl",), ("perl",)),
+    "python3": ((B + "python3.12",), ("python3",)),
+    "vim": ((B + "vim.basic",), ()),
+    "git": ((B + "git",), ()),
+    "curl": ((B + "curl",), ()),
+    "openssl": ((B + "openssl",), ()),
+    "ssh": ((B + "ssh",), ()),
+    "ssh-keygen": ((B + "ssh-keygen",), ()),
+    "pdftotext": ((B + "pdftotext",), ()),
+    "pdfinfo": ((B + "pdfinfo",), ()),
+    "objdump": ((B + "objdump",), ("binutils",)),
+    "readelf": ((B + "readelf",), ("binutils",)),
+    "nm": ((B + "nm",), ("binutils",)),
+    "as": ((B + "x86_64-linux-gnu-as",), ("binutils",)),
+    "ld": ((B + "x86_64-linux-gnu-ld.bfd",), ("binutils",)),
     # C++ programs (libstdc++ under real workloads: STL, exceptions, iostreams, locales)
-    "/usr/bin/gdb",
-    "/usr/bin/apt-cache",
-    "/usr/bin/apt-config",
-    "/usr/bin/troff",
-    "/usr/bin/grotty",
-    "/usr/bin/tbl",
-    "/usr/bin/eqn",
-    "/usr/bin/pic",
-    "/usr/bin/preconv",
-    "/usr/bin/uconv",
-    "/usr/bin/genrb",
-    "/usr/bin/derb",
-    "/usr/sbin/sgdisk",
-    "/usr/bin/pdftoppm",
-    "/usr/bin/pdftocairo",
-    "/usr/bin/pdffonts",
-    "/usr/bin/pdftohtml",
-    # children the "children" scenario starts (M5: exec following)
-    "/usr/bin/dash",
-    "/usr/bin/sort",
-    "/usr/bin/uniq",
-    "/usr/bin/head",
-    "/usr/bin/grep",
-    "/usr/bin/tr",
-    "/usr/bin/env",
-    "/usr/bin/wc",
-    "/usr/bin/cat",
-]
-MANIFESTS = ["perl", "python3", "binutils", "gconv"]  # gconv: iconv in gdb, preconv
+    "gdb": ((B + "gdb",), ("gconv",)),  # gconv: iconv
+    "apt-cache": ((B + "apt-cache",), ()),
+    "apt-config": ((B + "apt-config",), ()),
+    "troff": ((B + "troff",), ()),
+    "grotty": ((B + "grotty",), ()),
+    "tbl": ((B + "tbl",), ()),
+    "eqn": ((B + "eqn",), ()),
+    "pic": ((B + "pic",), ()),
+    "preconv": ((B + "preconv",), ("gconv",)),
+    "uconv": ((B + "uconv",), ()),
+    "genrb": ((B + "genrb",), ()),
+    "derb": ((B + "derb",), ()),
+    "sgdisk": (("/usr/sbin/sgdisk",), ()),
+    "pdftoppm": ((B + "pdftoppm",), ()),
+    "pdftocairo": ((B + "pdftocairo",), ()),
+    "pdffonts": ((B + "pdffonts",), ()),
+    "pdftohtml": ((B + "pdftohtml",), ()),
+}
+
+
+def selected() -> list[str]:
+    """Scenario names from BINCFI_APPS (comma-separated), or all of them."""
+    spec = os.environ.get("BINCFI_APPS", "").strip()
+    if not spec:
+        return list(SCENARIOS)
+    names = [n.strip() for n in spec.split(",") if n.strip()]
+    unknown = [n for n in names if n not in SCENARIOS]
+    if unknown:
+        raise pytest.UsageError(f"BINCFI_APPS: unknown scenarios {unknown}; known: {', '.join(SCENARIOS)}")
+    return names
+
+
+def selected_modules() -> tuple[list[Path], list[Path]]:
+    """The selected scenarios' installed programs and their dlopen modules."""
+    from bincfi import deploy
+
+    programs: dict[str, Path] = {}
+    manifest: list[Path] = deploy.default_manifest()
+    seen: set[str] = set()
+    for name in selected():
+        progs, extra = SCENARIOS[name]
+        programs.update((p, Path(p)) for p in progs if Path(p).exists())
+        for spec in extra:
+            if spec in seen:
+                continue
+            seen.add(spec)
+            manifest += [Path(m) for m in sorted(glob.glob(spec))] if spec.startswith("/") else deploy.read_manifest(spec)
+    return list(programs.values()), manifest
 
 
 def tool_hash() -> str:
@@ -140,19 +166,21 @@ def app_runtime() -> AppRuntime:
     from bincfi import deploy
     from bincfi.rewrite.rewriter import rewrite
 
-    tree = CACHE / tool_hash()
+    names = selected()
+    tag = tool_hash()
+    if names != list(SCENARIOS):  # a subset gets its own tree: the full store would hide a missing module
+        tag += "-" + hashlib.sha256(",".join(sorted(names)).encode()).hexdigest()[:8]
+    tree = CACHE / tag
     loader, store = tree / "ld.so.cfi", tree / "store"
     if not loader.exists():
         if CACHE.is_dir():
             for old in CACHE.iterdir():
-                shutil.rmtree(old, ignore_errors=True)
-        tree.mkdir(parents=True)
+                if not old.name.startswith(tool_hash()):
+                    shutil.rmtree(old, ignore_errors=True)
+        tree.mkdir(parents=True, exist_ok=True)
         rewrite(SYSTEM_LOADER, tree / "ld.so.tmp")
         (tree / "ld.so.tmp").rename(loader)
-    programs = [Path(a) for a in APPS if Path(a).exists()]
-    manifest = deploy.default_manifest()
-    for name in MANIFESTS:
-        manifest += deploy.read_manifest(name)
+    programs, manifest = selected_modules()
     # BINCFI_PREWARM_JOBS overrides deploy.default_jobs() (half the cores): CI runners have
     # 4 cores and memory for more than 2 rewrites at once.
     jobs = int(os.environ["BINCFI_PREWARM_JOBS"]) if os.environ.get("BINCFI_PREWARM_JOBS") else None

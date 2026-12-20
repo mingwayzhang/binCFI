@@ -116,50 +116,29 @@ jobs:
         run: uv run pytest -ra --durations=20
 
   apps:
-    # The opt-in app suite: real programs, every module rewritten, deny mode.
+    # A subset of the app suite (tests/apps), 8 of its 15 scenarios C++: 141 modules to rewrite
+    # instead of 560. All 34 scenarios run weekly (extended.yml).
     runs-on: ubuntu-24.04
-    # Rewriting ~560 modules before the first scenario dominates the run.
-    timeout-minutes: 90
+    timeout-minutes: 45
+    env:
+      BINCFI_APPS: bash,children,git,curl,openssl,objdump,ld,apt-cache,apt-config,troff,grotty,eqn,uconv,genrb,sgdisk
+      BINCFI_PREWARM_JOBS: 4 # all 4 cores; 4 x 1.5 GB fits in 16 GB
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: System packages (the programs tests/apps runs)
-        # Not lynx, tshark or sqlite3: in APPS but without a scenario, they would only add
-        # rewrite time.
+      - name: System packages (the programs these scenarios run)
         run: |
           sudo apt-get update -q -o Acquire::Retries=3
-          sudo apt-get install -y -q $APT_OPTS gcc g++ binutils vim git curl openssl openssh-client \
-            poppler-utils gdb apt groff-base icu-devtools gdisk
-          uname -r
-          grep -m1 'model name' /proc/cpuinfo
+          sudo apt-get install -y -q $APT_OPTS gcc g++ binutils git curl openssl apt groff-base icu-devtools gdisk
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.12"
       - run: uv sync --locked
-      - name: Largest modules the app suite will rewrite
-        run: |
-          uv run python - <<'PY'
-          from pathlib import Path
-          from elftools.elf.elffile import ELFFile
-          from bincfi import deploy
-          from tests.apps.conftest import APPS, MANIFESTS
-          manifest = deploy.default_manifest()
-          for name in MANIFESTS:
-              manifest += deploy.read_manifest(name)
-          mods = deploy.prewarm_modules([Path(a) for a in APPS if Path(a).exists()], manifest)
-          def code(p):
-              with open(p, "rb") as f:
-                  return sum(s["sh_size"] for s in ELFFile(f).iter_sections() if s["sh_flags"] & 4)
-          sizes = sorted(((code(p), str(p)) for _, p in mods if p), reverse=True)
-          print(f"{len(mods)} modules, {sum(s for s, _ in sizes) / 2**20:.0f} MB of code; largest:")
-          for s, p in sizes[:15]:
-              print(f"  {s / 2**20:6.1f} MB  {p}")
-          PY
+      - name: Modules to rewrite
+        run: uv run python -m tests.apps.list_modules
       - name: App suite
-        env:
-          BINCFI_PREWARM_JOBS: 4 # all 4 cores; 4 x 1.5 GB fits in 16 GB
         run: |
           # Memory and disk every 30 s, so the log shows the state if the runner dies.
           (while sleep 30; do
-             echo "[monitor] $(date -u +%T) $(free -m | awk '/Mem:/ {print "mem used " $3 " MB, avail " $7 " MB"}'), disk free $(df -m --output=avail / | tail -1) MB; top: $(ps -eo rss=,args= --sort=-rss | head -2 | awk '{printf "%d MB %s %s | ", $1/1024, $3, $4}')"
+             echo "[monitor] $(date -u +%T) $(free -m | awk '/Mem:/ {print "mem used " $3 " MB, avail " $7 " MB"}'), disk free $(df -m --output=avail / | tail -1) MB"
            done) &
           uv run pytest --apps tests/apps -ra --durations=10

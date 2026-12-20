@@ -56,12 +56,13 @@ docs/cases.md    every exceptional case fixed: transfer type, binary/function, s
 
 ## Common Commands
 
-CI (GitHub Actions, `.github/workflows/`) runs these commands: `ci.yml` on every push to main and every PR (lint; the default suite with the corpus built, libc6-dbg, coreutils debug files and the loader installed; the app suite), `extended.yml` weekly and on demand (`scripts/coreutils_check.py`, `scripts/libstdcxx_check.py --launch both`). Keep the workflows in step when a command, a test prerequisite or an app scenario's package changes.
+CI (GitHub Actions, `.github/workflows/`) runs these commands: `ci.yml` on every push to main and every PR (lint; the default suite with the corpus built, libc6-dbg, coreutils debug files and the loader installed; 15 app scenarios selected with `BINCFI_APPS`, 8 of them C++), `extended.yml` weekly and on demand (all 34 app scenarios, `scripts/coreutils_check.py`, `scripts/libstdcxx_check.py --launch both`). Keep the workflows in step when a command, a test prerequisite or an app scenario's package changes.
 
 ```bash
 uv sync                          # install/refresh the virtualenv (.venv)
 uv run pytest                    # all tests (corpus tests skip until the corpus is built)
 uv run pytest --apps tests/apps  # opt-in app suite: real programs whole-process in deny mode (~1 min after a code change)
+BINCFI_APPS=bash,gdb uv run pytest --apps tests/apps   # only some scenarios (SCENARIOS in tests/apps/conftest.py)
 uv run ruff check                # lint: pyflakes + E4/E7/E9 only ([tool.ruff] in pyproject.toml); the CI lint job also checks SPDX lines
 make -C tests/corpus -j          # build the test corpus (needs gcc, g++, clang)
 make -C tests/corpus CONFIGS=gcc-pie-O2   # one configuration only

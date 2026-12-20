@@ -26,6 +26,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.apps.conftest import SCENARIOS, selected
+
 pytestmark = pytest.mark.apps
 
 CORPUS_PROGRAM = Path(__file__).resolve().parents[1] / "corpus" / "build" / "gcc-pie-O2" / "exceptions"
@@ -447,10 +449,7 @@ def _assembled(source: bytes) -> bytes:
         return (Path(d) / "x.o").read_bytes()
 
 
-SCENARIO_NAMES = ["bash", "children", "perl", "python3", "vim", "git", "curl", "openssl", "ssh", "ssh-keygen", "pdftotext",
-                  "pdfinfo", "objdump", "readelf", "nm", "as", "ld",
-                  "gdb", "apt-cache", "apt-config", "troff", "grotty", "tbl", "eqn", "pic", "preconv", "uconv",
-                  "genrb", "derb", "sgdisk", "pdftoppm", "pdftocairo", "pdffonts", "pdftohtml"]
+SCENARIO_NAMES = list(SCENARIOS)
 
 
 def _run(sc: Scenario, workdir: Path, home: Path, launch, env_extra: dict[str, str]):
@@ -483,7 +482,10 @@ def _run(sc: Scenario, workdir: Path, home: Path, launch, env_extra: dict[str, s
 
 @pytest.mark.parametrize("name", SCENARIO_NAMES)
 def test_app_behaves_the_same(name, app_runtime, keys, http_url, made, tmp_path):
+    if name not in selected():
+        pytest.skip("not in BINCFI_APPS")
     (sc,) = [s for s in scenarios(keys, http_url, made) if s.name == name]
+    assert sc.program in SCENARIOS[name][0], f"conftest.SCENARIOS[{name!r}] does not list {sc.program}"
     if not Path(sc.program).exists():
         pytest.skip(f"{sc.program} is not installed (tests/apps/README.md)")
     home = tmp_path / "home"
