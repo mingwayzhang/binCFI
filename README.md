@@ -2,6 +2,8 @@
 
 # binCFI
 
+[![CI](https://github.com/mingwayzhang/binCFI/actions/workflows/ci.yml/badge.svg)](https://github.com/mingwayzhang/binCFI/actions/workflows/ci.yml)
+
 Control-flow integrity (CFI) for **x86-64 ELF** binaries, PIE and non-PIE, added by
 **static binary rewriting**. No source code or debug information is needed.
 
@@ -75,7 +77,12 @@ uv run pytest                      # the test suite
 uv run pytest --apps tests/apps    # the app suite (real programs, whole-process, deny mode)
 make -C tests/corpus -j            # the test corpus (needs gcc, g++ and clang)
 uv run bincfi --help               # the command-line tool
+uv run ruff check                  # lint (pyflakes and syntax errors)
 ```
+
+GitHub Actions runs the lint, the test suite (corpus built, debug symbols and the binCFI
+loader installed) and the app suite on every push and pull request, and coreutils' and
+libstdc++'s own test suites under binCFI every week: [.github/workflows/](.github/workflows/).
 
 binCFI was developed with the help of Claude (Anthropic); commits carry Co-Authored-By lines.
 

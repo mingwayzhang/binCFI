@@ -1,0 +1,92 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Long differential checks, weekly and on demand: GNU coreutils' and libstdc++'s own test
+# suites, each test run as the original and as a whole process under binCFI. Both scripts
+# exit 1 on any unexpected difference (a failure on both sides is not one).
+# Note: GitHub disables scheduled workflows after 60 days without repository activity.
+name: Extended checks
+
+on:
+  schedule:
+    - cron: "17 3 * * 0" # Sundays 03:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  DEBIAN_FRONTEND: noninteractive
+
+jobs:
+  coreutils:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: System packages
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q gcc make perl binutils
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+      - run: uv sync --locked
+      - name: coreutils release
+        id: release
+        run: echo "version=$(sed -n 's/^VERSION = "\([^"]*\)".*/\1/p' scripts/coreutils_check.py)" >> "$GITHUB_OUTPUT"
+      - name: Cache the coreutils tarball
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/bincfi/coreutils/coreutils-${{ steps.release.outputs.version }}.tar.xz
+          key: coreutils-tarball-${{ steps.release.outputs.version }}
+      - name: coreutils make check, original vs whole-process binCFI
+        run: uv run scripts/coreutils_check.py --jobs "$(nproc)"
+      - name: Logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coreutils-logs
+          path: |
+            ~/.cache/bincfi/coreutils/bincfi.log
+            ~/.cache/bincfi/coreutils/orig/tests/test-suite.log
+            ~/.cache/bincfi/coreutils/orig/test-suite.log
+            ~/.cache/bincfi/coreutils/cfi/tests/test-suite.log
+            ~/.cache/bincfi/coreutils/cfi/test-suite.log
+          if-no-files-found: ignore
+
+  libstdcxx:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: System packages
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q g++ make binutils locales
+          g++ -dumpfullversion
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+      - run: uv sync --locked
+      - name: GCC release
+        id: release
+        run: echo "version=$(sed -n 's/^VERSION = "\([^"]*\)".*/\1/p' scripts/libstdcxx_check.py)" >> "$GITHUB_OUTPUT"
+      - name: Cache the GCC tarball
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/bincfi/libstdcxx/gcc-${{ steps.release.outputs.version }}.tar.xz
+          key: gcc-tarball-${{ steps.release.outputs.version }}
+      - name: libstdc++ test suite, original vs whole-process binCFI (loader and direct)
+        run: uv run scripts/libstdcxx_check.py --jobs "$(nproc)" --launch both
+      - name: Logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: libstdcxx-logs
+          path: |
+            ~/.cache/bincfi/libstdcxx/bincfi.log
+            ~/.cache/bincfi/libstdcxx/results.json
+          if-no-files-found: ignore

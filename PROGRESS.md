@@ -2,7 +2,7 @@
 
 > This file is the project's persistent memory. Read it at the start of each session; update it at the end.
 
-_Last updated: 2026-12-19 (M5 committed; self-protection planned for M7; licensed BSD-2-Clause with a 0BSD runtime; v0.1.0 tagged on github.com/mingwayzhang/binCFI, still private until the user makes it public)._
+_Last updated: 2026-12-20 (CI on GitHub Actions; M5 committed; self-protection planned for M7; licensed BSD-2-Clause with a 0BSD runtime; v0.1.0 on github.com/mingwayzhang/binCFI, now public)._
 
 ## Done
 
@@ -91,6 +91,10 @@ _Last updated: 2026-12-19 (M5 committed; self-protection planned for M7; license
 - 2026-12-19: Ready to publish, tagged `v0.1.0`:
   - License, SPDX lines, README, CITATION.cff and pyproject metadata; pushed to github.com/mingwayzhang/binCFI (private).
   - SECURITY.md (private reporting; what is known and needs no report); an Uninstall section in docs/usage.md (the apt hook goes first: it reinstalls a missing loader).
+- 2026-12-20: CI on GitHub Actions (`.github/workflows/`; runners are `ubuntu-24.04`, the same glibc 2.39 / gcc 13.3 / clang 18 / binutils 2.42 as the development machine, on another kernel and CPU):
+  - `ci.yml`, every push to main and every PR: `lint` (`uv sync --locked`, ruff with pyflakes + E4/E7/E9, SPDX lines with 0BSD for the three embedded runtime files); `test` (corpus built, libc6-dbg, coreutils debug files from debuginfod cached by package version, `sudo bincfi install-loader`, then `uv run pytest -ra`); `apps` (`--apps`, with the packages the scenarios use).
+  - `extended.yml`, Sundays and on demand: `scripts/coreutils_check.py` and `scripts/libstdcxx_check.py --launch both` (tarballs cached), logs uploaded on failure.
+  - Actions pinned to commit SHAs, kept current by Dependabot (monthly); ruff 0.17 in the dev group with `[tool.ruff]` in pyproject.toml; CI badge in the README.
 
 ## In Progress
 
@@ -98,7 +102,7 @@ _Last updated: 2026-12-19 (M5 committed; self-protection planned for M7; license
 
 ## Next
 
-- User, to publish: confirm the BibTeX pages (337–352) and the rights question, then make the repository public. Right after: turn on private vulnerability reporting (SECURITY.md points to it) and protect `main` against force-pushes; the free plan allows both only on public repositories.
+- User, after publishing (the repository is public; checked 2026-12-20: both still off): turn on private vulnerability reporting (SECURITY.md points to it) and protect `main` against force-pushes. Confirm the BibTeX pages (337–352) and the rights question if not done.
 - Performance, later: tail-call sites could use the cheaper function-boundary lookup protocol (dead red zone and flags at a tail call); kept on the jump protocol for now so one rel32 switches a site's policy.
 - The apt hook needs a root-owned bincfi installation (e.g. a root-made virtualenv under /opt; `install-loader --apt-hook` checks).
 - M7 (deferred, user 2026-12-19): self-protection, from the M5 review. Today a policy-compliant `madvise(link page, MADV_DONTNEED)`, a jump to a vDSO `syscall`, `mprotect`/`mremap`/`shmat` of binCFI's pages, `/proc/self/mem` writes, a faking seccomp filter or io_uring can switch enforcement off. Plan, residual risks and open decisions D1–D3 in docs/design.md M7; the gaps are listed in docs/syscalls.md §9.
@@ -182,3 +186,5 @@ _Last updated: 2026-12-19 (M5 committed; self-protection planned for M7; license
 | 2026-12-19 | Children are not protected by guarantee: a failed redirect falls back to the original exec, a cleared environment drops the mode, `execveat` on an fd follows the mode, `/proc/self/exe` run directly names the rewritten file; all documented as limits (docs/syscalls.md §8) | User: the point of CFI is to protect the process itself. A process that can call execve with its own arguments can start anything, so exec following is a convenience |
 | 2026-12-19 | Self-protection (guarding mm syscalls, `/proc/self/mem`, the vDSO, seccomp, io_uring against binCFI's own pages) goes into M7, not M5 | User: independent of M5's scope. M5 added the hooks it builds on; the gaps are documented (docs/syscalls.md §9) and the plan is in design.md M7 |
 | 2026-12-19 | License: BSD-2-Clause, with the embedded runtime (`src/bincfi/runtime/`) under 0BSD; copyright Mingwei Zhang (personal); published to github.com/mingwayzhang/binCFI, private first | User decision. The runtime is copied into every rewritten binary; under BSD-2 alone, redistributing a rewritten binary would require binCFI's notice (the role GCC's runtime exception plays). Outputs keep their inputs' licenses |
+| 2026-12-20 | CI: lint + default suite + app suite on every push/PR; coreutils and libstdc++ suites weekly and on demand; the CI job installs libc6-dbg, the coreutils debug files and the binCFI loader | User choice of tiers (free and unlimited on a public repository). Without that setup the default suite skips the corpus, the ground truth and `test_installed_loader` and passes while testing much less than the development machine. The long suites take 1–2 h on 4 vCPU; both are differential and exit 1 only on a difference |
+| 2026-12-20 | Ruff gates only pyflakes + E4/E7/E9; no formatter check | The tree passes those as it is. Ruff 0.17's default set reports 83 findings and would reformat 53 files: a style change for a separate decision, not a CI prerequisite |
