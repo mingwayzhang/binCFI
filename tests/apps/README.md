@@ -8,13 +8,24 @@ PT_INTERP (argv[0] stays the original path). The run passes when exit codes, std
 and the files written are the same in all three, and no original file changed.
 
 ```bash
-uv run pytest --apps tests/apps      # opt-in: the first run after a code change rewrites ~300 modules (a few minutes on 8 cores)
+uv run pytest --apps tests/apps      # opt-in: the first run after a code change rewrites ~560 modules (a few minutes on 8 cores)
+BINCFI_APPS=bash,gdb uv run pytest --apps tests/apps   # only these scenarios (the others skip)
+uv run python -m tests.apps.list_modules               # how many modules a selection rewrites, the largest first
 ```
 
 The rewritten loader and store are kept in `~/.cache/bincfi/test-apps/<hash of src/bincfi>/`
-and reused until the tool changes. The store is filled with `bincfi prewarm` from the
-programs in `conftest.py` (`APPS`), the default manifest (NSS modules, libgcc_s) and the
-built-in manifests `perl`, `python3`, `binutils` and `gconv` (iconv: gdb, preconv). Store
+and reused until the tool changes. `BINCFI_PREWARM_JOBS=N` sets how many modules are
+rewritten at once (default: half the cores, at most 8; CI uses 4 on its 4-core runners). The store is filled with `bincfi prewarm` from the
+programs of the selected scenarios (`SCENARIOS` in `conftest.py`: each scenario's programs and
+dlopen modules), the default manifest (NSS modules, libgcc_s) and the built-in manifests those
+scenarios need: `perl`, `python3`, `binutils`, `gconv` (iconv: gdb, preconv). A selection
+(`BINCFI_APPS`) gets a tree of its own, so a module missing from it is not hidden by a full store.
+
+CI (`.github/workflows/ci.yml`) runs 15 scenarios on every push, 8 of them C++: bash,
+children, git, curl, openssl, objdump, ld, apt-cache, apt-config, troff, grotty, eqn, uconv,
+genrb, sgdisk (141 modules instead of 560). All 34 run weekly (`extended.yml`), with lldb's
+Python bindings removed first: the runner image has them, and through the `python3` manifest
+they bring libLLVM and libclang-cpp (94 MB of code), which ran the 16 GB runner out of memory. Store
 copies of executables name `/tmp/bc<uid>-<hash>/ld` as their interpreter, a symlink to the
 suite's loader standing in for `/lib64/ld-bincfi64.so.2` (the directory must be the user's
 own, mode 0700).
