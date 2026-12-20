@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/assets/logo.svg" width="360" alt="binCFI"></p>
+
 # binCFI
 
 Control-flow integrity (CFI) for **x86-64 ELF** binaries, PIE and non-PIE, added by
