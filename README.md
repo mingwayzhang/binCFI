@@ -13,6 +13,21 @@ whole process against the paper's Bin-CFI policy.
 Original files are never modified. Rewritten copies live in a separate store, and
 the original programs keep working as before.
 
+## Motivation
+
+Compiler and hardware CFI leave a gap in the programs a Linux system actually runs:
+
+- **IBT is marked but not enforced.** Distributions build with `-fcf-protection`, so nearly every binary carries `endbr64`, but Linux does not enable IBT for user space.
+- **Finer schemes need a rebuild.** kCFI, Clang CFI and vtable checks require every module to be recompiled with a specific toolchain.
+- **One module built without CFI leaves a gap in the whole process:** a vendor library, a plugin or an old build.
+
+binCFI enforces CFI on binaries as they are shipped:
+
+- **No rebuild, no special hardware:** closed-source and old binaries included, on any x86-64 CPU.
+- **The whole process:** the executable, every shared library, `ld.so`, plugins loaded with `dlopen`, and the programs it starts.
+- **Coverage is checked:** in deny mode, a module binCFI has not rewritten does not run.
+- **The policy is independent of the build:** it is applied to the deployed binary and can be tightened without recompiling.
+
 ## Status
 
 In development; milestones M0–M5 are done:
