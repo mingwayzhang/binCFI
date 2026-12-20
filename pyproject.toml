@@ -34,6 +34,7 @@ bincfi = "bincfi.cli:main"
 [dependency-groups]
 dev = [
     "pytest>=8",
+    "ruff>=0.17",
 ]
 # Only for the M7 ROP-gadget measurement (scripts/eval_rop.py); never imported by the tool.
 eval = [
@@ -49,6 +50,14 @@ packages = ["src/bincfi"]
 
 [tool.uv]
 default-groups = ["dev"]
+
+# Lint gate (CI job `lint`): pyflakes and syntax/statement errors only. Ruff's wider
+# default rule set and the formatter are not enforced.
+[tool.ruff]
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
