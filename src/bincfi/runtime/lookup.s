@@ -278,6 +278,19 @@ __bincfi_icall:
 	syscall
 	hlt
 
+# A hooked `syscall` instruction (rewrite/ldso.py), called 128 bytes below the site's stack
+# pointer, with the system call's contract: number in %rax, arguments in %rdi, %rsi, %rdx,
+# %r10, %r8, %r9; result in %rax; %rcx and %r11 clobbered. The loader's handler is in the
+# link page; without the binCFI loader, the system call is made as it was.
+	.type	__bincfi_syscall, @function
+__bincfi_syscall:
+	mov	__bincfi_link_sys(%rip), %rcx
+	test	%rcx, %rcx
+	jz	1f
+	jmp	*%rcx
+1:	syscall
+	ret
+
 # The module was not loaded by the binCFI loader (its link page is empty, and writable):
 # say so once. Preserves every register but %rcx and flags.
 .Lbincfi_wrong_loader:

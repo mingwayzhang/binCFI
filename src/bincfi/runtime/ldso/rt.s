@@ -84,4 +84,37 @@ __bincfi_rt_start:
 	BINCFI_SYSHOOK __bincfi_sys_mmap, rt_mmap
 	BINCFI_SYSHOOK __bincfi_sys_munmap, rt_munmap
 	BINCFI_SYSHOOK __bincfi_sys_close, rt_close
+
+# Every module's hooked system calls (lookup.s __bincfi_syscall jumps here through the link
+# page; ld.so's own execve calls its __bincfi_syscall too). The `syscall` contract, with the
+# number in %rax: rt_syscall(nr, a1, a2, a3, a4, a5, a6).
+	.type	__bincfi_sys_generic, @function
+__bincfi_sys_generic:
+	push	%rdi
+	push	%rsi
+	push	%rdx
+	push	%r8
+	push	%r9
+	push	%r10
+	push	%rbp
+	mov	%rsp, %rbp
+	and	$-16, %rsp
+	sub	$8, %rsp
+	push	%r9				# a6, on the stack
+	mov	%r8, %r9
+	mov	%r10, %r8
+	mov	%rdx, %rcx
+	mov	%rsi, %rdx
+	mov	%rdi, %rsi
+	mov	%rax, %rdi
+	call	rt_syscall
+	mov	%rbp, %rsp
+	pop	%rbp
+	pop	%r10
+	pop	%r9
+	pop	%r8
+	pop	%rdx
+	pop	%rsi
+	pop	%rdi
+	ret
 	.balign 16

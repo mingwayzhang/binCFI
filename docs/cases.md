@@ -612,14 +612,16 @@ Open cases, and residue that was explained but not changed, are listed at the en
   no loader at all.
 - **Symptom:** under `bincfi run` a static program ran unprotected, even in deny mode, with no
   message.
-- **Fix:** `bincfi run` decides the launch itself (`deploy.launch`): a static program runs as
-  its store copy, which is self-contained (no interpreter: `deploy.interpreter_for`). If the
-  store has no copy, the loader's modes apply: warn, deny (exit 126) or quiet.
-  `libstdcxx_check.py`'s loader launch does the same.
-- **Open:** `ld.so.cfi PROG` typed by hand still lets rtld run the original. The loader's
-  `execve` hook belongs with exec handling (M5).
-- **Test:** `test_deploy::test_run_static_program`, `test_deploy::test_run_dynamic_program`.
-- **Commit:** the direct-execution commit (2026-12-19).
+- **Fix:** first `bincfi run` decided the launch itself (a static program ran as its store
+  copy, which is self-contained). Since M5 the loader's own `execve` site is hooked like
+  every module's (rt.c `exec_follow`): a static target runs as its store copy, or the mode
+  applies (in deny mode the loader already stops when it opens the program). `bincfi run`
+  always goes through the loader again.
+- **Why the store copy and not the loader:** a static program has no interpreter; its
+  rewritten copy needs none (`deploy.interpreter_for`), and its IFUNC resolvers are handled
+  in the copy itself (TGT-7).
+- **Test:** `test_deploy::test_run_static_program`, `test_syscalls::test_ldso_runs_static_program_from_the_store`.
+- **Commit:** the direct-execution commit (2026-12-19); closed by M5.
 
 ## Deployment: what deny mode caught
 
@@ -657,11 +659,6 @@ Open cases, and residue that was explained but not changed, are listed at the en
   Labelling it `jtab` would only drop the RET probe.
 - **libstdc++: 4 jump tables without a bound** (0xf1ee9, 0xf1fb9, 0xf6ec9, 0xf6f99). The
   scan reads exactly 22 entries each and stops at the next table.
-- **`ld.so.cfi PROG` with a static PROG runs the original** (LDR-4): `bincfi run` avoids it;
-  the loader itself needs the M5 `execve` hook.
-- **`/proc/self/exe` names the loader under `ld.so.cfi PROG` or `bincfi run`.**
-  `std::stacktrace` and libbacktrace then fail to symbolise (3 libstdc++ tests). Started
-  through `PT_INTERP` they pass. This is part of M5.
 - **gdb breakpoints in rewritten code do not hit** (3 coreutils tests skip themselves).
   `r_brk` and the SystemTap probes are in the original code, so gdb does not see library
   loads under the binCFI loader. This is part of M7 (`.bincfi.map`).

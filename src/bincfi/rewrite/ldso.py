@@ -25,6 +25,16 @@ from bincfi.elf import ElfImage
 PAGE = 0x1000
 STATE_PAGES = 16
 HOOKED = {257: "__bincfi_sys_openat", 9: "__bincfi_sys_mmap", 11: "__bincfi_sys_munmap", 3: "__bincfi_sys_close"}
+# M5 (docs/design.md, "Special system calls"): in every module, `syscall` sites with these
+# numbers, or with a number that is not a constant, call the module's __bincfi_syscall stub,
+# which goes to the loader's rt_syscall through the link page (a plain `syscall` without the
+# binCFI loader): execve, execveat (exec following), readlink, readlinkat, openat, open
+# (/proc/self/exe), mmap, mprotect, pkey_mprotect, munmap (executable memory).
+FOLLOWED = frozenset({59, 322, 89, 267, 257, 2, 9, 10, 329, 11})
+# In ld.so, whose loading system calls have their own hooks: only its execve (it re-executes
+# a static program it was asked to run, docs/cases.md LDR-4).
+LDSO_FOLLOWED = frozenset({59, 322})
+GENERIC = "__bincfi_syscall"
 EAX = {"eax", "rax", "ax", "al", "ah"}
 
 CFLAGS = [
@@ -95,14 +105,15 @@ class LdsoRuntime:
     state_size: int
 
 
-def syscall_hooks(a: Analysis) -> dict[int, str]:
-    """The `syscall` instructions whose number is a constant in HOOKED: a `mov $n` to %eax
-    earlier in the same straight-line run, with nothing in between that writes %eax or is a
-    branch target (another path could arrive with a different number)."""
+def syscall_numbers(a: Analysis) -> dict[int, int | None]:
+    """Every reachable `syscall` instruction and its number: a `mov $n` to %eax (or `xor
+    %eax,%eax`) earlier in the same straight-line run, with nothing in between that writes
+    %eax or is a branch target (another path could arrive with a different number); None
+    when it is not a constant."""
     insns = a.dis.insns
     landing = set(a.targets.classes)
     landing.update(i.target for i in insns if i.target is not None)
-    out = {}
+    out: dict[int, int | None] = {}
     for k, insn in enumerate(insns):
         if insn.mnemonic != "syscall" or insn.addr not in a.reachable:
             continue
@@ -114,10 +125,27 @@ def syscall_hooks(a: Analysis) -> dict[int, str]:
             if p.reg_ops and p.reg_ops[0] in EAX:
                 if p.mnemonic == "mov" and p.imms and p.mem is None and len(p.reg_ops) == 1:
                     nr = p.imms[0]
+                elif p.mnemonic == "xor" and p.mem is None and len(p.reg_ops) == 2 and p.reg_ops[0] == p.reg_ops[1]:
+                    nr = 0
                 break
-        if nr in HOOKED:
-            out[insn.addr] = HOOKED[nr]
+        out[insn.addr] = nr
     return out
+
+
+def syscall_hooks(a: Analysis) -> dict[int, str]:
+    """ld.so's hooked `syscall` sites: its loading system calls (HOOKED), and its execve."""
+    out = {}
+    for addr, nr in syscall_numbers(a).items():
+        if nr in HOOKED:
+            out[addr] = HOOKED[nr]
+        elif nr in LDSO_FOLLOWED:
+            out[addr] = GENERIC
+    return out
+
+
+def followed_syscalls(a: Analysis) -> dict[int, str]:
+    """Any other module's hooked `syscall` sites (FOLLOWED numbers and unknown numbers)."""
+    return {addr: GENERIC for addr, nr in syscall_numbers(a).items() if nr is None or nr in FOLLOWED}
 
 
 def prepare(a: Analysis, state: int) -> LdsoRuntime:

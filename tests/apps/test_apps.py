@@ -68,6 +68,24 @@ trap 'echo trapped' USR1; kill -USR1 $$
 echo $(( (1 << 40) % 997 ))
 """
 
+# M5: a protected program's children run protected (exec following). check.sh prints
+# UNPROTECTED if grep, the last child in its chain, does not have the store mapped; the
+# original run has no BINCFI_STORE and prints nothing, so the outputs differ exactly when a
+# child escaped.
+CHECK_SH = '#!/bin/sh\n[ -z "${BINCFI_STORE:-}" ] || grep -q "$BINCFI_STORE" /proc/self/maps || echo UNPROTECTED\n'
+CHILD_SH = '#!/bin/sh\necho "script $*"\n./check.sh\n'
+CHILDREN_SCRIPT = r"""
+set -eu
+printf 'b\na\nc\na\n' | sort | uniq -c | sort -rn | head -2
+./check.sh
+./child.sh x y
+perl -e 'system("sh", "-c", "echo from perl; ./check.sh") == 0 or die'
+python3 -I -c 'import subprocess; print(subprocess.run(["tr", "a-z", "A-Z"], input=b"py\n", capture_output=True).stdout.decode(), end="")'
+python3 -I -c 'import subprocess; subprocess.run(["./check.sh"], check=True)'
+env LC_ALL=C sh -c 'echo via env; ./check.sh'
+echo "$(cat child.sh | wc -l) lines"
+"""
+
 PERL_SCRIPT = r"""
 use strict; use warnings;
 use POSIX qw(floor ceil strftime);
@@ -327,6 +345,8 @@ def scenarios(keys: dict[str, bytes], http_url: str, made: dict[str, bytes]) -> 
     pdf = minimal_pdf([f"line {i} of the binCFI app suite" for i in range(30)])
     return [
         Scenario("bash", "/usr/bin/bash", [["-c", BASH_SCRIPT]], outputs=["out.txt"]),
+        Scenario("children", "/usr/bin/bash", [["-c", CHILDREN_SCRIPT]], files={"child.sh": CHILD_SH.encode(), "check.sh": CHECK_SH.encode()},
+                 modes={"child.sh": 0o755, "check.sh": 0o755}),
         Scenario("perl", "/usr/bin/perl", [["script.pl"]], files={"script.pl": PERL_SCRIPT.encode()},
                  outputs=["out.txt"]),
         Scenario("python3", "/usr/bin/python3.12", [["-I", "script.py"]], files={"script.py": PYTHON_SCRIPT.encode()},
@@ -426,7 +446,7 @@ def _assembled(source: bytes) -> bytes:
         return (Path(d) / "x.o").read_bytes()
 
 
-SCENARIO_NAMES = ["bash", "perl", "python3", "vim", "git", "curl", "openssl", "ssh", "ssh-keygen", "pdftotext",
+SCENARIO_NAMES = ["bash", "children", "perl", "python3", "vim", "git", "curl", "openssl", "ssh", "ssh-keygen", "pdftotext",
                   "pdfinfo", "objdump", "readelf", "nm", "as", "ld",
                   "gdb", "apt-cache", "apt-config", "troff", "grotty", "tbl", "eqn", "pic", "preconv", "uconv",
                   "genrb", "derb", "sgdisk", "pdftoppm", "pdftocairo", "pdffonts", "pdftohtml"]

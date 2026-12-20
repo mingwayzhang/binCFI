@@ -65,6 +65,16 @@ APPS = [
     "/usr/bin/pdftocairo",
     "/usr/bin/pdffonts",
     "/usr/bin/pdftohtml",
+    # children the "children" scenario starts (M5: exec following)
+    "/usr/bin/dash",
+    "/usr/bin/sort",
+    "/usr/bin/uniq",
+    "/usr/bin/head",
+    "/usr/bin/grep",
+    "/usr/bin/tr",
+    "/usr/bin/env",
+    "/usr/bin/wc",
+    "/usr/bin/cat",
 ]
 MANIFESTS = ["perl", "python3", "binutils", "gconv"]  # gconv: iconv in gdb, preconv
 

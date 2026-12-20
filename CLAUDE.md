@@ -34,6 +34,7 @@ tests/e2e/       harness.py (run original vs rewritten, hash originals) and end-
 tests/analysis/  ground-truth tests (corpus .gt builds, libc6-dbg, debuginfod symbols); helper in tests/groundtruth.py
 tests/security/  hijack tests: corrupted pointers must end in a CFI violation (within and across modules)
 tests/modcheck/  the instrumented loader: dlopen/dlclose, warn/quiet/deny, store checks, wrong loader, PT_INTERP
+tests/syscalls/  M5: exec following (system/popen/posix_spawn/vfork/execvp, scripts, static, setuid), /proc/self/exe, executable memory
 tests/apps/      the functionality app suite (opt-in --apps): bash, perl, python3, vim, git, curl, openssl, ssh, poppler, binutils, and C++ programs (gdb, apt, groff, ICU, sgdisk)
 scripts/         fetch_debuginfo.py; coreutils_check.py (coreutils `make check` on rewritten programs); libstdcxx_check.py (libstdc++'s test suite, original vs whole-process);
                  analysis studies: target_stats.py (targets per class, CALL/RET table sizes, IFUNC, site labels), fde_truth.py (ground truth from unwind tables),
@@ -41,6 +42,7 @@ scripts/         fetch_debuginfo.py; coreutils_check.py (coreutils `make check` 
 tests/corpus/    small feature programs (src/) and a Makefile building the gcc/clang x PIE/non-PIE x O0/O2 matrix
 docs/design.md   the approved design and milestone plan
 docs/usage.md    the user guide, end to end (install, rewrite/prewarm/run, modes, violations, overrides, upgrades, limitations); keep it in step with the CLI
+docs/syscalls.md every system call binCFI handles (loader hooks, exec following, /proc/self/exe, executable memory, concurrency), what it does not, open items
 docs/cases.md    every exceptional case fixed: transfer type, binary/function, shape, symptom, fix, justification, test, commit
 ```
 
@@ -75,6 +77,7 @@ uv run bincfi rewrite /lib64/ld-linux-x86-64.so.2 -o /tmp/ld.so.cfi   # the inst
 sudo bincfi install-loader [--if-stale] [--apt-hook]   # install /lib64/ld-bincfi64.so.2; --apt-hook: reinstall after libc6 upgrades (needs a root-owned bincfi)
 uv run bincfi store put /lib/x86_64-linux-gnu/libc.so.6 [--store DIR]   # rewritten copy into the store (default ~/.cache/bincfi/store)
 BINCFI_STORE=DIR /tmp/ld.so.cfi /usr/bin/ls      # whole process under binCFI (or: bincfi run --loader /tmp/ld.so.cfi ls)
+                                 # children are followed (BINCFI_FOLLOW_EXEC=follow|warn|off); BINCFI_UNINSTRUMENTED=warn|quiet|deny
                                  # store copies of executables also run directly: "$(bincfi store path PROG | cut -d' ' -f2)" args
 uv run bincfi audit /usr/bin/ls                  # which modules the store has
 uv run bincfi prewarm /usr/bin/perl --manifest perl [--store DIR] [-j N]   # rewrite everything a program loads (deps, NSS, libgcc_s, manifests) into the store

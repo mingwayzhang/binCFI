@@ -31,20 +31,11 @@ def interpreter_for(image: ElfImage, loader: str | os.PathLike = LOADER) -> str 
     return None
 
 
-def launch(program: Path, args: list[str], loader: Path, root: Path) -> tuple[Path | None, list[str]]:
-    """How `bincfi run` starts `program`: (file to execute, argv).
-
-    A dynamically linked program runs under the binCFI loader, which swaps in store copies
-    as it opens the program and its libraries. A static program has no interpreter, and
-    glibc's loader, given one, re-executes it by its path: the original would run, unchecked.
-    Its rewritten copy is self-contained, so the store copy is executed instead (None if the
-    store has none). A file that is not a readable ELF goes to the loader, which reports it."""
-    try:
-        static = ElfImage.from_path(program).interp is None
-    except Exception:
-        static = False
-    if static:
-        return store.lookup(root, program), [str(program), *args]
+def launch(program: Path, args: list[str], loader: Path, root: Path) -> tuple[Path, list[str]]:
+    """How `bincfi run` starts `program`: (file to execute, argv): the binCFI loader, which
+    swaps in store copies as it opens the program and its libraries. A static program is
+    re-executed by glibc's loader by its path; the binCFI loader's execve runs its store copy
+    instead, or applies the mode (docs/cases.md LDR-4). `root` is kept for callers."""
     return loader, [str(loader), str(program), *args]
 
 
@@ -67,11 +58,21 @@ def install_loader(dest: Path = LOADER, source: Path = SYSTEM_LOADER, **rewrite_
 
 
 def loader_is_current(dest: Path = LOADER, source: Path = SYSTEM_LOADER) -> bool:
-    """Whether `dest` exists and was made from the build of ld.so now at `source` (the
-    rewrite keeps the original's build-id note; the loader makes the same check at start-up)."""
+    """Whether `dest` exists, was made from the build of ld.so now at `source` (the rewrite
+    keeps the original's build-id note; the loader makes the same check at start-up), and has
+    the binCFI header format of this version (rewritten modules of another format are not
+    recognised by it)."""
     if not dest.exists():
         return False
-    return ElfImage.from_path(dest).build_id == ElfImage.from_path(source).build_id
+    if ElfImage.from_path(dest).build_id != ElfImage.from_path(source).build_id:
+        return False
+    from bincfi.rewrite.emit import FORMAT
+    from bincfi.rewrite.sites import RewrittenModule, SiteError
+
+    try:
+        return RewrittenModule.from_path(dest).format == FORMAT
+    except SiteError:
+        return False
 
 
 APT_HOOK = Path("/etc/apt/apt.conf.d/80bincfi-loader")

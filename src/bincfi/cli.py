@@ -131,15 +131,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     if args.store is not None:
         env["BINCFI_STORE"] = str(args.store.resolve())
     file, argv = deploy.launch(Path(prog), args.args, loader, _store_root(args))
-    if file is None:  # a static program the store has no copy of: the loader's modes, here
-        mode = env.get("BINCFI_UNINSTRUMENTED", "warn")
-        if mode.startswith("deny"):
-            print(f"binCFI: denied: not instrumented: {prog}", file=sys.stderr)
-            return 126
-        if not mode.startswith("quiet"):
-            print(f"binCFI: WARNING: not instrumented, CFI not enforced: {prog} (static program)", file=sys.stderr)
-        file = Path(prog)
-    elif file == loader and not loader.exists():
+    if not loader.exists():
         print(f"bincfi: {loader} is not installed: run `sudo bincfi install-loader`, or pass --loader", file=sys.stderr)
         return 2
     os.execve(file, argv, env)

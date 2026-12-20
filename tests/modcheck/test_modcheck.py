@@ -348,12 +348,11 @@ def test_installed_loader(progs, cfi_runtime, tmp_path):
     """With /lib64/ld-bincfi64.so.2 installed (`sudo bincfi install-loader`), a `bincfi
     rewrite` output with its default interpreter runs as `./host.cfi`."""
     from bincfi import deploy
-    from bincfi.elf import ElfImage
 
     if not deploy.LOADER.exists():
         pytest.skip(f"{deploy.LOADER} is not installed (sudo .venv/bin/bincfi install-loader)")
-    if ElfImage.from_path(deploy.LOADER).build_id != ElfImage.from_path(deploy.SYSTEM_LOADER).build_id:
-        pytest.skip(f"{deploy.LOADER} was made from another glibc: install it again")
+    if not deploy.loader_is_current():
+        pytest.skip(f"{deploy.LOADER} was made from another glibc or by an older binCFI: install it again")
     cache = tmp_path / "cache"
     (cache / "bincfi").mkdir(parents=True)
     shutil.copytree(cfi_runtime.store, cache / "bincfi" / "store")

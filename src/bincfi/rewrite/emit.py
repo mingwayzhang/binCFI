@@ -26,7 +26,7 @@ Non-allocated sections: `.bincfi.map` lists (original, translated) offsets for e
 instruction; `.bincfi.sites` describes every indirect branch site but returns
 (rewrite/sites.py).
 
-Header (format 3), all offsets relative to the module's load base:
+Header (format 4; 3 before the system-call hooks), all offsets relative to the module's load base:
     0  "BINCFI\\0\\0"          8  u32 format, u32 flags (bit 0: position independent;
                                               bit 1: original code kept, not int3-filled)
    16  u32 mtt_ret, log2      24  u32 mtt_call, log2
@@ -44,6 +44,8 @@ fills when it maps the module, then makes read-only: the cross-module dispatcher
 outside the module calls the dispatcher of its class; a null pointer means the module was
 not loaded by the binCFI loader: the target is let through, after a warning the first time
 (the byte at offset 24 records that it was given; the page is writable in that case).
+Offset 32 holds the loader's system-call handler (rt.c rt_syscall), which the module's hooked
+`syscall` sites reach through __bincfi_syscall; null: a plain `syscall`.
 """
 
 from __future__ import annotations
@@ -59,7 +61,7 @@ from bincfi.disasm.insn import LEGACY_PREFIXES
 from bincfi.rewrite import sites
 from bincfi.rewrite.mtt import HashTable, build_table
 
-FORMAT = 3
+FORMAT = 4
 HEADER_SIZE = 128
 FLAG_PIC = 1
 FLAG_KEEP_ORIGINAL = 2
@@ -183,6 +185,12 @@ class Emitter:
         self.a = analysis
         self.keep_original = keep_original
         self.ldso = ldso  # rewrite.ldso.LdsoRuntime when rewriting ld.so
+        if ldso is not None:
+            self.sys_hooks = ldso.hooks
+        else:
+            from bincfi.rewrite.ldso import followed_syscalls
+
+            self.sys_hooks = followed_syscalls(analysis)
         self.image = analysis.image
         self.dis = analysis.dis
         self.layout = layout
@@ -339,11 +347,11 @@ class Emitter:
                 self._indirect(insn)
             else:
                 self._direct(insn)
-        elif self.ldso is not None and insn.addr in self.ldso.hooks:
-            # ld.so's openat/mmap/munmap/close: the runtime's hook makes the system call. It is
+        elif insn.addr in self.sys_hooks:
+            # A hooked system call (rewrite/ldso.py): the hook makes the system call. It is
             # called below the red zone, which the function around the site may be using.
             self.stats.kinds["syscall_hook"] += 1
-            self.out += ["\tlea -128(%rsp), %rsp", f"\tcall {self.ldso.hooks[insn.addr]}", "\tlea 128(%rsp), %rsp"]
+            self.out += ["\tlea -128(%rsp), %rsp", f"\tcall {self.sys_hooks[insn.addr]}", "\tlea 128(%rsp), %rsp"]
         else:
             if insn.rip_ref is None:
                 self.stats.kinds["copy"] += 1
@@ -419,6 +427,7 @@ class Emitter:
             f"\t.set __bincfi_link_call, __bincfi_base+{self.layout.data + 8:#x}",
             f"\t.set __bincfi_link_ijmp, __bincfi_base+{self.layout.data + 16:#x}",
             f"\t.set __bincfi_link_warned, __bincfi_base+{self.layout.data + 24:#x}",
+            f"\t.set __bincfi_link_sys, __bincfi_base+{self.layout.data + 32:#x}",
             f"\t.set __bincfi_ret_shift, {ret_table.shift}",
             f"\t.set __bincfi_ret_mask, {ret_table.mask}",
             f"\t.set __bincfi_call_shift, {call_table.shift}",

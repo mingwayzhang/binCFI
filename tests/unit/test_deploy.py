@@ -47,7 +47,7 @@ def built(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
 
 
 def test_store_path_layout(tmp_path):
-    assert store.path_for(tmp_path, "44900829b3") == tmp_path / "f3" / "44" / "900829b3"
+    assert store.path_for(tmp_path, "44900829b3") == tmp_path / "f4" / "44" / "900829b3"
     with pytest.raises(ValueError):
         store.path_for(tmp_path, "../x")
     with pytest.raises(ValueError):
@@ -100,8 +100,27 @@ def test_ldso_syscall_sites():
 
     image = ElfImage.from_path(LOADER)
     assert ldso.is_ldso(image)
-    hooks = ldso.syscall_hooks(analyze(image))
-    assert set(hooks.values()) == set(ldso.HOOKED.values())
+    a = analyze(image)
+    hooks = ldso.syscall_hooks(a)
+    # its loading system calls, and its execve (docs/cases.md LDR-4)
+    assert set(hooks.values()) == set(ldso.HOOKED.values()) | {ldso.GENERIC}
+    numbers = ldso.syscall_numbers(a)
+    assert {numbers[s] for s, h in hooks.items() if h == ldso.GENERIC} == {59}
+
+
+@pytest.mark.skipif(not Path("/lib/x86_64-linux-gnu/libc.so.6").exists(), reason="needs glibc")
+def test_libc_followed_syscall_sites():
+    """M5: libc's execve, execveat, readlink(at), openat, mmap, mprotect, pkey_mprotect and
+    munmap sites are hooked, and those whose number is not a constant; read (`xor %eax,%eax`)
+    and the many other constant sites are not."""
+    from bincfi.analysis.module import analyze
+    from bincfi.rewrite import ldso
+
+    a = analyze(ElfImage.from_path("/lib/x86_64-linux-gnu/libc.so.6"))
+    numbers = ldso.syscall_numbers(a)
+    hooked = ldso.followed_syscalls(a)
+    assert {numbers[s] for s in hooked} - {None} == {59, 322, 89, 267, 257, 9, 10, 329, 11}
+    assert 0 in numbers.values() and len(hooked) < len(numbers) // 10
 
 
 @needs_gcc
@@ -376,20 +395,20 @@ def _bincfi(*argv, env=None) -> subprocess.CompletedProcess:
                           capture_output=True, check=False, env=env, timeout=60)
 
 
-def test_run_static_program(static_prog, tmp_path):
-    """docs/cases.md LDR-4: glibc's loader re-executes a static program by its path, so
-    `bincfi run` executes the store copy itself; without one, the loader's modes apply."""
-    import os
-
+def test_run_static_program(static_prog, cfi_runtime, tmp_path):
+    """docs/cases.md LDR-4: glibc's loader re-executes a static program by its path; the
+    binCFI loader's execve runs the store copy, or applies the mode."""
     root = tmp_path / "store"
-    env = {k: v for k, v in os.environ.items() if not k.startswith("BINCFI_")}
-    r = _bincfi("run", "--store", root, static_prog, env=env)
+    env = cfi_runtime.env()
+    del env["BINCFI_STORE"]
+    run = ("run", "--loader", cfi_runtime.loader, "--store", root, static_prog)
+    r = _bincfi(*run, env=env)
     assert r.returncode == 0 and r.stdout.endswith(f" {static_prog}\n".encode()), r
-    assert r.stderr == f"binCFI: WARNING: not instrumented, CFI not enforced: {static_prog} (static program)\n".encode()
-    r = _bincfi("run", "--store", root, static_prog, env=dict(env, BINCFI_UNINSTRUMENTED="deny"))
-    assert (r.returncode, r.stdout) == (126, b""), r
+    assert b"(static, not in the store)" in r.stderr, r
+    r = _bincfi(*run, env=dict(env, BINCFI_UNINSTRUMENTED="deny"))
+    assert (r.returncode, r.stdout) == (127, b""), r
     copy = store.put(root, static_prog)
-    r = _bincfi("run", "--store", root, static_prog, env=dict(env, BINCFI_UNINSTRUMENTED="deny"))
+    r = _bincfi(*run, env=dict(env, BINCFI_UNINSTRUMENTED="deny"))
     assert (r.returncode, r.stdout, r.stderr) == (0, f"{len(str(static_prog))} {copy}\n".encode(), b""), r
 
 
@@ -404,21 +423,21 @@ def test_run_dynamic_program(prog_with_lib, cfi_runtime, tmp_path):
 
 
 def test_install_loader_if_stale(tmp_path):
-    """`install-loader --if-stale` (what the apt hook runs) leaves a loader made from the
-    current source alone and rewrites one made from another build."""
+    """`install-loader --if-stale` (what the apt hook runs) rewrites a loader made from
+    another build (or by an older binCFI) and leaves a current one alone."""
     import shutil
 
     dest = tmp_path / "ld"
-    shutil.copy("/usr/bin/true", dest)  # stands in for a loader made from this source
+    shutil.copy("/usr/bin/false", dest)  # stands in for a loader made from another build
+    r = _bincfi("install-loader", "--if-stale", "--source", "/usr/bin/true", "--dest", dest)
+    assert r.returncode == 0 and b"installed" in r.stdout, r
+    assert deploy.loader_is_current(dest, Path("/usr/bin/true"))
     before = dest.read_bytes()
     r = _bincfi("install-loader", "--if-stale", "--source", "/usr/bin/true", "--dest", dest)
     assert r.returncode == 0 and b"is current" in r.stdout, r
     assert dest.read_bytes() == before
-    shutil.copy("/usr/bin/false", dest)  # another build: stale
-    r = _bincfi("install-loader", "--if-stale", "--source", "/usr/bin/true", "--dest", dest)
-    assert r.returncode == 0 and b"installed" in r.stdout, r
-    assert deploy.loader_is_current(dest, Path("/usr/bin/true"))
-    assert b"BINCFI" in dest.read_bytes()
+    shutil.copy("/usr/bin/true", dest)  # the right build, not rewritten
+    assert not deploy.loader_is_current(dest, Path("/usr/bin/true"))
 
 
 def test_apt_hook_text():

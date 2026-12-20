@@ -80,9 +80,9 @@ Measured against the compiler's own tail-call records (`DW_AT_call_tail_call` in
 - **Running a program protected: two launches, the same protection** (direct execution required by the user, 2026-12-19):
   - **Directly, as it is.** A rewritten executable runs with nothing in front of it and no environment variable: `./prog.cfi`. Every rewritten dynamically linked executable has `PT_INTERP` = `/lib64/ld-bincfi64.so.2` (`deploy.interpreter_for`): `bincfi rewrite` output and store copies alike. The kernel maps the program and starts the binCFI loader, which registers the program from `AT_PHDR`, finds the user's store from `$BINCFI_STORE`, `$XDG_CACHE_HOME` or `$HOME`, and swaps in store copies of the libraries as they are opened. `bincfi rewrite prog -o prog.cfi --prewarm` also puts every module the program loads into the store; without `--prewarm`, `rewrite` names the modules the store lacks (they would load uninstrumented: a warning each, or a stop in deny mode).
   - **Through the loader.** `bincfi run <prog> [args]` executes `/lib64/ld-bincfi64.so.2 <prog> [args]` (or another instrumented loader given with `--loader`, as the tests do), where `<prog>` is the original (its store copy is swapped in) or an already rewritten file (used as it is: it has `PT_BINCFI`).
-  - **Static programs** have no interpreter: their rewritten copy is self-contained and runs directly. glibc's loader, given a static program, re-executes it by path (the original would run), so `bincfi run` executes a static program's store copy itself (`deploy.launch`; without a copy the modes apply). The same for `ld.so.cfi PROG` typed by hand needs the loader's `execve` hook (M5). docs/cases.md LDR-4, TGT-7.
+  - **Static programs** have no interpreter: their rewritten copy is self-contained and runs directly. glibc's loader, given a static program, re-executes it by path; the binCFI loader's `execve` hook runs the store copy instead, or applies the mode (M5), so `bincfi run` and `ld.so.cfi PROG` handle them like any program. docs/cases.md LDR-4, TGT-7.
   - Both are tested on the same files: `tests/modcheck` (`test_rewritten_program_runs_as_it_is`: a `bincfi rewrite` output directly and through the loader, a store copy directly), the CLI app suite (each scenario through the loader and as its store copy started directly with argv[0] the original path) and `scripts/libstdcxx_check.py --launch both`. Until root installs `/lib64/ld-bincfi64.so.2`, tests give the copies a short `/tmp` symlink to a rewritten loader as interpreter (`--loader PATH` on `rewrite`, `store put` and `prewarm`; at most 27 bytes, the length of the original path).
-  - What differs between the launches is what the program sees of itself: run directly, `/proc/self/exe` and `AT_EXECFN` name the rewritten file and `$ORIGIN` in RUNPATH is its directory (keep a `bincfi rewrite` output of an `$ORIGIN` program, such as the LLVM tools, next to the original or where its RUNPATH still resolves; a store copy run directly has the store as `$ORIGIN`); through the loader `/proc/self/exe` names the loader (M5).
+  - What differs between the launches is what the program sees of itself: run directly, `/proc/self/exe` and `AT_EXECFN` name the rewritten file and `$ORIGIN` in RUNPATH is its directory (keep a `bincfi rewrite` output of an `$ORIGIN` program, such as the LLVM tools, next to the original or where its RUNPATH still resolves; a store copy run directly has the store as `$ORIGIN`); through the loader, `/proc/self/exe` names the program (M5) and `AT_EXECFN` the loader.
 - **How libraries are found (open-time swap):** the instrumented ld.so searches for libraries **exactly as normal** (same paths, `ld.so.cache`, RUNPATH, `LD_LIBRARY_PATH`). Every `syscall` instruction in ld.so (55 sites; 3 of them load the `openat` number as a constant) is wrapped by a check for `openat`.
   1. When ld.so opens an ELF file that doesn't have `PT_BINCFI`, the hook reads its build-id note with `pread`.
   2. If the store has a rewritten copy, the hook swaps in a file descriptor for that copy before ld.so reads or maps anything. This covers `bincfi run`, where ld.so opens the program itself.
@@ -90,8 +90,9 @@ Measured against the compiler's own tail-call records (`DW_AT_call_tail_call` in
   4. No `RPATH` or `LD_LIBRARY_PATH` changes are needed.
 - **Known gaps:**
   - `/proc/self/maps` shows the store path.
-  - Under `bincfi run`, `/proc/self/exe` points to ld.so (not when the rewritten program is run directly).
-  - Programs started with `execve` by a protected process are originals and would run unprotected. **Handled in M5** (special syscall handling).
+  - Under `bincfi run`, `AT_EXECFN` names the loader (`/proc/self/exe` is fixed, M5).
+  - Children a protected process starts run protected (M5, exec following), except set-id programs, static programs without a store copy and `execveat` on a descriptor, which follow the mode. Protecting children is a convenience, not a guarantee: binCFI protects the process itself (docs/syscalls.md §8, user 2026-12-19).
+  - **Self-protection is incomplete until M7:** an attacker who can call `madvise`, `mprotect`, `open("/proc/self/mem")` and the like with chosen arguments, all policy-compliant calls, can switch the enforcement off (docs/syscalls.md §9; plan in M7, "Self-protection").
   - **Staleness after upgrades (accepted limitation, user 2026-12-19).**
     - *Libraries and store copies* cannot go stale in use: the store is keyed by the build-id read from the file being opened, so an upgraded library is a store miss, handled by the mode (`quiet`/`warn` load the new original, `deny` stops, `wait` asks bincfid in M6). The build-id identifies the linked code, not the file: edits made after linking (`patchelf --set-rpath`, `objcopy`) keep it, and do not reach the swapped-in copy. Hashing the file at every load was rejected as too costly for what it adds (tens of ms per start for large libraries); `bincfi store verify` or bincfid may check sha256 instead.
     - *The loader is stale after ld.so is upgraded* (decided with the user 2026-12-19). The kernel runs `/lib64/ld-bincfi64.so.2` from `PT_INTERP`, not through the store, and it is a rewrite of one build of ld.so, which shares GLIBC_PRIVATE internals with the libc of the same build. After `apt` upgrades libc6, the old loader would keep running the old ld.so (without the update's fixes; CVE-2023-4911 was an ld.so bug) next to the new libc: usually compatible within a release's point updates, not guaranteed. Two parts keep this short and visible:
@@ -109,7 +110,7 @@ Measured against the compiler's own tail-call records (`DW_AT_call_tail_call` in
   - `munmap`: removes GTT entries inside the range (`dlclose`). `close`: forgets the fd.
   - The modules the kernel maps (the main program, ld.so itself, the vDSO) are registered by ld.so's new entry stub from the auxiliary vector.
   - No private `link_map` offsets are used. The runtime's state lives in ld.so's data segment and is read-only except while a hook updates it.
-- **Link page:** every rewritten module has a one-page read-write segment just above its original image. It holds the dispatchers for RET (offset 0), CALL (8; PLT, indirect calls, tail calls, jump tables) and other indirect jumps (16; CALL, then RET). A lookup whose target is outside the module calls the dispatcher for its class from there. A null pointer means the module was not loaded by the binCFI loader: the target is let through, and the first time a warning is printed (the byte at offset 24 records it; the page is writable in that case).
+- **Link page:** every rewritten module has a one-page read-write segment just above its original image. It holds the dispatchers for RET (offset 0), CALL (8; PLT, indirect calls, tail calls, jump tables) and other indirect jumps (16; CALL, then RET). A lookup whose target is outside the module calls the dispatcher for its class from there. A null pointer means the module was not loaded by the binCFI loader: the target is let through, and the first time a warning is printed (the byte at offset 24 records it; the page is writable in that case). Offset 32 holds the loader's system-call handler for the module's hooked `syscall` sites (M5).
 - **Entry-point compensation:** only for ld.so itself. When ld.so is run as a program (`ld.so prog`), it recognises that case by `AT_ENTRY` being its own entry point; the entry stub replaces `AT_ENTRY` = the new entry with the original one. Executables keep their entry points.
 - **Lazy-binding `ret`:** not needed on x86-64. glibc 2.39's `_dl_runtime_resolve*` already ends in `jmp *%r11` (6 sites); those jumps are PLT class (CALL table), as the paper's resolver jump was.
 - **IFUNC resolvers are ES targets.** ld.so calls them through the CALL class while relocating. (pyelftools names `STT_GNU_IFUNC` "`STT_LOOS`"; until M3 the 63 IFUNC exports of libc were missing from ES, which only mattered once cross-module calls were checked.)
@@ -250,9 +251,9 @@ This covers signal handlers, `sa_restorer`, vDSO returns (including `time`/`gett
 | **M2** | Rewrite executables (PIE and non-PIE): MTTs and the Figure 2 policy within the module | Rewritten corpus and coreutils behave the same as the originals (with original libraries), and coreutils `make check` passes. Hijack tests abort. **The original files are byte-for-byte unchanged** (checked by hash). |
 | **M3** | **ld.so** instrumented: GTT, `_dl_debug_state` hook, store, open-time swap, module check (`quiet`/`warn`/`deny`) | The corpus and coreutils pass under `bincfi run` and with `PT_INTERP`; `ld.so <binary>` works. `dlopen`/`dlclose` tests pass. Every original module gets exactly one warning; `deny` stops before an original module's init code runs; running under the wrong loader and a stale copy are both reported; `bincfi audit` works. |
 | **M4** | All shared libraries (libc, libm, libstdc++, libgcc_s, and so on), plus `bincfi prewarm` | The **whole process except the vDSO** is rewritten. Tests pass for C++ exceptions crossing modules, threads, TLS and TLS descriptors, signals, IFUNC and `dlopen`. **The CLI part of the app suite passes in `deny` mode** (nothing missed). |
-| **M5** | **Special syscall handling** (`execve`/`execveat`, `rt_sigaction`, `mmap`/`mprotect` with execute permission, `munmap`/`mremap`, `/proc/self/exe`) | With `BINCFI_FOLLOW_EXEC=follow`, children started by a protected process through `execve`, `system`, `popen`, `posix_spawn`, `vfork`+`exec` or `#!` scripts run protected. Static and setuid targets are not redirected and are reported. A program's own SIGTRAP handler doesn't break the `int3` fallback. A small JIT (memory made executable, then jumped to) is reported, or blocked in `deny` mode. `/proc/self/exe` gives the original path under `bincfi run`. The CLI app suite passes with `follow` (bash, git, perl and ssh all start child programs). |
+| **M5** (done) | **Special syscall handling** (`execve`/`execveat`, `mmap`/`mprotect` with execute permission, `munmap`, `/proc/self/exe`; `rt_sigaction` dropped, see the M5 section) | With `BINCFI_FOLLOW_EXEC=follow` (the default), children started by a protected process through `execve`, `system`, `popen`, `posix_spawn`, `vfork`+`exec` or `#!` scripts run protected. Static targets run their store copy; setuid targets and static ones without a copy follow the mode. A small JIT (memory made executable, then jumped to) is reported, or blocked in `deny` mode. `/proc/self/exe` gives the original path under `bincfi run`. The CLI app suite passes with `follow` (bash, git, perl and ssh all start child programs). |
 | **M6** | **`bincfid` and `wait` mode** | Starting from an empty store, `BINCFI_UNINSTRUMENTED=wait bincfi run lynx …` instruments everything on demand (including NSS modules loaded with `dlopen`) and passes. With the service stopped, it falls back to `warn` with a clear message. Killing the service mid-rewrite is detected by the heartbeat timeout. Concurrent requests for the same library are done once. Requests from another uid, a tampered store file, a build-id mismatch and a setuid program are all rejected. Exec'd children (M5) also get instrumented on demand. |
-| **M7** | Hardening and evaluation | **The full app suite passes, including gimp, lyx, evince and gedit.** `.eh_frame` generated for translated code, so `pthread_cancel` and unwinding from signal handlers work. Benchmarks: sqlite speedtest1, Lua, Python, nginx with `wrk`. Report of the AIR metric, ROP-gadget reduction, overhead and size. |
+| **M7** | Hardening and evaluation | **binCFI's own memory is protected from the process (self-protection, see the M7 section): every attack in `tests/security/test_tamper.py` ends in a tamper report or a violation.** **The full app suite passes, including gimp, lyx, evince and gedit.** `.eh_frame` generated for translated code, so `pthread_cancel` and unwinding from signal handlers work. Benchmarks: sqlite speedtest1, Lua, Python, nginx with `wrk`. Report of the AIR metric, ROP-gadget reduction, overhead and size. |
 | **P2** | *(deferred)* C++ performance | To be planned after M7. |
 
 ## Execution plan
@@ -311,21 +312,25 @@ This covers signal handlers, `sa_restorer`, vDSO returns (including `time`/`gett
 6. (Done 2026-12-19) Direct execution: store copies of executables carry the binCFI loader as `PT_INTERP` like `bincfi rewrite` output, `bincfi rewrite --prewarm`, the store-coverage note, and both launches in the tests (see "Running a program protected").
 5. (Done 2026-12-19) libstdc++ verified. Static: against `.eh_frame` FDE ranges and `.dynsym` sizes (no symbols are published for this build), 0 instruction-boundary differences and 0 missed return addresses over 97.3% of `.text` (the rest is padding and crtstuff); 0 `int3` fallbacks in the overlay; 2 of 3,445 indirect-branch sites unlabelled (crtstuff's tail calls through a GOT slot, outside any FDE). Dynamic: `scripts/libstdcxx_check.py` runs GCC 13.3.0's libstdc++ test suite with our own runner, each test as the original and as a whole process (test program, libstdc++, libm, libgcc_s, libc, ld.so all rewritten, `deny` mode), and compares the results; 5,185 pass in both, every test that fails in both fails in the original for an explained reason, and 3 differ only because `std::stacktrace`'s libbacktrace reads `/proc/self/exe`, which names the loader under `bincfi run` (M5). Two analysis fixes came out of it: FDEs with `DW_CFA_GNU_args_size` (pyelftools cannot decode them; the opcode is dropped first), and the jump-table walk no longer follows direct jumps backward into an entry that callers also reach (a tail caller's check was taken as the bound of `std::format`'s `_M_visit` switch).
 
-### M5: Special syscall handling (`src/bincfi/rewrite/syscalls.py`, `runtime/sys/*.c`)
-Comes after M4 because its hooks sit at the `syscall` instructions inside the instrumented libc, and redirecting an exec needs the instrumented ld.so and the store (M3).
-1. **Mechanism:** the rewriter wraps `syscall` instructions in every instrumented module.
-   - Sites where `%eax` is a constant outside the special set stay untouched, so there's no cost.
-   - Sites with a special number, or with a number only known at run time (libc's `syscall()`), call a dispatcher written in freestanding C. Every module reaches it through ld.so's runtime (the GTT slot).
-2. **`execve` / `execveat`:** `BINCFI_FOLLOW_EXEC=follow|warn|off` (default `warn`).
-   - `follow`: if the target is a dynamically linked original ELF file, run `<store>/ld.so --argv0 <argv0> <path> <args>` instead (glibc 2.33+ supports `--argv0`).
-   - `#!` scripts: follow the interpreter.
-   - Static binaries and setuid/setgid/capability targets aren't redirected (running them through ld.so would drop their privileges); they're reported instead.
-   - Must be safe in a `vfork` child (no heap, nothing written into the parent's stack frames).
-3. **`rt_sigaction`:** if the program installs its own SIGTRAP handler, keep our `int3`-fallback handler in front of it and pass on traps that aren't ours. Queries still return the program's own handler.
-4. **`mmap` / `mprotect` / `pkey_mprotect` with execute permission** (outside ld.so's own loading): report the new executable region (`quiet`/`warn`/`deny`, as for modules) and mark it in the GTT as untranslated. **`munmap` / `mremap`** of a module's address range keeps the GTT consistent.
-5. **`readlink(at)` of `/proc/self/exe`** under `bincfi run` returns the original program's path. ld.so's start-up also fixes `AT_EXECFN`.
-6. **Documented as out of scope:** forged `rt_sigreturn` frames (SROP), `io_uring`, `ptrace`.
-7. Tests (`tests/syscalls/`): a bash script running coreutils; `system`, `popen`, `posix_spawn`, `vfork`; `#!` scripts; static and setuid targets; a program with its own SIGTRAP handler; a small JIT; `/proc/self/exe`.
+### M5: Special system calls (done 2026-12-19; `rewrite/ldso.py`, `runtime/ldso/rt.c` rt_syscall)
+The complete list of handled system calls, what each does in every mode, what is not handled and the open items: [syscalls.md](syscalls.md).
+
+1. **Mechanism.** In every rewritten module, `syscall` instructions whose number is in the M5 set, or is not a constant, call the module's `__bincfi_syscall` stub (`runtime/lookup.s`) instead. The set: execve, execveat, readlink, readlinkat, openat, open, mmap, mprotect, pkey_mprotect, munmap. The number comes from a `mov $n` or `xor` to `%eax` in the same straight-line run (`ldso.syscall_numbers`); every other site is copied unchanged and costs nothing (libc: 565 sites, about 50 hooked, most of them futex and `syscall()` sites with a number the matcher cannot see). The stub jumps to the loader's handler, whose address is in **link-page slot 32**; with a null slot (not loaded by the binCFI loader) it makes the system call as before. In ld.so, whose loading calls have their own hooks, only execve is added. The header format became 4 (store directory `f4`): copies from earlier versions are not recognised and must be rewritten (`bincfi prewarm`).
+2. **Exec following**, `BINCFI_FOLLOW_EXEC=follow|warn|off`, **default `follow`** (user 2026-12-19: everything a protected process runs is protected). Before `execve`, rt_syscall opens the target and classifies it:
+   - a dynamically linked program that uses the system ld.so (original or rewritten): `execve(<loader> --argv0 ARGV0 PATH ARGS)`, the same launch as `bincfi run`, so the store copy is swapped in or the mode applies; `$ORIGIN` stays right. `<loader>` is the running loader's path: the program's `PT_INTERP`, or `/proc/self/exe` when ld.so is the program;
+   - a `#!` script: the same for its interpreter (one level; `#!/usr/bin/env X` works because env itself is followed);
+   - the system ld.so run as a program (as `ldd` does): this loader instead;
+   - a static program: its store copy, if any;
+   - set-id programs, programs with file capabilities, static programs without a store copy, and `execveat` on a descriptor: not redirected (the loader would drop privileges, or cannot reopen the file); by the mode: `warn` runs the original with a warning, `quiet` silently, `deny` makes the exec fail with `EACCES` (the parent continues);
+   - anything else (another interpreter, binCFI files): unchanged.
+   - Safe in `vfork` and `posix_spawn` children, which share the parent's memory: no state is written and the new argument vector is on the stack (glibc gives a spawn child `argc` pointers and 32 KiB of stack beyond its needs; an `mmap`ed block would leak a page in the parent at every exec). If the redirected exec fails, the original one is made.
+   - The child inherits the environment, so `BINCFI_STORE` and the modes carry over; a child started with an empty environment uses the default store.
+3. **`/proc/self/exe`** when ld.so runs as the program (`bincfi run`, followed children): the first module ld.so opens is the program, and its path as the kernel names it (`/proc/self/fd/N`, read before a store copy is swapped in) is kept. `readlink(at)` of `/proc/self/exe`, `/proc/thread-self/exe` or `/proc/<pid>/exe` returns it, `open(at)` opens it, and `execve` of it runs it (programs that re-execute themselves). `AT_EXECFN` is not changed.
+4. **Executable memory** (user 2026-12-19: in M5): `mmap`/`mprotect`/`pkey_mprotect` with `PROT_EXEC` outside the modules (JIT code, libffi closures such as python ctypes callbacks) registers the range in the GTT as `K_ANON`, treated like an uninstrumented module: transfers into it are let through, and the first one is reported (`warn`); `deny` refuses the call with `EACCES`, so `deny` breaks JITs and ctypes callbacks. A module's own pages are left alone; `munmap` removes `K_ANON` ranges. Before M5 a call into such memory was a CFI violation.
+   - Since any thread can now change the GTT (before M5 only ld.so did, under its load lock), updates take a lock in the state area's last page, which stays writable while the rest is read-only. The lock word holds the owner's tid: a child forked while another thread held it finds the owner is not one of its threads (`tgkill` → `ESRCH`), takes the lock over and repairs the table (sorted, overlaps dropped; an entry being added can be lost, which makes calls into it violations, not escapes). Readers stay lock-free on the sequence count, and a reader spinning on an odd count takes over the same way. `munmap` of executable memory unmaps and removes the entry under the lock, so another thread's `mmap` reusing the range registers after the removal.
+5. **Dropped:** the `rt_sigaction` item. binCFI installs no SIGTRAP handler (the overlay's `int3` fallbacks are 0 and just trap), so a program's own handler conflicts with nothing.
+6. **Out of scope** (documented): forged `rt_sigreturn` frames (SROP), `io_uring`, `ptrace`, `mremap` of executable memory, raw `syscall` instructions in code binCFI did not rewrite (JIT code).
+7. Tests: `tests/syscalls/` (system, popen, posix_spawn, vfork, execvp; argv0; `#!` and `env` scripts; follow off/warn; static with and without a store copy; setuid; `/proc/self/exe` by readlink, open and re-exec; a JIT in warn and deny, from 8 threads, and with forks during the updates; `ld.so.cfi STATIC`; a directly started parent); the app suite's `children` scenario (pipelines, a script, perl `system`, python `subprocess`, `env`; each chain checks it has the store mapped, so an escaped child changes the output).
 
 ### M6: `bincfid` and `wait` mode
 1. `src/bincfi/daemon/`, one module per component of the design above:
@@ -353,7 +358,49 @@ Comes after M4 because its hooks sit at the `syscall` instructions inside the in
 5. Upgrades (component 13): re-prewarm the libraries an upgrade replaced (the loader itself is refreshed by the apt hook, done 2026-12-19).
 
 ### M7: Hardening and evaluation
-`.eh_frame` for translated code, made by remapping the original FDEs through the instruction map. Benchmarks and security metrics via `scripts/eval_*.py`, with results in `docs/eval.md`. ROPgadget goes in an **optional `eval` group** (`uv run --group eval scripts/eval_rop.py`), to compare with the paper's §7.3.2 figure of about 93% of gadgets eliminated. The tool itself never imports it.
+1. **Self-protection** (from the M5 review, 2026-12-19; deferred to M7 by the user because it is independent of M5). The current gaps are listed in docs/syscalls.md §9.
+   - **Threat model.** The attacker has a memory-write primitive and makes CFI-compliant transfers with chosen arguments. Exported functions (`mprotect`, `madvise`, `open`, `syscall`) are in every CALL table, and call-preceded gadget chains reach them (Göktaş et al., "Out of Control", 2014, against BinCFI). Such an attacker must not be able to change what binCFI's checks rely on. The guarantee is for **deny mode**: in warn mode, uninstrumented modules and executable memory are let-through zones.
+   - **What the guards rest on.** A CFI-restricted attacker cannot reach a raw `syscall` with a `%rax` of their choosing. Every unhooked site runs its own `mov $n` (the number matcher stops at every landing site), and every site with an unknown number is hooked. The vDSO and `io_uring` break this today; items 4 and 7 close them.
+   - **Scope:**
+     1. **Protected set P**, kept in the read-only state:
+        - the state area, including the lock page;
+        - per rewritten module: the original-text pages (the overlay), the link page, and the binCFI segment (header, translated code, MTTs, lookup routines).
+        - Armed when ld.so closes the module's fd (loading is then finished, so its own `MAP_FIXED` mappings and hole `mprotect`s stay legal); modules the kernel mapped are armed at start-up.
+     2. **The guard** (range against the GTT plus the state area), on every hooked path:
+        - `mprotect`/`pkey_mprotect` overlapping P;
+        - `mmap(MAP_FIXED)` over P;
+        - `munmap` of P (ld.so may still unmap a module at `dlclose`);
+        - `mremap` from or to P;
+        - `madvise` on P outside a harmless allowlist (WILLNEED, DONTDUMP, DODUMP, HUGEPAGE…);
+        - `process_madvise` on self;
+        - `shmat` over P.
+     3. **More hooked numbers:**
+        - in every module: `mremap` 25, `madvise` 28, `shmat` 30, `openat2` 437, `process_madvise` 440, `io_uring_setup` 425, `seccomp` 317, `prctl` 157;
+        - in ld.so: `mprotect`, `pkey_mprotect`, `mremap`, `madvise` and unknown-number sites, with a guard-only handler (no executable-memory registration, so ld.so making the stack executable never registers it).
+     4. **vDSO:** transfers are accepted only to its exported entry points, read from its `.dynsym` at start-up. The vDSO has raw `syscall` instructions.
+     5. **`/proc/<pid>/mem` opened for writing** is refused by a check after the open:
+        - `fstat`'s `st_dev` must be procfs's, and `readlink /proc/self/fd/N` must match `/proc/<n>/mem` or `/proc/<n>/task/<n>/mem`;
+        - this covers `open`/`openat`/`openat2`, dirfd-relative opens and symlinks, with no race on the path string.
+     6. **seccomp:** a filter can fake the result of binCFI's own `mprotect`, so installing one first **freezes the GTT**. After that, new modules go by the mode, modules are never unmapped, and executable memory is refused (fail-closed).
+     7. **io_uring:** `io_uring_setup` is refused in deny mode (`EPERM`). Its operations run outside every hook.
+     8. **Tamper response:** a report ("binCFI: tamper: …") and an abort, like a violation (decision D2).
+     9. **Rewrite time:** modules with `DT_TEXTREL` are refused, or allowed only before arming.
+   - **Residual risks, documented:**
+     - SROP (`__restore_rt` is a valid target; it needs tracking of signal delivery);
+     - the lookup routines' stack slot between check and jump (register-only final transfer, Phase 2 lookup redesign);
+     - `rt_dispatch`'s stack copy of the GTT entry (it could be rewritten in assembly, registers only);
+     - the state area writable for every thread during an update (could be closed by writing through `/proc/self/mem`, or with PKU);
+     - ptrace from a child after `PR_SET_PTRACER`;
+     - the store writable by the user's uid (M6 design: uid separation).
+   - **Open decisions:**
+     - D1, when (now M7);
+     - D2, tamper response: abort in every mode (recommended) or `EACCES`;
+     - D3, executable memory: a separate `BINCFI_EXEC_MEMORY=refuse|allow`, default refuse in every mode (recommended; python ctypes and gjs would need `allow`), or keep M5's "warn registers it".
+   - **Verification:**
+     - `tests/security/test_tamper.py`: a rewritten program makes each attack as a ret-to-libc chain would, including `syscall(SYS_mprotect, …)` through an unknown-number site and an icall to a vDSO `syscall` address. Each must end in a tamper report or a violation.
+     - Each attack is first shown to succeed against the M5 loader (docs/cases.md).
+     - No false refusals in the full suite, the app suite, coreutils or libstdc++.
+2. `.eh_frame` for translated code, made by remapping the original FDEs through the instruction map. Benchmarks and security metrics via `scripts/eval_*.py`, with results in `docs/eval.md`. ROPgadget goes in an **optional `eval` group** (`uv run --group eval scripts/eval_rop.py`), to compare with the paper's §7.3.2 figure of about 93% of gadgets eliminated. The tool itself never imports it.
 
 ## Functionality app suite (`tests/apps/`)
 
@@ -382,7 +429,7 @@ Schedule:
 - M2: CLI apps, with only the executable rewritten.
 - M3: the same, plus ld.so.
 - M4: the CLI suite with everything rewritten, in `deny` mode.
-- M5: the same with `BINCFI_FOLLOW_EXEC=follow`, so child programs are protected too.
+- M5: the same with exec following (the default), so child programs are protected too; the `children` scenario checks it.
 - M6: the CLI suite from an empty store in `wait` mode.
 - M7: the GUI and C++-heavy apps.
 
@@ -391,7 +438,7 @@ Schedule:
 binCFI/
   pyproject.toml  CLAUDE.md  PROGRESS.md  docs/design.md
   src/bincfi/{cli.py, store.py, deploy.py, elf/, disasm/, analysis/, rewrite/, daemon/ (M6)}
-  src/bincfi/runtime/{lookup.s, ldso/{rt.c, rt.s, waitc.c (M6)}, sys/ (M5)}
+  src/bincfi/runtime/{lookup.s, ldso/{rt.c, rt.s, waitc.c (M6)}}
   tests/{unit/, corpus/, e2e/, security/, modcheck/, syscalls/, wait/, apps/ (test_apps.py, README.md)}
   scripts/
 ```

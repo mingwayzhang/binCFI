@@ -186,6 +186,36 @@ Use `deny` when you want a guarantee that the whole process is protected. Use `w
 
 Loader messages go to stderr. To send them to a file instead, set `BINCFI_LOG=/path/to/file`; each line is tagged with the process id.
 
+### Programs it starts, and code it generates
+
+**Child programs run protected too.** When a protected program starts another one (`system`, `popen`, `posix_spawn`, a shell running commands, a `#!` script), the loader runs the child through itself, just as `bincfi run` would. So the child's own store copy and libraries are used. The child sees its normal `argv[0]`, and `/proc/self/exe` names the child program. The environment, including the `BINCFI_*` settings, is passed on.
+
+This means the store must also hold the programs your program runs. A shell script needs its commands there; prewarm them with the script's interpreter:
+
+```bash
+bincfi prewarm /usr/bin/bash /usr/bin/sort /usr/bin/grep /usr/bin/sed
+```
+
+In `deny` mode, a child that isn't in the store stops with "denied: not instrumented", exactly as a missing library would.
+
+Some children can't be protected:
+
+- set-id programs and programs with file capabilities: running them through the loader would drop their privileges;
+- static programs with no store copy;
+- programs started with `execveat` on a file descriptor.
+
+For these, the mode decides: `warn` runs the original with a warning, `quiet` runs it silently, and `deny` makes the exec fail with "Permission denied" while the parent keeps running.
+
+`BINCFI_FOLLOW_EXEC` changes this behaviour:
+
+| Value | Effect |
+|---|---|
+| `follow` (default) | Children run protected, as above. |
+| `warn` | Children run as originals, with a warning each. |
+| `off` | Children run as originals, silently. |
+
+**Code a program generates at run time** includes JIT compilers and libffi closures, which python `ctypes` callbacks use. binCFI can't check such code. In `warn` mode it runs, with one warning per process: `binCFI: WARNING: executable memory outside any module, CFI not enforced in it`. In `deny` mode, making memory executable fails with "Permission denied". So `deny` mode breaks JITs and ctypes callbacks.
+
 ## 6. What a CFI violation looks like
 
 This small program has a function pointer that an attacker can corrupt (simulated here by an offset given on the command line). `secret` is only ever called directly, so it isn't a legitimate target of an indirect call:
@@ -263,12 +293,17 @@ An override applies to the store copy of the original you name. The store copy i
 - **Library upgrades:** an upgraded library has a new build-id, so its old copy is never used for it. The new version is simply missing from the store, so under `warn` it loads unprotected with a warning. Run `bincfi prewarm` again for your programs after an upgrade.
 - **Pinned copies:** a copy written with `rewrite -o` keeps the program's code from when it was made. Rewrite it again after the program is upgraded.
 - **Permissions:** the loader ignores store files that aren't regular files owned by you (or root), or that are writable by others.
+- **New binCFI versions** sometimes change the format of rewritten files. The loader then ignores the old copies, and modules show up as not instrumented. After updating binCFI, run `sudo bincfi install-loader --if-stale` (it reinstalls the loader when the format changed) and `bincfi prewarm` your programs again.
 
 ## 9. Limitations (current version)
 
-- **Child programs run unprotected.** A protected program that starts another program (`system`, `popen`, a shell running commands) starts the original. Following `exec` is planned (milestone M5).
-- **`/proc/self/exe` under `bincfi run`** names the loader, not the program, so programs that re-read themselves through it may misbehave. Running a `rewrite -o` copy directly doesn't have this problem.
-- **Static programs** have no loader. `bincfi run` executes their store copy, and a `rewrite -o` copy of one runs on its own.
+The system calls binCFI intercepts, and those it leaves alone, are listed in [syscalls.md](syscalls.md).
+
+- **Children that can't be protected** (set-id, static without a store copy, `execveat` on a descriptor) follow the mode; see section 5. binCFI protects the process itself; protecting what it starts is best effort ([syscalls.md](syscalls.md) §8).
+- **binCFI's own memory isn't yet protected from the program it guards.** An exploit that can already make policy-compliant calls with chosen arguments (`madvise`, `mprotect`, writes through `/proc/self/mem`) can turn the checks off. The fix is planned for M7 ([syscalls.md](syscalls.md) §9).
+- **Generated code** (JITs, ctypes callbacks) isn't checked, and `deny` mode refuses it.
+- **Static programs** have no loader. Their store copy runs on its own, whether started by `bincfi run`, by a protected parent or as a `rewrite -o` copy.
+- **Under `bincfi run`,** the auxiliary-vector entry `AT_EXECFN` names the loader. `/proc/self/exe` names the program.
 - **setuid/setgid programs:** `rewrite` never copies the set-id bits; an administrator grants them if wanted. A set-id copy runs with the loader ignoring your environment and store, so its libraries load unprotected, with a warning each.
 - **Very large libraries** such as libLLVM are currently too slow and memory-hungry to rewrite.
 - **Not supported:** 32-bit programs; modules built with kernel-style `-fsanitize=kcfi` (refused); Intel CET shadow stacks (turned off in rewritten copies).
@@ -290,6 +325,7 @@ An override applies to the store copy of the original you name. The store copy i
 
 | Environment variable | Effect |
 |---|---|
-| `BINCFI_UNINSTRUMENTED=warn\|quiet\|deny\|wait` | What the loader does with an unprotected module or a stale loader. |
+| `BINCFI_UNINSTRUMENTED=warn\|quiet\|deny\|wait` | What the loader does with an unprotected module, an unprotectable child, generated code, or a stale loader. |
+| `BINCFI_FOLLOW_EXEC=follow\|warn\|off` | Whether children of a protected program run protected (default `follow`). |
 | `BINCFI_LOG=FILE` | Write the loader's messages to a file instead of stderr. |
 | `BINCFI_STORE=DIR` | Use another store. |
