@@ -1,15 +1,3 @@
-binCFI is distributed under the BSD 2-Clause License below, except the runtime
-files in src/bincfi/runtime/ (lookup.s, ldso/rt.c, ldso/rt.s), which binCFI
-embeds into every binary it rewrites. Those are under the Zero-Clause BSD
-license (0BSD, see src/bincfi/runtime/LICENSE), so rewritten binaries carry no
-notice obligation from binCFI.
-
-Files that binCFI produces (rewritten binaries, store copies) are derived from
-their inputs and keep their inputs' licenses: a rewritten GPL program is still
-GPL, a rewritten glibc is still LGPL. binCFI's license adds nothing to them.
-
--------------------------------------------------------------------------------
-
 BSD 2-Clause License
 
 Copyright (c) 2026 Mingwei Zhang
