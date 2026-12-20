@@ -95,6 +95,7 @@ _Last updated: 2026-12-20 (CI on GitHub Actions; M5 committed; self-protection p
   - `ci.yml`, every push to main and every PR: `lint` (`uv sync --locked`, ruff with pyflakes + E4/E7/E9, SPDX lines with 0BSD for the three embedded runtime files); `test` (corpus built, libc6-dbg, coreutils debug files from debuginfod cached by package version, `sudo bincfi install-loader`, then `uv run pytest -ra`); `apps` (`--apps`, with the packages the scenarios use).
   - `extended.yml`, Sundays and on demand: `scripts/coreutils_check.py` and `scripts/libstdcxx_check.py --launch both` (tarballs cached), logs uploaded on failure.
   - Actions pinned to commit SHAs, kept current by Dependabot (monthly); ruff 0.17 in the dev group with `[tool.ruff]` in pyproject.toml; CI badge in the README.
+  - First runs (runner: AMD EPYC 7763, 4 vCPU, kernel 7.0 azure): `lint` 5 s; `test` ~12 min (pytest 4–6 min, 1415 passed; nothing failed on the other kernel/CPU), of which 5–7 min was debuginfod.ubuntu.com failing 15–23 of 105 downloads (503s, resets, TLS timeouts); `apps` spent 30+ min rewriting the suite's 560 modules (71 MB of code) with 2 workers. Fixes: download retries and a cache saved only when complete; `BINCFI_PREWARM_JOBS=4` for the app suite and a 90 min limit; apt `--no-upgrade --no-install-recommends` (one runner's mirror took 17 min for 72 MB).
 
 ## In Progress
 

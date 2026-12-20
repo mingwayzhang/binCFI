@@ -19,6 +19,7 @@ concurrency:
 
 env:
   DEBIAN_FRONTEND: noninteractive
+  APT_OPTS: --no-install-recommends --no-upgrade -o Acquire::Retries=3
 
 jobs:
   coreutils:
@@ -28,8 +29,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: System packages
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q gcc make perl binutils
+          sudo apt-get update -q -o Acquire::Retries=3
+          sudo apt-get install -y -q $APT_OPTS gcc make perl binutils
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.12"
@@ -64,8 +65,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: System packages
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q g++ make binutils locales
+          sudo apt-get update -q -o Acquire::Retries=3
+          sudo apt-get install -y -q $APT_OPTS g++ make binutils locales
           g++ -dumpfullversion
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:

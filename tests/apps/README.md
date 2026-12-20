@@ -12,7 +12,8 @@ uv run pytest --apps tests/apps      # opt-in: the first run after a code change
 ```
 
 The rewritten loader and store are kept in `~/.cache/bincfi/test-apps/<hash of src/bincfi>/`
-and reused until the tool changes. The store is filled with `bincfi prewarm` from the
+and reused until the tool changes. `BINCFI_PREWARM_JOBS=N` sets how many modules are
+rewritten at once (default: half the cores, at most 8; CI uses 4 on its 4-core runners). The store is filled with `bincfi prewarm` from the
 programs in `conftest.py` (`APPS`), the default manifest (NSS modules, libgcc_s) and the
 built-in manifests `perl`, `python3`, `binutils` and `gconv` (iconv: gdb, preconv). Store
 copies of executables name `/tmp/bc<uid>-<hash>/ld` as their interpreter, a symlink to the

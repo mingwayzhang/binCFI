@@ -18,6 +18,8 @@ concurrency:
 
 env:
   DEBIAN_FRONTEND: noninteractive
+  # Mirrors are sometimes slow (17 min for 72 MB once): fetch only what is missing.
+  APT_OPTS: --no-install-recommends --no-upgrade -o Acquire::Retries=3
 
 jobs:
   lint:
@@ -58,8 +60,8 @@ jobs:
       - name: System packages
         # libc6-dbg must match libc6 exactly and may upgrade it: install before the loader.
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q gcc g++ clang binutils make libc6-dev libc6-dbg
+          sudo apt-get update -q -o Acquire::Retries=3
+          sudo apt-get install -y -q $APT_OPTS gcc g++ clang binutils make libc6-dev libc6-dbg
           dpkg-query -W -f='${Package} ${Version}\n' libc6 libc6-dbg coreutils binutils gcc clang
           uname -r
           grep -m1 'model name' /proc/cpuinfo
@@ -72,20 +74,40 @@ jobs:
       - name: coreutils version
         id: coreutils
         run: echo "version=$(dpkg-query -W -f='${Version}' coreutils)" >> "$GITHUB_OUTPUT"
-      - name: Cache coreutils debug files
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore coreutils debug files
+        id: debuginfo
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/bincfi/debuginfo
-          key: debuginfo-coreutils-${{ steps.coreutils.outputs.version }}
+          key: debuginfo-coreutils-${{ steps.coreutils.outputs.version }}-complete
+          restore-keys: debuginfo-coreutils-${{ steps.coreutils.outputs.version }}
       - name: Fetch coreutils debug files (debuginfod.ubuntu.com)
-        # Not fatal: if the server is down, the coreutils ground-truth tests skip (see -ra).
+        id: fetch
+        if: steps.debuginfo.outputs.cache-hit != 'true'
+        # The server is unreliable from GitHub's runners (503s, resets, TLS timeouts): later
+        # passes retry what is missing (the script skips files it has). Not fatal: files still
+        # missing make their ground-truth tests skip (see -ra). Only a complete set is cached.
+        timeout-minutes: 20
+        continue-on-error: true
         run: |
-          if uv run scripts/fetch_debuginfo.py $(dpkg -L coreutils | grep /usr/bin/) > fetch.log; then
-            echo "debug files: $(cut -d' ' -f1 fetch.log | sort | uniq -c | xargs)"
-          else
-            grep '^fail' fetch.log || true
-            echo "::warning::some coreutils debug files could not be fetched; their ground-truth tests will skip"
-          fi
+          for pass in 1 2 3 4 5; do
+            ok=0
+            uv run scripts/fetch_debuginfo.py $(dpkg -L coreutils | grep /usr/bin/) > fetch.log || ok=$?
+            echo "pass $pass: $(cut -d' ' -f1 fetch.log | sort | uniq -c | xargs)"
+            if [ "$ok" = 0 ]; then
+              echo "complete=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            [ "$pass" = 5 ] || sleep $((pass * 20))
+          done
+          grep '^fail' fetch.log || true
+          echo "::warning::some coreutils debug files could not be fetched; their ground-truth tests will skip"
+      - name: Save coreutils debug files (complete set only)
+        if: steps.fetch.outputs.complete == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/bincfi/debuginfo
+          key: ${{ steps.debuginfo.outputs.cache-primary-key }}
       - name: Install the binCFI loader (/lib64/ld-bincfi64.so.2)
         run: |
           sudo .venv/bin/bincfi install-loader
@@ -96,15 +118,16 @@ jobs:
   apps:
     # The opt-in app suite: real programs, every module rewritten, deny mode.
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # Rewriting ~560 modules before the first scenario dominates the run.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: System packages (the programs tests/apps runs)
         # Not lynx, tshark or sqlite3: in APPS but without a scenario, they would only add
         # rewrite time.
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q gcc g++ binutils vim git curl openssl openssh-client \
+          sudo apt-get update -q -o Acquire::Retries=3
+          sudo apt-get install -y -q $APT_OPTS gcc g++ binutils vim git curl openssl openssh-client \
             poppler-utils gdb apt groff-base icu-devtools gdisk
           uname -r
           grep -m1 'model name' /proc/cpuinfo
@@ -113,4 +136,6 @@ jobs:
           python-version: "3.12"
       - run: uv sync --locked
       - name: App suite
+        env:
+          BINCFI_PREWARM_JOBS: 4 # all 4 cores; 4 x 1.5 GB fits in 16 GB
         run: uv run pytest --apps tests/apps -ra --durations=10

@@ -153,7 +153,10 @@ def app_runtime() -> AppRuntime:
     manifest = deploy.default_manifest()
     for name in MANIFESTS:
         manifest += deploy.read_manifest(name)
-    entries = deploy.prewarm(programs, store, manifest=manifest, loader=short_loader(loader))
+    # BINCFI_PREWARM_JOBS overrides deploy.default_jobs() (half the cores): CI runners have
+    # 4 cores and memory for more than 2 rewrites at once.
+    jobs = int(os.environ["BINCFI_PREWARM_JOBS"]) if os.environ.get("BINCFI_PREWARM_JOBS") else None
+    entries = deploy.prewarm(programs, store, manifest=manifest, loader=short_loader(loader), jobs=jobs)
     failed = [f"{e.path or e.name}: {e.status} {e.error}" for e in entries if not e.ok]
     assert not failed, "prewarm failed:\n" + "\n".join(failed)
     originals = [e.path for e in entries]
