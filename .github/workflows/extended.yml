@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: BSD-2-Clause
-# Long checks, weekly and on demand: all 34 app-suite scenarios (CI runs 15), and GNU
+# Long checks, weekly and on demand: all 35 app-suite scenarios (CI runs 15), and GNU
 # coreutils' and libstdc++'s own test suites, each test run as the original and as a whole
 # process under binCFI (both scripts exit 1 on any unexpected difference; a failure on both
 # sides is not one).
@@ -31,10 +31,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: System packages (the programs tests/apps runs)
-        # Not lynx, tshark or sqlite3: no scenario yet.
+        # Not tshark or sqlite3: no scenario yet.
         run: |
           sudo apt-get update -q -o Acquire::Retries=3
-          sudo apt-get install -y -q $APT_OPTS gcc g++ binutils vim git curl openssl openssh-client \
+          sudo apt-get install -y -q $APT_OPTS gcc g++ binutils vim git curl lynx openssl openssh-client \
             poppler-utils gdb apt groff-base icu-devtools gdisk
       - name: Remove lldb's Python bindings (runner image only)
         # The python3 manifest takes every .so under dist-packages; on the runner image that

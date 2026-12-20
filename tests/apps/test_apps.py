@@ -278,6 +278,23 @@ SGDISK_CREATE = ["-o", "-U", "11111111-2222-3333-4444-555555555555",
                  "-n", "1:2048:+1M", "-u", "1:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "-t", "1:8300", "-c", "1:binCFI",
                  "-n", "2:0:+512K", "-u", "2:aaaaaaaa-bbbb-cccc-dddd-ffffffffffff", "-t", "2:ef00", "disk.img"]
 
+LYNX_PAGE = """<!DOCTYPE html>
+<html><head><title>binCFI &amp; lynx</title><meta charset="utf-8"><base href="http://example.invalid/docs/"></head>
+<body>
+<h1>Control-flow integrity</h1>
+<h2>Entities &mdash; &copy; &lt;tag&gt; caf&eacute; &#x263A;</h2>
+<p>A <em>paragraph</em> with <strong>bold</strong> text, a <a href="page.txt">relative link</a>
+and an <a href="http://example.invalid/x?a=1&amp;b=2">absolute one</a>.</p>
+<ul><li>one</li><li>two<ol><li>nested a</li><li>nested b</li></ol></li></ul>
+<table border="1"><tr><th>name</th><th>calls</th></tr>
+<tr><td>libc</td><td>13974</td></tr><tr><td>libstdc++</td><td>20046</td></tr></table>
+<pre>  preformatted
+    text</pre>
+<form action="/s"><input type="text" name="q" value="query"><input type="submit" value="Go"></form>
+<dl><dt>term</dt><dd>definition</dd></dl>
+</body></html>
+""".encode()
+
 TEXT = b"".join(f"{i:04d} the quick brown fox jumps over the lazy dog\n".encode() for i in range(300))
 
 GIT_ENV = {
@@ -374,6 +391,13 @@ def scenarios(keys: dict[str, bytes], http_url: str, made: dict[str, bytes]) -> 
             ["-s", f"{http_url}/index.html"],
             ["-s", "-o", "/dev/null", "-w", "%{http_code}\n", f"{http_url}/missing"],
         ], outputs=["page.txt"]),
+        # <base href> keeps the references list the same in every scratch directory. Pages
+        # fetched over HTTP make lynx run mailcap tests through sh (dash), followed protected.
+        Scenario("lynx", "/usr/bin/lynx", [
+            ["-dump", "-width=80", "page.html"],
+            ["-source", "page.html"],
+            ["-dump", "-width=60", f"{http_url}/index.html"],
+        ], files={"page.html": LYNX_PAGE}),
         Scenario("openssl", "/usr/bin/openssl", [
             ["dgst", "-sha256", "data.txt"],
             ["dgst", "-sha512", "data.txt"],

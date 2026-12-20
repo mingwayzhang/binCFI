@@ -30,7 +30,7 @@ tests/analysis/  ground-truth tests (corpus .gt builds, libc6-dbg, debuginfod sy
 tests/security/  hijack tests: corrupted pointers must end in a CFI violation (within and across modules)
 tests/modcheck/  the instrumented loader: dlopen/dlclose, warn/quiet/deny, store checks, wrong loader, PT_INTERP
 tests/syscalls/  M5: exec following (system/popen/posix_spawn/vfork/execvp, scripts, static, setuid), /proc/self/exe, executable memory
-tests/apps/      the functionality app suite (opt-in --apps): bash, perl, python3, vim, git, curl, openssl, ssh, poppler, binutils, and C++ programs (gdb, apt, groff, ICU, sgdisk)
+tests/apps/      the functionality app suite (opt-in --apps): bash, perl, python3, vim, git, curl, lynx, openssl, ssh, poppler, binutils, and C++ programs (gdb, apt, groff, ICU, sgdisk)
 scripts/         fetch_debuginfo.py; coreutils_check.py (coreutils `make check` on rewritten programs); libstdcxx_check.py (libstdc++'s test suite, original vs whole-process);
                  analysis studies: target_stats.py (targets per class, CALL/RET table sizes, IFUNC, site labels), fde_truth.py (ground truth from unwind tables),
                  compare_analysis.py (working tree vs a revision), scan_system.py (robustness sweep), endbr_check.py (CALL table vs endbr64)
@@ -56,7 +56,7 @@ docs/cases.md    every exceptional case fixed: transfer type, binary/function, s
 
 ## Common Commands
 
-CI (GitHub Actions, `.github/workflows/`) runs these commands: `ci.yml` on every push to main and every PR (lint; the default suite with the corpus built, libc6-dbg, coreutils debug files and the loader installed; 15 app scenarios selected with `BINCFI_APPS`, 8 of them C++), `extended.yml` weekly and on demand (all 34 app scenarios, `scripts/coreutils_check.py`, `scripts/libstdcxx_check.py --launch both`). Keep the workflows in step when a command, a test prerequisite or an app scenario's package changes.
+CI (GitHub Actions, `.github/workflows/`) runs these commands: `ci.yml` on every push to main and every PR (lint; the default suite with the corpus built, libc6-dbg, coreutils debug files and the loader installed; 15 app scenarios selected with `BINCFI_APPS`, 8 of them C++), `extended.yml` weekly and on demand (all 35 app scenarios, `scripts/coreutils_check.py`, `scripts/libstdcxx_check.py --launch both`). Keep the workflows in step when a command, a test prerequisite or an app scenario's package changes.
 
 ```bash
 uv sync                          # install/refresh the virtualenv (.venv)

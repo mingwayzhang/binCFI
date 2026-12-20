@@ -96,10 +96,11 @@ _Last updated: 2026-12-20 (CI on GitHub Actions; M5 committed; self-protection p
   - `extended.yml`, Sundays and on demand: `scripts/coreutils_check.py` and `scripts/libstdcxx_check.py --launch both` (tarballs cached), logs uploaded on failure.
   - Actions pinned to commit SHAs, kept current by Dependabot (monthly); ruff 0.17 in the dev group with `[tool.ruff]` in pyproject.toml; CI badge in the README.
   - First runs (runner: AMD EPYC 7763, 4 vCPU, kernel 7.0 azure): `lint` 5 s; `test` ~12 min (pytest 4–6 min, 1415 passed; nothing failed on the other kernel/CPU), of which 5–7 min was debuginfod.ubuntu.com failing 15–23 of 105 downloads (503s, resets, TLS timeouts); `apps` died three times while rewriting, before any scenario ran ("runner received a shutdown signal"): the memory monitor showed two rewrite processes at ~7 GB each until the 16 GB runner ran out. Cause: the runner image has lldb's Python bindings, so the `python3` manifest's dist-packages glob brought libLLVM (54.5 MB of code) and libclang-cpp (39.7 MB): 588 modules, 180 MB of code, against 560 and 71 MB here. Fixes: CI runs 15 scenarios (`BINCFI_APPS`; 8 C++; 141 modules, 65 s locally from an empty cache with 4 workers), the full suite weekly with lldb's bindings removed; `BINCFI_PREWARM_JOBS=4`; debuginfod retries and a cache saved only when complete; apt `--no-upgrade --no-install-recommends` (one runner's mirror took 17 min for 72 MB).
+- 2026-12-20: lynx in the app suite (35 scenarios): `-dump` of a local page (entities, lists, a table, a form; `<base href>` keeps the references the same in every scratch directory), `-source`, and `-dump` of a page from the suite's local HTTP server. Over HTTP lynx runs mailcap tests through `sh`, so the scenario lists dash and exec following protects it. New modules for the suite: gnutls, nettle/hogweed, p11-kit, idn2, brotli. Weekly CI installs lynx.
 
 ## In Progress
 
-- (none)
+- M5b (phase 1 of the return plan, approved 2026-12-20): native returns and a software shadow stack. Calls run in the overlay and push the original return address; every return is a native `ret` after a check (shadow stack by default; table and off modes through a debug loader only); CET (phase 2, M5c) deferred. Plan: docs/design.md M5b section (to be written from the approved plan).
 
 ## Next
 
@@ -111,7 +112,7 @@ _Last updated: 2026-12-20 (CI on GitHub Actions; M5 committed; self-protection p
 - After the M5 commit (user): `sudo .venv/bin/bincfi install-loader` (format 4) and prewarm again (old `f3` copies are ignored).
 - C++ overhead (Phase 2 input): returns dominate small-function C++ (map/string 4.3x, throw/catch 4.9x); see the overhead item below for the candidates.
 - After analysis changes, rerun `scripts/libstdcxx_check.py` (~3 min after the first run) besides coreutils: it rewrites 5,500 C++ programs and found the borrowed-bound bug that no other check did.
-- Ask the user to install the rest of the CLI app suite (`sudo apt install lynx openssh-server tshark sqlite3`) and write those scenarios; the GUI apps are M7.
+- Ask the user to install the rest of the CLI app suite (`sudo apt install openssh-server tshark sqlite3`) and write those scenarios; the GUI apps are M7.
 - libLLVM (57 MB of code, loaded by nm/ar through BFD's LLVMgold plugin, and by mesa/llvmpipe) is beyond the Python rewriter's time and memory: est. ~7 min and ~15 GB. Phase 2 (C++ or lazy Capstone detail) or a streaming analysis.
 - Consider switching the `--original-code` default to `keep` now that every module can be rewritten.
 - gdb: rewritten ld.so's `r_brk`/SystemTap probes are in the original code, so gdb does not see library loads under the binCFI loader (M7, with `.bincfi.map`).

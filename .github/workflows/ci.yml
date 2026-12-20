@@ -117,7 +117,7 @@ jobs:
 
   apps:
     # A subset of the app suite (tests/apps), 8 of its 15 scenarios C++: 141 modules to rewrite
-    # instead of 560. All 34 scenarios run weekly (extended.yml).
+    # instead of 560. All 35 scenarios run weekly (extended.yml).
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
