@@ -3,7 +3,7 @@ message: "If you use binCFI, please cite the BinCFI paper."
 title: binCFI
 abstract: >-
   Control-flow integrity for x86-64 ELF binaries by static binary rewriting:
-  a from-scratch reimplementation of BinCFI (USENIX Security 2013).
+  a clean implementation of BinCFI (USENIX Security 2013), written from the paper.
 type: software
 authors:
   - family-names: Zhang

@@ -1,13 +1,10 @@
 # CLAUDE.md
 
-> Claude Code 每个新对话会自动读取本文件。把项目的常驻信息(架构、约定、命令)写在这里,不必每次重复。
-> Claude Code auto-loads this file at the start of every conversation. Put the project's standing context (architecture, conventions, commands) here so it doesn't need repeating.
+> Claude Code loads this file at the start of every conversation. It holds the project's standing context (architecture, conventions, commands) so it doesn't need repeating.
 
-## 项目概览 / Project Overview
+## Project Overview
 
-<!-- 一两段话说明这个项目是做什么的、目标是什么。/ One or two paragraphs: what this project is and its goal. -->
-binCFI:用静态二进制重写为 x86-64 ELF(PIE 与非 PIE)加上控制流完整性(CFI),是 BinCFI(USENIX Security 2013)的现代重写版。
-binCFI adds control-flow integrity to **x86-64 ELF** executables (PIE and non-PIE), all their shared libraries, and `ld.so`, by static binary rewriting. It is a from-scratch reimplementation of BinCFI (USENIX Security 2013), which only supported 32-bit x86.
+binCFI adds control-flow integrity to **x86-64 ELF** executables (PIE and non-PIE), all their shared libraries, and `ld.so`, by static binary rewriting. It implements the Bin-CFI policy of Zhang and Sekar, "Control Flow Integrity for COTS Binaries" (USENIX Security 2013), whose prototype supported only 32-bit x86.
 
 - **Design and milestones (M0–M7):** [docs/design.md](docs/design.md) is the approved plan; read the section relevant to the current milestone, not the whole file.
 - **Hard rules:** original files are never modified (rewritten copies go to a store); no glibc source patches (ld.so changes are binary hooks); 32-bit is out of scope.
@@ -16,17 +13,15 @@ binCFI adds control-flow integrity to **x86-64 ELF** executables (PIE and non-PI
 
 binCFI is a new implementation, written from the published paper and this repository's own design (docs/design.md). It does not follow, port or reuse the 2013 BinCFI code, which is licensed under GPLv2. Do not consult, copy or adapt that code; work from the paper, the ELF/x86-64 specifications and the behaviour of the binaries themselves. binCFI is licensed BSD-2-Clause, with its embedded runtime under 0BSD (LICENSE).
 
-## 技术栈 / Tech Stack
+## Tech Stack
 
-<!-- 语言、框架、主要依赖、运行环境。/ Languages, frameworks, key dependencies, runtime. -->
 - Python 3.12, managed with **uv** (`~/.local/bin/uv`); tests with pytest.
 - Capstone 5 (disassembly), pyelftools (ELF/DWARF reading), GNU binutils 2.42 (`as` assembles the translated code; `ld`, `objdump`, `readelf` in tests). ELF output is our own append-only writer (`elf/writer.py`); LIEF was dropped because it moves original bytes.
 - Runtime pieces injected into binaries: hand-written x86-64 assembly (lookups) and freestanding C (ld.so hooks, no libc).
 - Target system: Ubuntu 24.04 (WSL2), glibc 2.39, kernel 6.x.
 
-## 目录结构 / Project Structure
+## Project Structure
 
-<!-- 主要目录及其职责。/ Key directories and what lives in each. -->
 ```
 src/bincfi/      the tool: cli.py, store.py, deploy.py, elf/ (reader, writer), disasm/, analysis/, rewrite/ (emit, mtt, assemble, overlay, rewriter, ldso), runtime/ (lookup.s; ldso/rt.c + rt.s: the loader's runtime), daemon/ (later)
 tests/unit/      unit tests
@@ -46,9 +41,8 @@ docs/syscalls.md every system call binCFI handles (loader hooks, exec following,
 docs/cases.md    every exceptional case fixed: transfer type, binary/function, shape, symptom, fix, justification, test, commit
 ```
 
-## 代码约定 / Conventions
+## Conventions
 
-<!-- 命名风格、格式、你偏好的模式、绝对不要改动的东西。/ Naming, formatting, preferred patterns, things never to touch. -->
 - binCFI is a clean implementation (see Provenance): never consult, copy or port the 2013 BinCFI code.
 - Every source file starts with an SPDX line (after any shebang): `BSD-2-Clause`, except the runtime embedded into rewritten binaries (`src/bincfi/runtime/`: lookup.s, ldso/rt.c, ldso/rt.s), which is `0BSD`. See LICENSE.
 - Every e2e test checks that original files are unchanged (`compare_programs(..., watched_files=...)`).
@@ -60,9 +54,8 @@ docs/cases.md    every exceptional case fixed: transfer type, binary/function, s
 - Rewritten executables must work in both launches: directly (`./prog.cfi`, kernel starts the loader from PT_INTERP) and through the loader (`bincfi run`). Tests that need a direct launch give the copy a short `/tmp` symlink as interpreter (`short_loader_path` fixture in tests/modcheck, `short_loader` in tests/apps) until `/lib64/ld-bincfi64.so.2` is installed.
 - Whole-process tests use the `cfi_runtime` fixture (tests/conftest.py): the rewritten loader and a session store with rewritten libc; `cfi_runtime.run([prog, args])`.
 
-## 常用命令 / Common Commands
+## Common Commands
 
-<!-- build / test / lint / run 怎么跑。/ How to build, test, lint, run. -->
 ```bash
 uv sync                          # install/refresh the virtualenv (.venv)
 uv run pytest                    # all tests (corpus tests skip until the corpus is built)
@@ -94,27 +87,20 @@ uv run scripts/scan_system.py /usr/bin /usr/lib/x86_64-linux-gnu [--limit N]   #
 uv run scripts/endbr_check.py FILE...                    # endbr64 placement vs the CALL table (IBT modules)
 ```
 
-<!-- 下面的开工流程小节由 init-coding-project skill 生成,请勿删除。
-     The workflow section below is generated by the init-coding-project skill; keep it. -->
+<!-- The workflow section below is generated by the init-coding-project skill; keep it. -->
 
-<!-- ===== init-coding-project: 开工流程 / Start-of-session workflow ===== -->
-## 开工流程 / Start-of-session workflow
+<!-- ===== init-coding-project: Start-of-session workflow ===== -->
+## Start-of-session workflow
 
-> 本项目跨越多个独立对话。每个新对话的上下文都是从零开始的,所以在动手写任何代码之前,请先按下面的顺序把上下文加载回来,再开始工作。
 > This project spans many separate conversations. Each new conversation starts with an empty context, so before writing any code, reload context in the following order, then begin.
 
-1. **读进度 / Read progress** — 先完整阅读 `PROGRESS.md`,了解当前进度、进行中的工作、下一步计划,以及既往的关键决策。
-   Read `PROGRESS.md` in full: current status, work in progress, next steps, and past key decisions.
+1. **Read progress:** read `PROGRESS.md` in full: current status, work in progress, next steps, and past key decisions.
 
-2. **看 git 近期记录 / Review recent git history** — 运行 `git log --oneline -15`(必要时再 `git diff`),了解最近几次改动,避免与刚发生的变更冲突。
-   Run `git log --oneline -15` (and `git diff` if needed) to understand the latest changes and avoid conflicting with recent work.
+2. **Review recent git history:** run `git log --oneline -15` (and `git diff` if needed) to understand the latest changes and avoid conflicting with recent work.
 
-3. **点名相关文档 / Ask which docs are relevant** — 主动询问用户:这次任务跟哪一份(或几份)设计 / 需求文档最相关?拿到文件名或路径后再去读它们。**不要**把 `docs/` 下所有文件都读进来稀释上下文。
-   Ask the user which design/requirement doc(s) are most relevant to this task, then read only those. Do **not** load everything under `docs/` — precision beats breadth.
+3. **Ask which docs are relevant:** ask the user which design or requirement documents are most relevant to this task, then read only those. Do **not** load everything under `docs/`: precision beats breadth.
 
-4. **复述计划待确认 / Restate the plan and confirm** — 读完上下文后,先用一两句话复述你对本次任务的理解和打算怎么做,等用户确认或纠正后,再动手实现。
-   After loading context, restate your understanding of the task and your intended approach in a sentence or two, and wait for the user to confirm or correct before implementing.
+4. **Restate the plan and confirm:** after loading context, restate your understanding of the task and your intended approach in a sentence or two, and wait for the user to confirm or correct before implementing.
 
-5. **收尾更新进度 / Update progress at the end** — 任务告一段落(尤其在提交之前)时,把「已完成 / 进行中 / 下一步」更新到 `PROGRESS.md`,并把本次做出的关键技术决策及其原因追加进去,供未来的对话回读。
-   When wrapping up (especially before committing), update Done / In Progress / Next in `PROGRESS.md`, and append any key technical decisions made this session, with their rationale, for future conversations to read back.
+5. **Update progress at the end:** when wrapping up (especially before committing), update Done / In Progress / Next in `PROGRESS.md`, and append any key technical decisions made this session, with their rationale, for future conversations to read back.
 <!-- ===== init-coding-project: end ===== -->

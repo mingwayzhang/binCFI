@@ -1,18 +1,17 @@
-# 项目进度 / Project Progress
+# Project Progress
 
-> 这份文件是本项目的持久记忆。每个新对话开工时先读它,收尾时更新它。
 > This file is the project's persistent memory. Read it at the start of each session; update it at the end.
 
-_最后更新 / Last updated: 2026-12-19 (direct execution: rewritten programs run as `./prog` through the installed `/lib64/ld-bincfi64.so.2`, and through the loader; static programs fixed (TGT-7, LDR-4); loader refresh after glibc upgrades assigned to bincfid (M6); set-id programs: documented limitation; stale loader after ld.so upgrades: apt hook + start-up check)_
+_Last updated: 2026-12-20 (M5 committed; self-protection planned for M7; licensed BSD-2-Clause with a 0BSD runtime and published to github.com/mingwayzhang/binCFI, private)._
 
-## 已完成 / Done
+## Done
 
-- 2026-12-18: 初始化项目骨架(CLAUDE.md, PROGRESS.md, git 仓库)/ Project scaffold created (CLAUDE.md, PROGRESS.md, git repo)
+- 2026-12-18: Project scaffold created (CLAUDE.md, PROGRESS.md, git repo)
 - 2026-12-18: Obtained the paper. The 2013 BinCFI code (GPLv2) is not used: binCFI is a clean implementation from the paper (CLAUDE.md, Provenance).
-- 2026-12-18: 设计与里程碑计划获批,存为 `docs/design.md` / Design and milestone plan (M0–M7) approved, saved as `docs/design.md`
-- 2026-12-18: M0 部分完成 / M0 partly done: uv 0.14 in `~/.local/bin`; `pyproject.toml` (capstone 5, pyelftools 0.33, LIEF 1.0, pytest; ROPgadget only in optional `eval` group); CLI stub; test corpus sources (15 programs + plugin) and matrix Makefile; e2e harness with original-file hashing; 7 unit tests pass (commit `3162a72`)
-- 2026-12-18: M0 完成 / M0 done: corpus builds in all 8 configs ({gcc 13, clang 18} x {PIE, non-PIE} x {O0, O2}); 384 baseline tests pass (runs, deterministic, .gt build behaves the same).
-- 2026-12-18: M1 完成 / M1 done (exit criterion met):
+- 2026-12-18: Design and milestone plan (M0–M7) approved, saved as `docs/design.md`
+- 2026-12-18: M0 partly done: uv 0.14 in `~/.local/bin`; `pyproject.toml` (capstone 5, pyelftools 0.33, LIEF 1.0, pytest; ROPgadget only in optional `eval` group); CLI stub; test corpus sources (15 programs + plugin) and matrix Makefile; e2e harness with original-file hashing; 7 unit tests pass (commit `3162a72`)
+- 2026-12-18: M0 done: corpus builds in all 8 configs ({gcc 13, clang 18} x {PIE, non-PIE} x {O0, O2}); 384 baseline tests pass (runs, deterministic, .gt build behaves the same).
+- 2026-12-18: M1 done (exit criterion met):
   - Modules: `elf/reader.py`, `analysis/eh.py`, `disasm/{insn,sweep}.py`, `analysis/{targets,jumptables,module,report}.py`; CLI `bincfi analyze <elf> [-o out.json] [--json]`.
   - Ground truth (`tests/groundtruth.py`, `tests/analysis/test_groundtruth.py`), all on the stripped binaries:
     - Corpus, 136 modules vs `.gt` (symbols + `--emit-relocs`): 0 instruction-boundary differences in 2360 functions; 0 missed return addresses; 0 missed address-taken code; 0 missed jump-table targets (346); no reachable instruction or target inside data.
@@ -21,7 +20,7 @@ _最后更新 / Last updated: 2026-12-19 (direct execution: rewritten programs r
   - Precision: ~4 extra return addresses per corpus binary (after noreturn calls, and in `.init`, which has no symbol size); libc 923 extra RAs of ~14.6k.
   - Robustness: all 863 system ELF files up to 12 MB analyze without error; only 3 candidate targets are not instruction boundaries (2 from python3.12's non-PIE constant scan, 1 `lea table-8` in libnettle), all data, all excluded.
   - 703 tests pass (`uv run pytest`, ~80 s). Committed as `b2c3291`.
-- 2026-12-18: M2 完成 / M2 done (exit criterion met):
+- 2026-12-18: M2 done (exit criterion met):
   - Modules: `rewrite/{emit,mtt,assemble,overlay,rewriter}.py`, `runtime/lookup.s`, `elf/writer.py`; CLI `bincfi rewrite <elf> -o <out> [--keep-asm DIR] [--original-code int3|keep]`.
   - Corpus: all 128 executables (8 configs x 16) rewritten behave the same as the originals (original libraries), originals unchanged by hash.
   - System coreutils (Ubuntu's CET-enabled -O2 builds): all 104 binaries rewritten; `--version`/`--help` and 42 workloads identical.
@@ -31,7 +30,7 @@ _最后更新 / Last updated: 2026-12-19 (direct execution: rewritten programs r
   - Shape tests (`tests/unit/test_rewrite_shapes.py`): transparent calls, all indirect-call operand forms, jump table in a leaf function with live red zone and flags, `ret imm16`, loop/jrcxz, branch over a lock prefix, violations, and ~2,300 signals delivered during lookups.
   - Overhead (not yet optimised): CPU-bound python loop 0.11 s -> 0.60 s (5.5x); tight call/jump-table/ret loop ~6x.
   - 1322 tests pass, 8 xfail (`uv run pytest`, ~110 s; corpus, coreutils and hijack e2e run in both `--original-code` modes). coreutils `make check` passes in both modes (same 3 known gdb skips). Committed as `11b8a21`.
-- 2026-12-18: M3 完成 / M3 done (exit criterion met):
+- 2026-12-18: M3 done (exit criterion met):
   - ld.so is rewritten like any module plus a freestanding runtime (`runtime/ldso/rt.c`, compiled with `gcc -S` by `rewrite/ldso.py`, and `rt.s`): an entry stub (`__bincfi_rt_start`) that registers the kernel-mapped modules (ld.so, main program from `AT_PHDR`, vDSO) and compensates `AT_ENTRY`; hooks on ld.so's openat ×3, mmap ×3, munmap ×2, close ×1 `syscall` sites; the GTT (sorted ranges, seqlock, updated with signals blocked, read-only otherwise); three class-preserving dispatchers.
   - Every rewritten module: binCFI header format 2 and a link page (RW, filled and sealed by the loader); `lookup.s` calls the loader's dispatcher for targets outside the module, and warns once if the module was not loaded by the binCFI loader.
   - Store (`store.py`, `<root>/f2/<bid[0:2]>/<rest>`, atomic) and open-time swap with owner/mode/build-id checks; modes quiet/warn/deny; `BINCFI_LOG`.
@@ -40,7 +39,7 @@ _最后更新 / Last updated: 2026-12-19 (direct execution: rewritten programs r
   - Cross-module hijacks now stop (the M2 xfails): return into libc `_exit` (looked up with `dlsym`), whole-process fp/ret/icall-ra/ret-libc; 16 module-check tests (`tests/modcheck/`).
   - Fixed on the way: IFUNC exports were missing from ES (pyelftools names `STT_GNU_IFUNC` "STT_LOOS"); ld.so calls IFUNC resolvers through the CALL class.
   - 1359 tests pass, no xfail (`uv run pytest`, ~125 s). Committed 2026-12-19 as `9ec659f`.
-- 2026-12-19: M4 第 1 步完成 / M4 step 1 done (agreed with the user 2026-12-19; committed 2026-12-19, the commit after `9ec659f`):
+- 2026-12-19: M4 step 1 done (agreed with the user 2026-12-19; committed 2026-12-19, the commit after `9ec659f`):
   - Indirect jumps are labelled (`analysis/targets.py` `label_jumps`, `analysis/eh.py` `frame_state`): **jump-table dispatch** and **tail call** check the CALL table only (`__bincfi_jtab`, `__bincfi_tail`); any other jump checks the CALL table, then the RET table (`__bincfi_ij`; the IJ dispatcher across modules likewise, CALL first). Tail call = `.eh_frame` CFA %rsp+8 with RA at CFA−8 at the jump, no `notrack`, no stack switch in the FDE's function. Evidence flags per site (entry height, notrack, no FDE, stack switch, jump table) in `bincfi analyze` JSON.
   - Measured against `DW_AT_call_tail_call` (libc6-dbg): ld.so 13 tail / 23 jtab / 2 other (`_dl_start_user`, no FDE; `__longjmp`, stack switch); libc 86 tail / 235 jtab / 29 other (longjmp ×3, setcontext, swapcontext, vfork, 22 printf computed gotos, 1 notrack). Every recorded tail call through a pointer is labelled tail, and nothing else is (`tests/analysis/test_tail_calls.py`).
   - `.bincfi.sites` (not loaded, `rewrite/sites.py`): per indirect-branch site its label, routine, evidence, relaxed flag and the module offset of its `call __bincfi_<routine>`. binCFI header format 3 (tail/jtab routine offsets at 72, relaxed count at 80); store tree `f3`.
@@ -49,14 +48,14 @@ _最后更新 / Last updated: 2026-12-19 (direct execution: rewritten programs r
   - Tests: tail call to a return address stops ("tail call"), the same jump without unwind info passes, relaxing a site in a file / at rewrite time (same bytes), only jumps can be relaxed; hijack `tail-ra` (within the module and whole-process) stops; `tail-libc` (tail call to libc's exported-only `getppid` via `dlsym`) passes whole-process; CLI sites/override round trip.
   - Results: 1384 tests pass (`uv run pytest`, ~140 s; the canonical-PLT/personality test added after the full run, passed alone). coreutils 9.4 `make check` whole-process: 513 pass / 1 fail / 131 skip, the same 3 known gdb skips as M3, no CFI violation in the loader log. ls whole-process and a python3.12 workload (json, re, decimal, sqlite3, zlib, threads, exceptions) whole-process: identical output.
 
-- 2026-12-19: M4 完成 / M4 done (exit criterion met for the installed apps; committed with the libstdc++ work as `7ad7708`):
+- 2026-12-19: M4 done (exit criterion met for the installed apps; committed with the libstdc++ work as `7ad7708`):
   - `bincfi prewarm PROG... [--manifest FILE|NAME] [-j N] [--force] [-q]` (`deploy.prewarm`): dependency closure from the loader's trace mode (as ldd; a missing library is reported, not fatal), the default manifest (NSS modules from `/etc/nsswitch.conf` other than files/dns, libgcc_s), manifests as files or built-in names (`src/bincfi/manifests/`: perl, python3, binutils, gconv); parallel processes, largest first, jobs = min(cores/2, MemAvailable/1.5 GB, 8). 81 modules for 10 apps in 35 s.
   - Whole process, every module rewritten, deny mode: all 128 corpus programs; `tests/e2e/test_whole_process.py` (C++ exceptions across modules through a callback, TLS descriptors, pthread_cancel + backtrace loading libgcc_s); the CLI app suite `tests/apps/` (opt-in `--apps`): 16 scenarios pass (bash, perl, python3, vim, git, curl, openssl, ssh, ssh-keygen, pdftotext, pdfinfo, objdump, readelf, nm, as, ld), ~200 modules, store cached by source hash.
   - Fixes found by real apps: `data16 data16 rex.W call __tls_get_addr` (libstdc++) is an ordinary call; jump-table bounds checked on a copy of the index and a few flag-neutral instructions before the jcc (perl); a table entry spilled to the stack (perl); a jump into code at a fixed stride with a memory index (libffi); data-pointer window 16 → 256 instructions (libgcrypt's SHA table in .text). Each change verified against HEAD on 12 large binaries: no table lost a target, unbounded tables gained bounds, perl +1 and libffi +2 tables. Unit tests for each fail on HEAD.
   - `coreutils_check.py` fills its store with `prewarm` (dependencies, libstdbuf.so, NSS/libgcc_s).
   - Results: 1398 tests pass, 16 skipped (the app suite without `--apps`; with it 16/16 pass, ~60 s including the rewrite of ~200 modules). coreutils `make check` whole-process: 513 / 1 / 131, the same 3 known gdb skips; the only module loaded uninstrumented is a test's own preload `k.so` (was also libm, libcap, libnss_systemd).
 
-- 2026-12-19: libstdc++ 验证 / libstdc++ verified (`7ad7708`):
+- 2026-12-19: libstdc++ verified (`7ad7708`):
   - Analysis vs ground truth (no symbols published for this gcc-14 build; truth from `.eh_frame` FDEs + `.dynsym` sizes, 97.3% of `.text`, the rest alignment padding and crtstuff): 0 boundary differences in 5127 ranges, 0 missed RAs. Overlay: 29,354 targets, 0 int3 fallbacks.
   - Fix: pyelftools 0.33 cannot decode `DW_CFA_GNU_args_size` (raises), so 70 FDEs in libstdc++ (49 in libapt-pkg, 1 in libc) had no frame state and their virtual tail calls (`leave; jmp *%rax`) fell back to CALL-then-RET. The opcode changes no rule; it is dropped before decoding. libstdc++: 10 unlabelled jumps -> 2 (crtstuff's GOT tail calls, no FDE).
   - `scripts/libstdcxx_check.py`: GCC 13.3.0's libstdc++ test suite (pinned tarball), own runner (directives, -std from target selectors, debug mode, named locales via localedef + LOCPATH, interactive tests fed their .in), every test run as the original and whole-process under the rewritten loader in deny mode (test program rewritten too), outputs compared with addresses masked. 5525 tests built (86 need TBB or are simd), 5450 test programs + 260 libraries prewarmed in 65 s.
@@ -66,12 +65,12 @@ _最后更新 / Last updated: 2026-12-19 (direct execution: rewritten programs r
   - Overhead (`-O2` microbenchmark, whole process, median of 3): total 1.37 s -> 3.85 s (2.8x); virtual calls 3.0x, std::function 2.8x, ostringstream 2.8x, istringstream 3.2x, sort with a comparator 1.5x, std::map + std::string 4.3x, throw/catch 4.9x. The map/string case has few indirect calls: the cost is in returns (every `ret` is a lookup, because calls are transparent) and cross-module PLT calls.
   - Results: 1401 tests pass, 33 skipped (app suite without `--apps`); coreutils `make check` whole-process unchanged (513 / 1 / 131, the same 3 known gdb skips, only `k.so` uninstrumented).
 
-- 2026-12-19: 分析脚本与特例目录 / Analysis scripts and the case catalogue (user request):
+- 2026-12-19: Analysis scripts and the case catalogue (user request):
   - `scripts/target_stats.py` (per module: targets by class, RET/CALL table sizes and union, exported functions only in CALL, IFUNC symbols / IRELATIVE / resolvers outside CALL (must be 0), sites by label, why jumps stay unlabelled, jump tables bounded/scanned), `fde_truth.py`, `compare_analysis.py --base REV` (exports src/ of REV with git archive, diffs classes, table losses, labels, tables; exit 1 on any table loss), `scan_system.py`, `endbr_check.py`. Checked on libc, ld.so, libstdc++, python3.12, libm, libapt-pkg, 150 /usr/bin files.
   - `docs/cases.md`: 43 cases (DIS 7, JT 10, TGT 6, LBL 6, RW 6, OVL 3, LDR 3, DEP 2) plus open/residue items, each with transfer type, module/function, shape, symptom, fix, justification, test, commit. Convention in CLAUDE.md: every binary-specific fix adds an entry in the same commit.
   - Found while writing it: the coreutils `id` case (OVL-2) is a 3-byte `nopl` return site after `call atexit`, not 1 byte; libc's one notrack jump without a table (0x1494c4, resolver) is a switch reduced to entry 0 whose target is CC, so it passes (residue, not a bug).
 
-- 2026-12-19: 直接运行 / Direct execution (user request: rewritten programs run as `./prog`, and also through the loader; approved "proceed" 2026-12-19):
+- 2026-12-19: Direct execution (user request: rewritten programs run as `./prog`, and also through the loader; approved "proceed" 2026-12-19):
   - Already there since M3: `bincfi rewrite` sets PT_INTERP to `/lib64/ld-bincfi64.so.2`, and the loader finds the store from BINCFI_STORE / XDG_CACHE_HOME / HOME. Missing were: store copies of executables kept the system PT_INTERP, nothing filled the store from `rewrite`, and no suite ran rewritten programs directly.
   - `deploy.interpreter_for` (one rule for `rewrite` and the store: dynamically linked exec/pie get the loader), `store.put(..., loader=)`, `--loader` on `store put` and `prewarm`, `prewarm(exclude=)`; `bincfi rewrite --prewarm [--manifest] [--store] [-j]`; without it `rewrite` names the modules the store lacks.
   - Tests: `tests/modcheck` `test_rewritten_program_runs_as_it_is` (no BINCFI_* variable, store via XDG_CACHE_HOME, empty stderr: a `rewrite` output directly and through the loader, a store copy directly, a hijack in the directly run copy stops) and `test_installed_loader` (skips until `/lib64/ld-bincfi64.so.2` is installed and matches the system ld.so); unit tests for store-copy interpreters and `rewrite --prewarm`; the app suite runs each scenario through the loader and directly (store copy, argv[0] the original path): 33/33 both ways; `scripts/libstdcxx_check.py --launch loader|direct|both`.
@@ -90,11 +89,11 @@ _最后更新 / Last updated: 2026-12-19 (direct execution: rewritten programs r
   - Header format 4 (store directory `f4`); `loader_is_current` checks the format, so `install-loader --if-stale` and the apt hook reinstall after a format change.
   - Tests: `tests/syscalls` (16: system/popen/spawn/vfork/execvp, scripts, env, static with and without a store copy, set-id, follow modes, /proc/self/exe, executable memory, 8 threads, fork during updates (fails without the takeover)), the app suite's `children` scenario (bash pipelines and subshells; with following off it reports 5 unprotected children), unit tests for the followed sites in libc and ld.so.
 
-## 进行中 / In Progress
+## In Progress
 
 - (none)
 
-## 下一步 / Next
+## Next
 
 - Performance, later: tail-call sites could use the cheaper function-boundary lookup protocol (dead red zone and flags at a tail call); kept on the jump protocol for now so one rel32 switches a site's policy.
 - The apt hook needs a root-owned bincfi installation (e.g. a root-made virtualenv under /opt; `install-loader --apt-hook` checks).
@@ -112,12 +111,11 @@ _最后更新 / Last updated: 2026-12-19 (direct execution: rewritten programs r
 - Precision (optional): noreturn detection would remove most extra RAs, and the overlay's remaining int3 fallbacks (return sites after noreturn calls squeezed against the next function).
 - Performance (not urgent): Capstone detail decoding is ~70k insns/s; python3.12 (776k insns) ~13 s, libgtk ~35 s. If it matters (bincfid, prewarm), decode boundaries with `disasm_lite` and add detail lazily.
 
-## 关键决策及原因 / Key Decisions & Rationale
+## Key Decisions & Rationale
 
-> 记录"为什么"选了某个方案——几个月后你和 Claude 都会忘记当初的理由。
 > Record the "why" behind each choice — months later, both you and Claude will have forgotten the reasoning.
 
-| 日期 / Date | 决策 / Decision | 原因 / Rationale |
+| Date | Decision | Rationale |
 | --- | --- | --- |
 | 2026-12-18 | Python 3.12 + uv; Capstone/pyelftools/LIEF; GNU as for reassembly | User choice; single language instead of Perl + Python 2.7; structured disassembly instead of parsing objdump text |
 | 2026-12-18 | Phase 1 rewrites exe + all libs + ld.so | Matches the paper ("we transform all shared libraries, including glibc and ld.so") |
