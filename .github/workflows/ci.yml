@@ -135,7 +135,31 @@ jobs:
         with:
           python-version: "3.12"
       - run: uv sync --locked
+      - name: Largest modules the app suite will rewrite
+        run: |
+          uv run python - <<'PY'
+          from pathlib import Path
+          from elftools.elf.elffile import ELFFile
+          from bincfi import deploy
+          from tests.apps.conftest import APPS, MANIFESTS
+          manifest = deploy.default_manifest()
+          for name in MANIFESTS:
+              manifest += deploy.read_manifest(name)
+          mods = deploy.prewarm_modules([Path(a) for a in APPS if Path(a).exists()], manifest)
+          def code(p):
+              with open(p, "rb") as f:
+                  return sum(s["sh_size"] for s in ELFFile(f).iter_sections() if s["sh_flags"] & 4)
+          sizes = sorted(((code(p), str(p)) for _, p in mods if p), reverse=True)
+          print(f"{len(mods)} modules, {sum(s for s, _ in sizes) / 2**20:.0f} MB of code; largest:")
+          for s, p in sizes[:15]:
+              print(f"  {s / 2**20:6.1f} MB  {p}")
+          PY
       - name: App suite
         env:
           BINCFI_PREWARM_JOBS: 4 # all 4 cores; 4 x 1.5 GB fits in 16 GB
-        run: uv run pytest --apps tests/apps -ra --durations=10
+        run: |
+          # Memory and disk every 30 s, so the log shows the state if the runner dies.
+          (while sleep 30; do
+             echo "[monitor] $(date -u +%T) $(free -m | awk '/Mem:/ {print "mem used " $3 " MB, avail " $7 " MB"}'), disk free $(df -m --output=avail / | tail -1) MB; top: $(ps -eo rss=,args= --sort=-rss | head -2 | awk '{printf "%d MB %s %s | ", $1/1024, $3, $4}')"
+           done) &
+          uv run pytest --apps tests/apps -ra --durations=10
