@@ -14,7 +14,7 @@ binCFI adds control-flow integrity to **x86-64 ELF** executables (PIE and non-PI
 
 ## Provenance: a clean implementation
 
-binCFI is a new implementation, written from the published paper and this repository's own design (docs/design.md). It does not follow, port or reuse the 2013 BinCFI code, which is licensed under GPLv2. Do not consult, copy or adapt that code; work from the paper, the ELF/x86-64 specifications and the behaviour of the binaries themselves.
+binCFI is a new implementation, written from the published paper and this repository's own design (docs/design.md). It does not follow, port or reuse the 2013 BinCFI code, which is licensed under GPLv2. Do not consult, copy or adapt that code; work from the paper, the ELF/x86-64 specifications and the behaviour of the binaries themselves. binCFI is licensed BSD-2-Clause, with its embedded runtime under 0BSD (LICENSE).
 
 ## 技术栈 / Tech Stack
 
@@ -50,6 +50,7 @@ docs/cases.md    every exceptional case fixed: transfer type, binary/function, s
 
 <!-- 命名风格、格式、你偏好的模式、绝对不要改动的东西。/ Naming, formatting, preferred patterns, things never to touch. -->
 - binCFI is a clean implementation (see Provenance): never consult, copy or port the 2013 BinCFI code.
+- Every source file starts with an SPDX line (after any shebang): `BSD-2-Clause`, except the runtime embedded into rewritten binaries (`src/bincfi/runtime/`: lookup.s, ldso/rt.c, ldso/rt.s), which is `0BSD`. See LICENSE.
 - Every e2e test checks that original files are unchanged (`compare_programs(..., watched_files=...)`).
 - Corpus programs must be deterministic and exit 0; `tests/e2e/test_corpus_baseline.py` enforces this.
 - Unit tests that need specific code shapes assemble them with the `assemble` fixture (`as` + `ld`, no compiler) rather than depending on the corpus. Runnable freestanding programs use kinds `exec` and `static-pie` (see tests/unit/test_rewrite_shapes.py).

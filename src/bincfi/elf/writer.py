@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 """Write a rewritten ELF file by appending to a copy of the original.
 
 Every original byte keeps its file offset and virtual address (only bytes the caller

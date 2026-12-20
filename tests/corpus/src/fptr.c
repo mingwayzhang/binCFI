@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: BSD-2-Clause */
 /* Function pointers: tables, callbacks into libc (qsort, bsearch), pointers in data. */
 #include <stdio.h>
 #include <stdlib.h>

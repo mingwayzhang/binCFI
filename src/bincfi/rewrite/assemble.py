@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 """Run GNU as on generated assembly and extract the section contents.
 
 The generated code refers only to labels in its own section, so the object must contain no

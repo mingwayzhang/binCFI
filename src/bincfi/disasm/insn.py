@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 """Compact instruction records decoded with Capstone.
 
 Capstone objects are large and hold references to the decoder, so each instruction is

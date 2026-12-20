@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: BSD-2-Clause */
 /* User contexts: makecontext/swapcontext switch stacks and enter functions through libc. */
 #include <stdio.h>
 #include <ucontext.h>

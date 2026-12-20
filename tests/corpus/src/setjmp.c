@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: BSD-2-Clause */
 /* setjmp/longjmp across several frames, and sigsetjmp/siglongjmp. */
 #include <setjmp.h>
 #include <stdio.h>

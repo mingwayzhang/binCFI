@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 """Control-flow hijacks in C programs: the original goes where the corrupted pointer says;
 the rewritten copy stops with a CFI violation (SIGABRT and a binCFI message).
 

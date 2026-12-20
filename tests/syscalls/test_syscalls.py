@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 """M5: special system calls (docs/design.md, "Special system calls").
 
 A protected process's children run protected (exec following, BINCFI_FOLLOW_EXEC), whatever

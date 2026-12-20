@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 """The original-code overlay: what the rewritten file keeps at the original code addresses.
 
 Code that is not rewritten (the kernel, the vDSO, and until M4 the original libraries)

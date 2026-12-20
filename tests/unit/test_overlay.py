@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 """The original-code overlay (rewrite/overlay.py)."""
 
 from __future__ import annotations

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 """Linear sweep with error correction: small hand-written cases, then real system binaries."""
 
 from __future__ import annotations

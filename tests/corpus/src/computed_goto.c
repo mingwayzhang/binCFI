@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: BSD-2-Clause */
 /* GCC "labels as values": code pointers to labels inside a function (an interpreter loop). */
 #include <stdio.h>
 

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 """Rewrite one module: analyze, emit, assemble, overlay, write a new file."""
 
 from __future__ import annotations

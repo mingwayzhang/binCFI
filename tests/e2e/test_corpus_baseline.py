@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 """Baseline checks on the corpus itself, before any rewriting is involved.
 
 End-to-end tests compare an original's output with a rewritten copy's, so every corpus

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 """Shared pytest fixtures: locating the compiled test corpus."""
 
 from __future__ import annotations

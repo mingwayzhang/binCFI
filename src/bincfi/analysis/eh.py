@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 """Exception-handling metadata: .eh_frame FDE ranges and C++ landing pads.
 
 FDE start addresses are strong evidence of function starts; the disassembler uses them as

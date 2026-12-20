@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause
 """Check the analysis of a module that has no published symbols against ground truth taken
 from its own unwind tables.
 

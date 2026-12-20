@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 """The app suite's runtime: the instrumented loader and a store with every module the apps
 load, rewritten by the code under test (`bincfi prewarm` with the built-in manifests).
 

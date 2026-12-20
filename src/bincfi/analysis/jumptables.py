@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 """Computed code pointers (CC): jump tables and similar target arithmetic (paper §4.3).
 
 For every indirect jump, walk backwards over the control-flow graph (fall-through and direct

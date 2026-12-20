@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause
 """Run libstdc++'s own test suite, every test both normally and as a binCFI-protected process.
 
     uv run scripts/libstdcxx_check.py [--jobs N] [--workdir DIR] [--filter REGEX]

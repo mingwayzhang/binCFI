@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 """Decoding single instructions into `Insn` records."""
 
 from __future__ import annotations

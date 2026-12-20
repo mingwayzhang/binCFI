@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 """Tests for the end-to-end harness itself, using programs that are always present."""
 
 from __future__ import annotations

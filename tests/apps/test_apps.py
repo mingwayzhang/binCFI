@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 """The functionality app suite (docs/design.md, "Functionality app suite"), CLI part: real
 programs run as a whole process under the binCFI loader, every module rewritten, in `deny`
 mode (a module missing from the store stops the process). Each scenario runs the original

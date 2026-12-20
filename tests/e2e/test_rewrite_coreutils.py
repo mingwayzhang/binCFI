@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 """M2: the system's coreutils, rewritten, behave like the originals.
 
 These are Ubuntu's own -O2, CET-enabled builds, so they exercise code the corpus does not

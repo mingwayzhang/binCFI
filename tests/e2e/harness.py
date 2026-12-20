@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 """Helpers for end-to-end tests: run an original and a rewritten program and compare them.
 
 Every comparison also hashes the original files before and after, because binCFI must

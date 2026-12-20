@@ -3,11 +3,30 @@ name = "bincfi"
 version = "0.1.0"
 description = "Control-flow integrity for x86-64 ELF binaries by static binary rewriting (a modern reimplementation of BinCFI, USENIX Security 2013)"
 readme = "README.md"
+license = "BSD-2-Clause AND 0BSD"
+license-files = ["LICENSE", "src/bincfi/runtime/LICENSE"]
+authors = [{ name = "Mingwei Zhang" }]
+keywords = ["control-flow integrity", "CFI", "binary rewriting", "ELF", "x86-64", "security"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Science/Research",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Security",
+    "Topic :: Software Development :: Disassemblers",
+]
 requires-python = ">=3.12"
 dependencies = [
     "capstone>=5",
     "pyelftools>=0.31",
 ]
+
+[project.urls]
+Homepage = "https://github.com/mingwayzhang/binCFI"
+Repository = "https://github.com/mingwayzhang/binCFI"
+Documentation = "https://github.com/mingwayzhang/binCFI/blob/main/docs/usage.md"
 
 [project.scripts]
 bincfi = "bincfi.cli:main"

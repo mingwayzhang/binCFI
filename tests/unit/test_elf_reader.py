@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 """ElfImage against system binaries, using readelf as the reference."""
 
 from __future__ import annotations

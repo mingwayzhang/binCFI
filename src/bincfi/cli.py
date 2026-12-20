@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 """Command-line entry point. Subcommands are added milestone by milestone."""
 
 from __future__ import annotations

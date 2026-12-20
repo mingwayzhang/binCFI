@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 """The instrumented loader's module check (docs/design.md, "Modules that aren't instrumented"):
 store lookups when ld.so opens a module, the GTT kept up to date across dlopen/dlclose, one
 warning per original module (or none, or a stop before its code runs), and the cases where a

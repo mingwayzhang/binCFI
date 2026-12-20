@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 """Every corpus executable, rewritten, behaves like the original: run by the system loader
 with original libraries (M2), and as a whole process under the binCFI loader with ld.so and
 libc rewritten, where transfers between modules are checked (M3)."""

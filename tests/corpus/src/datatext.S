@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: BSD-2-Clause */
 /* Hand-written assembly with constant data placed inside .text, as OpenSSL and libc do.
  * Exercises the disassembler's handling of data in code (M1) and the overlay's
  * rule of leaving such bytes untouched (M2).

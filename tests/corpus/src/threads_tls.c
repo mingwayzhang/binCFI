@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: BSD-2-Clause */
 /* Threads entered through a function pointer, thread-local storage, mutexes. */
 #include <pthread.h>
 #include <stdio.h>

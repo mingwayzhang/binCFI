@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: BSD-2-Clause */
 /* Dense switch statements, which compilers turn into jump tables (computed code pointers). */
 #include <stdio.h>
 

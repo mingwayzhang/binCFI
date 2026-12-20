@@ -20,7 +20,7 @@ The paper's prototype targets **32-bit x86 only** and is built on 2013-era tools
 - Global tables at fixed 32-bit addresses.
 - `int $0x80` system calls.
 
-**Goal (Phase 1):** a new Python 3 implementation in `/home/mizhang/claude-projects/binCFI` that rewrites **x86-64 ELF** executables (**PIE and non-PIE**), **all their shared libraries, and ld.so**, and enforces the paper's **Bin-CFI policy** on the whole process. It must be **transparent**: original files are never modified, original programs keep working unchanged, and rewritten copies run alongside them. The target system is this machine: Ubuntu 24.04, glibc 2.39, binutils 2.42 and kernel 6.x. No 32-bit support.
+**Goal (Phase 1):** a new Python 3 implementation, in this repository, that rewrites **x86-64 ELF** executables (**PIE and non-PIE**), **all their shared libraries, and ld.so**, and enforces the paper's **Bin-CFI policy** on the whole process. It must be **transparent**: original files are never modified, original programs keep working unchanged, and rewritten copies run alongside them. The target system is this machine: Ubuntu 24.04, glibc 2.39, binutils 2.42 and kernel 6.x. No 32-bit support.
 
 **New beyond the paper:**
 - The instrumented ld.so **detects and reports modules that aren't instrumented**.
@@ -165,7 +165,7 @@ Also:
 1. **Listener:**
    - Binds `$XDG_RUNTIME_DIR/bincfi/bincfid.sock`. On this machine that's `/run/user/1000`, a tmpfs with mode `0700` (checked).
    - Uses `SOCK_SEQPACKET | SOCK_CLOEXEC`. Only one instance runs, enforced with `flock` on `bincfid.lock` in the same directory. A leftover socket file is removed only after taking the lock.
-   - Also supports **systemd socket activation** (`LISTEN_FDS`). This WSL2 system runs systemd (`systemd=true` in `/etc/wsl.conf`, checked), so a `bincfid.socket` + `bincfid.service` user-unit pair can start the service on the first request. With activation enabled the service is never "missing"; the fallback to `warn` still covers it being disabled or failing.
+   - Also supports **systemd socket activation** (`LISTEN_FDS`). The development system (WSL2 with `systemd=true` in `/etc/wsl.conf`) runs systemd, so a `bincfid.socket` + `bincfid.service` user-unit pair can start the service on the first request. With activation enabled the service is never "missing"; the fallback to `warn` still covers it being disabled or failing.
 2. **Connection handlers:**
    - One thread per connection. Connections are few and short, and the heavy work happens in worker processes.
    - Each handler rejects any peer whose `SO_PEERCRED` uid differs from the service's own. It records the requester's program (`/proc/<pid>/exe`) for the log.

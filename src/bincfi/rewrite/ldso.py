@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 """The instrumented ld.so: its runtime (runtime/ldso/rt.c + rt.s) and its syscall hooks.
 
 ld.so is rewritten like any module, plus:

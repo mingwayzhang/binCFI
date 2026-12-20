@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 # Builds one corpus configuration. Invoked by Makefile as: make -f config.mk CONFIG=<cc>-<pie>-<opt>
 
 parts := $(subst -, ,$(CONFIG))

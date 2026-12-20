@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: BSD-2-Clause */
 /* GNU indirect functions: a resolver picks the implementation at load time (IRELATIVE). */
 #include <stdio.h>
 #include <stdlib.h>

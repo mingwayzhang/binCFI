@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 """x86-64 ELF constants used across binCFI (values from the System V x86-64 psABI)."""
 
 # Relocation types (R_X86_64_*) that matter for finding code pointers.

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 """Linear-sweep disassembly with error detection and correction (paper §2.2), for x86-64.
 
 1. Linear sweep over every code range. Strong anchors (addresses known to start an

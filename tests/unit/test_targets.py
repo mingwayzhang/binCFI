@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 """Indirect targets by class, jump tables, and branch-site classification."""
 
 from __future__ import annotations

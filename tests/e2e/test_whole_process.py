@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 """M4: features that cross module boundaries, run as a whole process under the binCFI
 loader with every module rewritten (libc, libm, libstdc++, libgcc_s and the test's own
 library) in deny mode, compared with the original."""

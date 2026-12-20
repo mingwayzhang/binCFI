@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 """Ground truth for analysis tests, from symbols and link-time relocations.
 
 Sources, independent of the analysis under test:

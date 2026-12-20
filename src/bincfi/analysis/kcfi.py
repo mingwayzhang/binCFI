@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 """Detection of clang's kCFI type checks (`-fsanitize=kcfi`).
 
 kCFI stores a type hash in the code just before every address-taken function (the immediate

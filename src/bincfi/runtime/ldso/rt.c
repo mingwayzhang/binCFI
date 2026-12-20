@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: 0BSD */
 /* binCFI runtime inside the instrumented ld.so (docs/design.md, M3).
  *
  * It keeps the global translation table (GTT): the address ranges of every module in the

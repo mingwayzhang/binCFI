@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: BSD-2-Clause */
 // C++ exceptions: landing pads, unwinding through several frames, destructors, rethrow,
 // exceptions crossing a std::function callback, and catch-all.
 #include <cstdio>

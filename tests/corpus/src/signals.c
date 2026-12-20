@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: BSD-2-Clause */
 /* Signal handlers: the kernel enters program code directly, and returns via sa_restorer. */
 #define _GNU_SOURCE
 #include <setjmp.h>

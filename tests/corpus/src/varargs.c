@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: BSD-2-Clause */
 /* Variadic functions, va_list forwarding, and alloca / variable-length arrays. */
 #include <alloca.h>
 #include <stdarg.h>

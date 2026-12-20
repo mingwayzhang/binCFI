@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: BSD-2-Clause */
 // Virtual calls, multiple inheritance (thunks), std::function and lambdas, algorithm callbacks.
 #include <algorithm>
 #include <cstdio>

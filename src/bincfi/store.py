@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 """The store of rewritten modules (docs/design.md, "Deployment").
 
 Layout, shared with the instrumented ld.so (runtime/ldso/rt.c, swap_in):

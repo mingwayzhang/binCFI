@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 """Module translation tables (MTTs): original code address -> translated code address.
 
 Each module has two, one per column of the paper's Figure 2: the RET table (RA, EH, CK, CC;

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 """Read-only view of an x86-64 ELF file: segments, sections, dynamic information,
 relocations (including packed DT_RELR), symbols and notes.
 

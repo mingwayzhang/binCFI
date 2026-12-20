@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 """The append-only ELF writer (elf/writer.py)."""
 
 from __future__ import annotations

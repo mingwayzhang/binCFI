@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: BSD-2-Clause */
 /* Tail calls: direct (mutual recursion) and indirect (jmp through a pointer) at -O2. */
 #include <stdio.h>
 

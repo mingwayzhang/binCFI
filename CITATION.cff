@@ -1,0 +1,37 @@
+cff-version: 1.2.0
+message: "If you use binCFI, please cite the BinCFI paper."
+title: binCFI
+abstract: >-
+  Control-flow integrity for x86-64 ELF binaries by static binary rewriting:
+  a from-scratch reimplementation of BinCFI (USENIX Security 2013).
+type: software
+authors:
+  - family-names: Zhang
+    given-names: Mingwei
+version: 0.1.0
+date-released: 2026-12-20
+license: BSD-2-Clause AND 0BSD
+repository-code: "https://github.com/mingwayzhang/binCFI"
+keywords:
+  - control-flow integrity
+  - binary rewriting
+  - x86-64
+  - ELF
+preferred-citation:
+  type: conference-paper
+  title: Control Flow Integrity for COTS Binaries
+  authors:
+    - family-names: Zhang
+      given-names: Mingwei
+    - family-names: Sekar
+      given-names: R.
+  collection-title: "22nd USENIX Security Symposium (USENIX Security 13)"
+  publisher:
+    name: USENIX Association
+  conference:
+    name: USENIX Security Symposium
+    city: Washington, D.C.
+  start: 337
+  end: 352
+  year: 2013
+  month: 8

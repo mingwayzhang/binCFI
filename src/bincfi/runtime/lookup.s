@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: 0BSD
 # binCFI lookup routines (x86-64, GNU as, AT&T syntax).
 #
 # This file is pasted into every rewritten module's generated assembly (rewrite/emit.py),

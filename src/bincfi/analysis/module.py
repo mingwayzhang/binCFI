@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 """Whole-module analysis: disassembly, indirect targets by class, and indirect branch sites."""
 
 from __future__ import annotations

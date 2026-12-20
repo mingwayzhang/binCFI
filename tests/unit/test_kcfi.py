@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 """kCFI (-fsanitize=kcfi) binaries are detected and refused.
 
 Their type checks read a hash stored in the code just before each callee, which the rewritten

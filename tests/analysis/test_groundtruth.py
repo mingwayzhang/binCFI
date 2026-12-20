@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 """M1 exit criterion: analysis of stripped binaries against ground truth.
 
 Corpus: every stripped program is compared with its `.gt` build (symbols + --emit-relocs).

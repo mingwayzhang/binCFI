@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause
 """Compare the analysis of modules under the working tree with an earlier revision.
 
     uv run scripts/compare_analysis.py --base HEAD FILE...

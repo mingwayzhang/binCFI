@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 """Deployment: the system-wide instrumented loader, checking a program against the store,
 and filling the store ahead of time (docs/design.md, "Deployment").
 """

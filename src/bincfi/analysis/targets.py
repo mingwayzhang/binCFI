@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 """Indirect control-flow targets and indirect branch sites (paper §3, Figure 2).
 
 Target classes, per module:

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: BSD-2-Clause */
 /* dlopen/dlsym/dlclose of a plugin in the current directory, with a callback both ways. */
 #include <dlfcn.h>
 #include <stdio.h>

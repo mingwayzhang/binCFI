@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 """Per-site metadata of a rewritten module (`.bincfi.sites`), and relaxing sites in a new copy.
 
 Every indirect call, PLT jump and indirect jump of the original is translated into a call

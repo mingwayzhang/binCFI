@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 """Generate the instrumented assembly for one module (GNU as, AT&T syntax).
 
 The output is one `.text` section that becomes the module's new executable segment:

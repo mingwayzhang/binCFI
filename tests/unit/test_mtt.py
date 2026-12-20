@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 """Module translation table layout (rewrite/mtt.py), mirrored by runtime/lookup.s."""
 
 from __future__ import annotations

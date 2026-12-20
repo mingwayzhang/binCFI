@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: BSD-2-Clause */
 /* Constructors, destructors and atexit: libc and ld.so call program code through pointers. */
 #include <stdio.h>
 #include <stdlib.h>

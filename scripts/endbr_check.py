@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause
 """Compare the CALL table with the compiler's own record of indirect-call targets: endbr64.
 
     uv run scripts/endbr_check.py FILE...

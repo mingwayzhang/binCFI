@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: BSD-2-Clause */
 /* Driver for datatext.S (data and a jump table inside .text). */
 #include <stdio.h>
 

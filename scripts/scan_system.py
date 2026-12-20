@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause
 """Robustness sweep: analyse many installed modules and report what the analysis could not
 handle cleanly.
 

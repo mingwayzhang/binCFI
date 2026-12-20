@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 """Indirect-jump labels against the compiler's own records (libc6-dbg).
 
 GCC records every tail call it emits as a DW_TAG_call_site with DW_AT_call_tail_call. Every

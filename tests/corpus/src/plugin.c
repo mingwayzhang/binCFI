@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: BSD-2-Clause */
 /* A small shared library, loaded with dlopen by dlopen.c. Built with -fPIC -shared. */
 #include <stdio.h>
 

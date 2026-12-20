@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 # Test corpus: small programs that each exercise one control-flow feature.
 #
 # Builds the matrix {gcc, clang} x {pie, nopie} x {O0, O2} into build/<cc>-<pie>-<opt>/.

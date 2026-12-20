@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: 0BSD
 # binCFI runtime inside the instrumented ld.so: assembly entry points (see rt.c).
 #
 # Pasted into ld.so's generated assembly after rt.c's compiled code. The module defines

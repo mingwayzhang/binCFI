@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 """M3 pieces outside the loader: the store, the ld.so runtime build, IFUNC exports, the CLI."""
 
 from __future__ import annotations

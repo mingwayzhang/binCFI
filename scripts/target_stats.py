@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause
 """Indirect-branch targets and sites of modules, by class: what the analysis feeds the policy.
 
     uv run scripts/target_stats.py FILE... [--json OUT] [-j N]

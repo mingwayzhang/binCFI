@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 """Rewriting small hand-written programs, one instrumentation shape each.
 
 Each program is freestanding (no libc): it checks its own behaviour, prints a line, and

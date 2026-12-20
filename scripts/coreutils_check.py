@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause
 """Run GNU coreutils' own test suite against rewritten coreutils programs.
 
     uv run scripts/coreutils_check.py [--jobs N] [--workdir DIR] [--original-code int3|keep]

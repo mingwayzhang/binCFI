@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause
 """Download detached debug files (with .symtab) for installed binaries from Ubuntu's public
 debuginfod server, by build-id, into ~/.cache/bincfi/debuginfo/. Ground-truth tests use them
 for binaries without a -dbg package (e.g. coreutils). Only the build-id is sent.

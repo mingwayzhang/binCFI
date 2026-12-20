@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 """JSON and text reports of a module analysis (`bincfi analyze`)."""
 
 from __future__ import annotations
