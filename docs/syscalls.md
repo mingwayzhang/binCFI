@@ -23,7 +23,7 @@ binCFI changes no system call in the kernel and installs no seccomp filter. It h
 | Call | What binCFI does |
 |---|---|
 | `openat` (`rt_openat`) | Real `openat` first. If the file is ELF, it reads the build-id and looks up `<store>/f6/<2hex>/<rest>`. If a copy is found (regular file, owned by the user or root, not group- or other-writable, matching build-id in its binCFI header), it is `dup3`ed over the same fd: ld.so maps the rewritten copy while `l_name` keeps the original path. If not, the fd is recorded as *original*. While ld.so runs as the program, the first ELF it opens is the program, and its `/proc/self/fd/N` name is saved (§4). |
-| `mmap` (`rt_mmap`) | A mapping of a recorded fd registers the module in the GTT: a rewritten module with its tables, an original one as `K_ORIGINAL`. Mapping the writable segment also fills the module's link page (lookup routines, slot 32). Originals follow the mode: `deny` exits 127 ("denied: not instrumented") **before** mapping; `warn` warns once per path; `quiet` says nothing. |
+| `mmap` (`rt_mmap`) | A mapping of a recorded fd registers the module in the GTT: a rewritten module with its tables, an original one as `K_ORIGINAL`. Mapping the writable segment also fills the module's link page (lookup routines, slot 32). Originals follow the mode: `deny` exits 127 ("denied: not instrumented") **before** mapping; `warn` warns once per path; `quiet` says nothing. Since format 6 a mapped original faults at its first transfer to or from rewritten code. |
 | `munmap` (`rt_munmap`) | Real `munmap`, then the range is removed from the GTT (`dlclose`). |
 | `close` (`rt_close`) | The fd's record is dropped. |
 
@@ -73,10 +73,10 @@ Matching is on the literal path string: `openat(fd_of_/proc/self, "exe")` and re
 
 - With `PROT_EXEC` (argument 3 in all three calls) on a range that does not overlap a module's own pages:
   - `deny`: **`-EACCES`**, "denied: executable memory outside any module". This breaks JITs (most fall back to an interpreter); libffi closures are handled below.
-  - `warn`/`quiet`: make the call, then register the range in the GTT as `K_ANON`. Transfers into it are let through (CFI cannot check code it never saw), and the first one is warned about ("CFI not enforced in it"). Since format 6 such code faults when it returns into rewritten code (JIT is not supported).
+  - `warn`/`quiet`: make the call, then register the range in the GTT as `K_ANON`, with one warning per process in `warn` ("executable memory outside any module, CFI not enforced in it"). Transfers into it are let through (CFI cannot check code it never saw). Since format 6 such code faults when it returns into rewritten code (JIT is not supported).
 - **libffi's closure memory** (format 6, cases.md LDR-8): a rewritten libffi's PLT/GOT transfers to `mmap`/`mmap64` set bit `0x1000000` (`MAP_FFI`) in the flags argument. `rt_syscall` strips it; with `PROT_EXEC` the memory is mapped **without** it, in every mode, and registered as `K_FFI` (under the update lock). libffi writes its closure trampolines there; the dispatcher interprets a call into one (template bytes, then one of a rewritten libffi's listed closure entries) and never runs it. The bit is no security boundary: a `K_FFI` region allows only what a direct call to a listed entry allows. `munmap` removes `K_FFI` entries like `K_ANON` ones.
 - A module's own pages (MAP_FIXED or mprotect over a GTT module entry): passed through unchanged.
-- `munmap` (generic, every module): when any `K_ANON` exists, unmap and remove the `K_ANON` entries in the range **under the update lock**.
+- `munmap` (generic, every module): when any `K_ANON` or `K_FFI` entry exists, unmap and remove those entries in the range **under the update lock**.
 - Without `PROT_EXEC`: passed through.
 
 ## 5a. Signals: `rt_sigaction`, `rt_sigreturn` (format 6)
@@ -114,7 +114,7 @@ binCFI's job is to protect **the process itself**: control flow inside it cannot
 
 1. **A failed redirect falls back to the original exec**, in every mode (§3 step 5). If the loader or the store copy can't be executed (deleted, `E2BIG`, `ENOEXEC`), the child runs as it is, unprotected, even in `deny`.
 2. **An empty loader path skips redirection** without a warning (§3, "Loader path"). Dynamic children then run as they are.
-3. **A child started with a cleared environment** (`env -i`, `execle` with a minimal environment) does not inherit `BINCFI_UNINSTRUMENTED`, `BINCFI_STORE` or `BINCFI_FOLLOW_EXEC`. It runs with the defaults: `warn`, the default store, `follow`.
+3. **A child started with a cleared environment** (`env -i`, `execle` with a minimal environment) does not inherit `BINCFI_UNINSTRUMENTED`, `BINCFI_STORE` or `BINCFI_FOLLOW_EXEC`. It runs with the defaults: `warn`, `follow`, and the store found from `$XDG_CACHE_HOME` or `$HOME`. The parent still redirects it when the parent's store has its copy; if the child's environment names no store (no `HOME`), its libraries load as originals and it faults at its first call into one (coreutils `env/env-null`, a known difference in `scripts/coreutils_check.py`).
 4. **Children binCFI cannot protect run as they are, in every mode:** no store copy, static without one, set-id or file capabilities, `execveat` relative to a directory fd and `fexecve` (`AT_EMPTY_PATH`). `warn` and `deny` print one warning each, `quiet` nothing.
 5. **`/proc/self/exe` in a direct launch** (`./prog.cfi`, kernel `PT_INTERP`) names the rewritten file, because the kernel answers and binCFI doesn't redirect it (§4). Programs that checksum themselves, or read a payload appended to their own file (PyInstaller, makeself archives), see the rewritten copy. Through the loader (`bincfi run`, followed children) the name is the original.
 
