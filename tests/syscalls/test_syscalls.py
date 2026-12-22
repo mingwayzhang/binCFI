@@ -326,7 +326,8 @@ def test_fork_during_executable_memory_updates(progs, cfi_runtime):
 
 def test_ldso_runs_static_program_from_the_store(progs, cfi_runtime):
     """docs/cases.md LDR-4: glibc's loader re-executes a static program by its path; the
-    binCFI loader's execve runs its store copy, or follows the mode."""
+    binCFI loader's execve runs its store copy; without one, deny stops when the loader opens
+    it and warn runs it as it is."""
     r = run(cfi_runtime, progs.static_cached, "x")
     assert (r.returncode, r.stderr) == (0, b""), r
     assert r.stdout.decode().startswith("child protected:"), r
