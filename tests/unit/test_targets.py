@@ -623,3 +623,31 @@ def test_constant_table_in_code_used_long_after_its_address_is_loaded(assemble):
     table = sym(a.image, "k_table")
     assert table not in a.targets.classes
     assert table not in a.reachable
+
+
+def test_switch_returns(assemble):
+    # M5c: returns the shadow stack checks leniently (runtime/lookup.s __bincfi_ret_sw):
+    # in a function that loads %rsp (setcontext), also when the `ret` is under the next FDE
+    # and reached by falling through (glibc's setcontext, docs/cases.md SS-1), and in code
+    # without unwind information. Ordinary returns stay strict.
+    from bincfi.analysis.targets import switch_returns
+
+    src = (
+        FUNC.format("sw1")
+        + "    mov 8(%rdi), %rsp\n    push %rcx\n    ret\n"
+        + END
+        + FUNC.format("sw2")
+        + "    mov 8(%rdi), %rsp\n    push %rcx\n"
+        + END
+        + "    .cfi_startproc\n    xor %eax, %eax\n    ret\n"
+        + END
+        + FUNC.format("plain")
+        + "    push %rbx\n    pop %rbx\n    ret\n"
+        + END
+        + "    .globl nofde\n    .type nofde,@function\nnofde:\n    ret\n"
+    )
+    img = ElfImage.from_path(assemble(src))
+    a = analyze(img)
+    rets = sorted(addr for addr, kind in a.branches.items() if kind is BranchKind.RET)
+    assert len(rets) == 4
+    assert switch_returns(a.dis, a.eh, a.branches) == {rets[0], rets[1], rets[3]}

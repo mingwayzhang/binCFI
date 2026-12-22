@@ -6,7 +6,7 @@ For how binCFI works inside, see [design.md](design.md).
 
 ## What binCFI does
 
-binCFI writes a **rewritten copy** of an x86-64 ELF program or library. In the copy, every `ret`, indirect `call` and indirect `jmp` is checked against the targets the binary analysis found. A hijacked transfer, for example a corrupted function pointer or return address, stops the process instead of running the attacker's choice of code.
+binCFI writes a **rewritten copy** of an x86-64 ELF program or library. In the copy, every `ret`, indirect `call` and indirect `jmp` is checked against the targets the binary analysis found. A hijacked transfer, for example a corrupted function pointer or return address, stops the process instead of running the attacker's choice of code. Returns are checked more strictly still: under the binCFI loader each thread keeps a **shadow stack** of the return addresses its calls pushed, and a return must go back exactly where its call came from.
 
 Three things make it work:
 
@@ -260,7 +260,8 @@ Aborted (core dumped)                     (exit status 134, SIGABRT)
 
 The message gives the kind of transfer, where it happened and where it tried to go. The kind is one of:
 
-- `ret`;
+- `ret`: the return address is not a valid return target;
+- `ret (return address changed; shadow stack)`: the return address is a valid return target, but not the one its call pushed;
 - `icall` (an indirect call);
 - `plt`;
 - a jump: `tail call`, `jump table` or `ijmp` (one the analysis could not label).
@@ -314,6 +315,7 @@ The system calls binCFI intercepts, and those it leaves alone, are listed in [sy
 - **Under `bincfi run`,** the auxiliary-vector entry `AT_EXECFN` names the loader. `/proc/self/exe` names the program.
 - **setuid/setgid programs:** `rewrite` never copies the set-id bits; an administrator grants them if wanted. A set-id copy runs with the loader ignoring your environment and store, so its libraries load unprotected, and it crashes at the first transfer into one of them.
 - **Very large libraries** such as libLLVM are currently too slow and memory-hungry to rewrite.
+- **The shadow stack** checks returns exactly where it can and falls back to the target check elsewhere: after a context switch (`swapcontext`, `setcontext`, coroutine libraries) for the frames below it, in signal handlers on an alternate stack for the frames below them, and in threads with stacks larger than `RLIMIT_STACK` for their deepest frames. It is turned off (with a warning unless `quiet`) when the program sets the `%gs` register (`arch_prctl(ARCH_SET_GS)`) or loads a library that writes it; `bincfi rewrite` says when a module does. Tools that rewrite return addresses at run time are reported as violations: **uretprobes** (`perf probe -x … %return`, bpftrace `uretprobe:`) on a protected process, and gcc's split stacks (`-fsplit-stack`, `__morestack`).
 - **Backtraces from inside the vDSO:** the vDSO (`clock_gettime`, `gettimeofday`, `time`) is called through a loader trampoline; an unwinder started inside the vDSO by a signal handler stops at that trampoline.
 - **Not supported:** 32-bit programs; modules built with kernel-style `-fsanitize=kcfi` (refused); the Intel CET shadow stack: rewritten copies are marked as not supporting it, so on a machine that enables it the protected process runs without it.
 - **Debugging:** gdb works on rewritten programs, but breakpoints on original addresses aren't redirected to the translated code yet.

@@ -59,10 +59,12 @@ __bincfi_rt_start:
 
 # vDSO trampolines (rt.c vdso_tramp): a call or jump from rewritten code to the vDSO's
 # function i goes to trampoline i instead (16 bytes apart, rt.c NVDSO and VDSO_STRIDE). It
-# calls the function with the arguments untouched, then returns to the caller through the
-# translation of its return address (rt_vdso_return checks it), so the vDSO never returns
-# into original code and its return pairs with the trampoline's call. The functions take
-# their arguments in registers only; %rax and %r11 are free at a function's entry.
+# calls the function with the arguments untouched; the function returns to the trampoline,
+# which then returns to its caller like any rewritten function: through this module's
+# __bincfi_ret (lookup.s), which pops the caller's shadow-stack entry or checks the return
+# address in the RET table. So the vDSO never returns into original code, and its return
+# pairs with the trampoline's call. The functions take their arguments in registers only;
+# %rax and %r11 are free at a function's entry; __bincfi_ret preserves %rax and %rdx.
 	.balign	16
 __bincfi_vdso_tramp:
 	.irp	i, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
@@ -75,15 +77,44 @@ __bincfi_vdso_tramp:
 	sub	$8, %rsp
 	call	*(%rax,%r11,8)
 	add	$8, %rsp			# (%rsp) = the caller's original return address
-	push	%rax				# the result, and %rdx in case it is 128-bit
+	call	__bincfi_ret
+	.byte	0x0f, 0x1f, 0x80		# nopl: the site, for a violation report
+	.long	.Lbincfi_vdso_common-__bincfi_base
+	ret
+
+# A clone-family child's first code in mode 1 (lookup.s __bincfi_clone_child jumps here
+# through the link page): rt_clone_child gives a thread its own ring, or a vfork child an
+# empty top. %rdi is the system call's first argument (clone's flags, clone3's arguments).
+# Preserves every register and the flags.
+	.type	__bincfi_child_init, @function
+__bincfi_child_init:
+	pushf
+	push	%rax
+	push	%rcx
 	push	%rdx
-	mov	16(%rsp), %rdi
-	sub	$8, %rsp
-	call	rt_vdso_return
-	add	$8, %rsp
-	mov	%rax, 16(%rsp)
+	push	%rsi
+	push	%rdi
+	push	%r8
+	push	%r9
+	push	%r10
+	push	%r11
+	push	%rbp
+	mov	%rsp, %rbp
+	mov	96(%rsp), %rdi			# the flags the site pushed (lookup.s BINCFI_CLONE)
+	and	$-16, %rsp
+	call	rt_clone_child
+	mov	%rbp, %rsp
+	pop	%rbp
+	pop	%r11
+	pop	%r10
+	pop	%r9
+	pop	%r8
+	pop	%rdi
+	pop	%rsi
 	pop	%rdx
+	pop	%rcx
 	pop	%rax
+	popf
 	ret
 
 # Replacements for ld.so's `syscall` instructions (openat, mmap, munmap, close), called

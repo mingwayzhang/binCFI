@@ -53,6 +53,7 @@ def cmd_rewrite(args: argparse.Namespace) -> int:
             keep_asm=args.keep_asm,
             interp=interp,
             relax=set(args.relax or ()),
+            debug_options=args.debug_options,
         )
     except (OSError, UnsupportedBinary, RewriteError, AssemblyError, ElfWriteError, ValueError) as exc:
         print(f"bincfi: {exc}", file=sys.stderr)
@@ -363,6 +364,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         metavar="SITE",
         help="let this indirect jump (original address) reach both target classes; repeatable",
+    )
+    p.add_argument(
+        "--debug-options",
+        action="store_true",
+        help="internal: the runtime in the copy (ld.so, a static program) honours BINCFI_DEBUG_RET=table|shadow"
+        " and BINCFI_DEBUG_RING=<entries> (tests, measurements)",
     )
     p.add_argument("-q", "--quiet", action="store_true", help="print nothing on success")
     p.set_defaults(func=cmd_rewrite)

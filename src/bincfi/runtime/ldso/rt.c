@@ -39,14 +39,19 @@ extern char __bincfi_sys_generic[] HID;   /* rt.s wrapper around rt_syscall */
 extern char __bincfi_rt_start[] HID;      /* ld.so's new entry point (rt.s) */
 extern char __bincfi_rt_orig_entry[] HID; /* ld.so's original entry point, absolute */
 extern char __bincfi_vdso_tramp[] HID;    /* rt.s: NVDSO trampolines, VDSO_STRIDE bytes apart */
+extern char __bincfi_child_init[] HID;    /* rt.s: a clone-family child's first code (rt_clone_child) */
 
 enum {
     SYS_write = 1, SYS_close = 3, SYS_fstat = 5, SYS_mmap = 9, SYS_mprotect = 10, SYS_munmap = 11,
     SYS_rt_sigprocmask = 14, SYS_pread64 = 17, SYS_getuid = 102, SYS_exit_group = 231,
     SYS_openat = 257, SYS_dup3 = 292, SYS_getpid = 39, SYS_getcwd = 79, SYS_open = 2, SYS_execve = 59,
     SYS_readlink = 89, SYS_fgetxattr = 193, SYS_readlinkat = 267, SYS_execveat = 322, SYS_pkey_mprotect = 329,
-    SYS_gettid = 186, SYS_tgkill = 234, SYS_rt_sigaction = 13,
+    SYS_gettid = 186, SYS_tgkill = 234, SYS_rt_sigaction = 13, SYS_exit = 60, SYS_arch_prctl = 158,
+    SYS_prlimit64 = 302,
 };
+enum { ARCH_SET_GS = 0x1001 };
+enum { MAP_PRIVATE = 2, MAP_ANONYMOUS = 0x20, MAP_NORESERVE = 0x4000, MAP_FIXED_NOREPLACE = 0x100000 };
+enum { SYS_getrandom = 318 };
 enum { PROT_READ = 1, PROT_WRITE = 2, PROT_EXEC = 4 };
 enum { ESRCH = 3, EACCES = 13 };
 enum { O_RDONLY = 0, O_WRONLY = 1, O_CREAT = 0x40, O_APPEND = 0x400, O_CLOEXEC = 0x80000 };
@@ -55,13 +60,15 @@ enum { AT_PHDR = 3, AT_PHNUM = 5, AT_BASE = 7, AT_ENTRY = 9, AT_SECURE = 23, AT_
 enum { PT_LOAD = 1, PT_NOTE = 4, PT_PHDR = 6, PT_BINCFI = 0x62434649 };
 enum { PAGE = 4096 };
 
-#define FORMAT 6
+#define FORMAT 7
 #define FLAG_STATIC 4 /* header flags: a static program carrying this runtime (rewrite/ldso.py) */
 #define FLAG_FFI 8    /* header flags: libffi, closure entries in ffi[] (rewrite/libffi.py) */
+#define FLAG_GS 16    /* header flags: the module writes %gs (the shadow stack goes off when it loads) */
+#define FLAG_DEBUG 32 /* header flags: this runtime honours BINCFI_DEBUG_RET and BINCFI_DEBUG_RING */
 #define MAP_FFI 0x1000000 /* mmap flags bit libffi's copy sets on its requests (rewrite/libffi.py) */
 #define STATE_MAGIC 0x5254494643424eUL /* "NBCFITR" */
 
-/* The binCFI header of a rewritten module (rewrite/emit.py, format 6). */
+/* The binCFI header of a rewritten module (rewrite/emit.py, format 7). */
 struct hdr {
     char magic[8];
     u32 format, flags;
@@ -89,10 +96,11 @@ enum { CLS_RET = 0, CLS_CALL = 1, CLS_IJMP = 2 };
 enum { MODE_WARN = 0, MODE_QUIET = 1, MODE_DENY = 2 };
 enum { FOLLOW_ON = 0, FOLLOW_WARN = 1, FOLLOW_OFF = 2 }; /* BINCFI_FOLLOW_EXEC */
 
-/* A GTT entry: absolute [lo, hi), load bias, the MTTs and the binCFI header (module-relative). */
+/* A GTT entry: absolute [lo, hi), load bias, the MTTs and the binCFI header (module-relative);
+   linked: its link page is filled (fill_link). */
 struct mod {
     u64 lo, hi, base;
-    u32 kind, mtt_ret, ret_log2, mtt_call, call_log2, hdr;
+    u32 kind, mtt_ret, ret_log2, mtt_call, call_log2, hdr, linked, pad;
 };
 
 #define MAXMODS 512
@@ -100,8 +108,8 @@ struct mod {
 #define MAXFDS 32
 #define MAXPATH 256
 /* The vDSO's functions that rewritten code may call: each through its trampoline in rt.s,
-   which calls the function and translates the return address (rt_vdso_return), so the vDSO
-   never returns into original code. */
+   which calls the function and returns through the caller's __bincfi_ret (the shadow stack,
+   or the table), so the vDSO never returns into original code. */
 #define NVDSO 16
 #define VDSO_STRIDE 16
 
@@ -132,6 +140,10 @@ struct state {
     char main[256];   /* the program's path when ld.so was run as the program (/proc/self/exe) */
     i32 follow, main_pending, anon_warned, nanon;
     u64 sig_orig[65], sig_xlat[65]; /* per signal: the handler the program gave, its translation */
+    i32 ss_mode;     /* 1: returns checked on the shadow stack; 0: by table (written to link pages) */
+    i32 pad1;
+    u64 ring_bytes;  /* a ring's size for the main thread and clone() threads */
+    u64 debug_ring;  /* BINCFI_DEBUG_RING (debug loaders only): every ring's size; 0: not set */
 };
 /* struct state is read-only except during an update; the last page of the area stays
    writable and holds the lock that serialises updates (ld.so's own hooks run under its load
@@ -393,16 +405,137 @@ static void mod_from_hdr(struct mod *m, u64 base, u64 lo, const struct hdr *h, u
     m->mtt_call = h->mtt_call;
     m->call_log2 = h->call_log2;
     m->hdr = (u32)hdr_vaddr;
+    m->linked = m->pad = 0;
 }
 
-/* Write the dispatcher addresses into a rewritten module's link page, then seal it. */
-static void fill_link(u64 page) {
+/* Write the dispatcher addresses and the return mode into a rewritten module's link page,
+   then seal it. The state is writable (rt_init, or an update). */
+static void fill_link(struct state *s, u64 page) {
     u64 *p = (u64 *)page;
     p[0] = (u64)__bincfi_dispatch_ret;
     p[1] = (u64)__bincfi_dispatch_call;
     p[2] = (u64)__bincfi_dispatch_ijmp;
     p[4] = (u64)__bincfi_sys_generic;
+    ((u8 *)page)[40] = (u8)s->ss_mode;
+    p[6] = (u64)__bincfi_child_init;
     sc3(SYS_mprotect, page, PAGE, PROT_READ);
+    for (i32 i = 0; i < s->nmods; i++)
+        if (s->mods[i].lo <= page && page < s->mods[i].hi) s->mods[i].linked = 1;
+}
+
+/* -- the shadow stack (M5c; docs/design.md) ---------------------------------------------- */
+
+/* Each thread's ring, at its %gs base (runtime/lookup.s, BINCFI_SS_*): a header page, then
+   16-byte entries {R', R'-R, slot}. Header: top 0, mask 8, saved top 16, the mapping 24 and
+   its size 32, the owner's tid 48. */
+enum { SS_TOP = 0, SS_MASK = 8, SS_SELF = 24, SS_SIZE = 32, SS_OWNER = 48, SS_ENT = 4096 };
+
+static inline u64 gs_get(u64 off) {
+    u64 v;
+    __asm__ volatile("mov %%gs:(%1), %0" : "=r"(v) : "r"(off) : "memory");
+    return v;
+}
+static inline void gs_set(u64 off, u64 v) { __asm__ volatile("mov %0, %%gs:(%1)" ::"r"(v), "r"(off) : "memory"); }
+static inline void gs_set32(u64 off, u32 v) { __asm__ volatile("movl %0, %%gs:(%1)" ::"r"(v), "r"(off) : "memory"); }
+
+/* A ring's size for a stack of `stack` bytes: one 16-byte entry per 16 bytes of stack (a
+   frame that calls uses at least that much, so the ring cannot wrap before the stack
+   overflows), a power of two between 16 KiB and 4 GiB. */
+static u64 ring_size(const struct state *s, u64 stack) {
+    if (s->debug_ring) return s->debug_ring;
+    u64 n = 16384;
+    while (n < stack && n < (4UL << 30)) n <<= 1;
+    return n;
+}
+
+/* Map a ring (guard page, header, entries, guard page; MAP_NORESERVE) owned by thread
+   `tid`; the header's address, or 0. It goes at a random page in [1 TiB, 126 TiB), not
+   next to the other mappings, so a leaked library or stack address does not give it away
+   (its address is otherwise only in the %gs base; /proc/self/maps shows it: M7). */
+static u64 ring_new(u64 bytes, u32 tid) {
+    u64 total = PAGE + PAGE + ((bytes + PAGE - 1) & ~(u64)(PAGE - 1)) + PAGE;
+    i64 r = -1;
+    for (int tries = 0; tries < 4 && (u64)r > (u64)-4096; tries++) {
+        u64 rnd = 0;
+        if (sc3(SYS_getrandom, (i64)&rnd, 8, 1 /* GRND_NONBLOCK */) != 8) break;
+        u64 lo = 1UL << 40, span = (126UL << 40) - lo - total;
+        u64 hint = (lo + rnd % span) & ~(u64)(PAGE - 1);
+        r = sc6(SYS_mmap, hint, total, 0, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+    }
+    if ((u64)r > (u64)-4096) r = sc6(SYS_mmap, 0, total, 0, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if ((u64)r > (u64)-4096) return 0;
+    u64 h = (u64)r + PAGE;
+    if (sc3(SYS_mprotect, h, total - 2 * PAGE, PROT_READ | PROT_WRITE) != 0) {
+        sc2(SYS_munmap, r, total);
+        return 0;
+    }
+    u64 *hp = (u64 *)h;
+    hp[SS_MASK / 8] = bytes - 1;
+    hp[SS_SELF / 8] = (u64)r;
+    hp[SS_SIZE / 8] = total;
+    hp[SS_OWNER / 8] = tid;
+    return h;
+}
+
+/* Give the calling thread a new ring at its %gs base; stops the process if it cannot. */
+static void ring_install(struct state *s, u64 bytes) {
+    u64 h = ring_new(bytes, (u32)sc0(SYS_gettid));
+    if (!h || sc2(SYS_arch_prctl, ARCH_SET_GS, h) != 0) {
+        say("cannot map a shadow stack for a thread", "", "");
+        sc1(SYS_exit_group, 127);
+    }
+}
+
+/* Mode 0 from now on: returns are checked by table only. For a %gs conflict (the program sets
+   %gs, or loads a module that writes it); the state is writable. Every module's link page
+   gets the new mode, and modules loaded later get it from fill_link. One way: the rings stay
+   where they are. */
+static void ss_disable(struct state *s, const char *why, const char *what) {
+    if (!s->ss_mode) return;
+    s->ss_mode = 0;
+    for (i32 i = 0; i < s->nmods; i++) {
+        const struct mod *m = &s->mods[i];
+        if (m->kind != K_REWRITTEN || !m->linked || !m->hdr) continue;
+        u64 page = m->base + ((const struct hdr *)(m->base + m->hdr))->link;
+        sc3(SYS_mprotect, page, PAGE, PROT_READ | PROT_WRITE);
+        ((u8 *)page)[40] = 0;
+        sc3(SYS_mprotect, page, PAGE, PROT_READ);
+    }
+    if (s->mode != MODE_QUIET) say("WARNING: shadow stack off, returns checked by table only: ", why, what);
+}
+
+/* A clone-family child in mode 1 (rt.s __bincfi_child_init), before it runs anything else.
+   Its %gs base is still its parent's. It may read nothing its parent can change meanwhile
+   (clone3's clone_args are in the parent's frame, which it reuses once clone3 returns), so
+   the site classified the clone in the flags before the system call, which the child
+   inherits: CF a copy of the parent's memory (no CLONE_VM), ZF a thread (CLONE_VM without
+   CLONE_VFORK), neither a vfork child (lookup.s BINCFI_CLONE; docs/cases.md SS-3). A copy has a copy of the
+   ring: it only becomes the child's. A vfork child shares the ring until it execs or exits,
+   and the parent restores its top afterwards: the child starts above an empty entry, so it
+   never drops the parent's entries. A thread gets a ring of its own, sized from
+   RLIMIT_STACK (glibc's default thread stack; a larger stack can wrap the ring, which costs
+   precision for its deepest frames, not correctness). */
+HID void rt_clone_child(u64 flags) {
+    struct state *s = ST();
+    if (flags & 1 /* CF */) {
+        gs_set(SS_OWNER, (u64)sc0(SYS_gettid));
+    } else if (flags & 0x40 /* ZF */) {
+        ring_install(s, s->ring_bytes);
+    } else {
+        u64 top = (gs_get(SS_TOP) + 16) & gs_get(SS_MASK);
+        gs_set(SS_TOP, top);
+        gs_set32(SS_ENT + top + 12, 0);
+    }
+}
+
+/* A thread's exit (60): its ring is unmapped first, with signals blocked (a handler would
+   use the ring). Only the ring's owner does it: a vfork child shares its parent's. */
+static void ring_release(struct state *s) {
+    if (!s->ss_mode || gs_get(SS_OWNER) != (u64)sc0(SYS_gettid)) return;
+    u64 all = ~0UL, base = gs_get(SS_SELF), size = gs_get(SS_SIZE);
+    sc4(SYS_rt_sigprocmask, 0 /* SIG_BLOCK */, &all, 0, 8);
+    sc2(SYS_arch_prctl, ARCH_SET_GS, 0);
+    sc2(SYS_munmap, base, size);
 }
 
 /* Look `target` up in one of a module's MTTs: translated target, or 0. */
@@ -472,16 +605,6 @@ HID u64 rt_dispatch(u64 target, i64 cls, u64 *r10) {
     u64 r = 0;
     if (cls != CLS_RET) r = mtt_lookup(&m, target, m.mtt_call, m.call_log2);
     if (!r && cls != CLS_CALL) r = mtt_lookup(&m, target, m.mtt_ret, m.ret_log2);
-    return r;
-}
-
-/* A vDSO trampoline's return (rt.s): the vDSO function returned to the trampoline, whose
-   caller's return address R is an original address. Its translation, which the trampoline
-   returns to, or a violation. */
-HID u64 rt_vdso_return(u64 ra) {
-    u64 unused;
-    u64 r = rt_dispatch(ra, CLS_RET, &unused);
-    if (!r) violation("ret", " from the vDSO", ra);
     return r;
 }
 
@@ -558,7 +681,7 @@ static i64 store_open(struct state *s, const u8 *bid, i32 bidlen, char *path, st
     }
     name[k] = 0;
     u64 n = cat(path, 0, 640, s->store);
-    n = cat(path, n, 640, "/f6/");
+    n = cat(path, n, 640, "/f7/");
     cat(path, n, 640, name);
     i64 sfd = sc4(SYS_openat, AT_FDCWD, path, O_CLOEXEC, 0);
     if (sfd < 0) return 0;
@@ -705,12 +828,13 @@ HID i64 rt_mmap(i64 addr, i64 len, i64 prot, i64 flags, i64 fd, i64 off) {
             m.hi = base + hi;
             m.base = base;
             m.kind = K_ORIGINAL;
-            m.mtt_ret = m.ret_log2 = m.mtt_call = m.call_log2 = m.hdr = 0;
+            m.mtt_ret = m.ret_log2 = m.mtt_call = m.call_log2 = m.hdr = m.linked = m.pad = 0;
         }
         add_mod(s, &m);
         e->registered = 1;
         e->base = base;
         if (e->kind == K_ORIGINAL) report_original(s, e);
+        if (e->kind == K_REWRITTEN && (e->hdr.flags & FLAG_GS)) ss_disable(s, e->path, " writes %gs");
     }
     if (e->kind == K_REWRITTEN && (prot & PROT_WRITE)) {
         u64 link = e->hdr.link; /* module-relative; in the data segment */
@@ -719,7 +843,7 @@ HID i64 rt_mmap(i64 addr, i64 len, i64 prot, i64 flags, i64 fd, i64 off) {
             if (e->load[i].vaddr <= link && link < e->load[i].vaddr + e->load[i].filesz)
                 link_off = e->load[i].off + (link - e->load[i].vaddr);
         if (link_off != ~0UL && (u64)off <= link_off && link_off + PAGE <= (u64)off + (u64)len)
-            fill_link(base + link);
+            fill_link(s, base + link);
     }
     end_update(&u);
     return r;
@@ -1146,6 +1270,17 @@ HID i64 rt_syscall(i64 nr, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5, i64 a6) {
     case SYS_munmap: {
         return unmap(s, (u64)a1, (u64)a2);
     }
+    case SYS_exit:
+        ring_release(s);
+        break;
+    case SYS_arch_prctl:
+        if (a1 == ARCH_SET_GS && s->ss_mode) {
+            struct upd u;
+            begin_update(&u);
+            ss_disable(s, "the program sets %gs", "");
+            end_update(&u);
+        }
+        break;
     }
     return sc6(nr, a1, a2, a3, a4, a5, a6);
 }
@@ -1180,14 +1315,15 @@ static void register_mapped(struct state *s, u64 base, const u8 *ph, u64 phnum, 
     if (kind == K_ORIGINAL && h) {
         mod_from_hdr(&m, base, base + (lo & ~(u64)(PAGE - 1)), h, (u64)h - base);
         add_mod(s, &m);
-        fill_link(base + h->link);
+        if (h->flags & FLAG_GS) ss_disable(s, "the program", " writes %gs");
+        fill_link(s, base + h->link);
         return;
     }
     m.lo = base + (lo & ~(u64)(PAGE - 1));
     m.hi = base + hi;
     m.base = base;
     m.kind = kind;
-    m.mtt_ret = m.ret_log2 = m.mtt_call = m.call_log2 = m.hdr = 0;
+    m.mtt_ret = m.ret_log2 = m.mtt_call = m.call_log2 = m.hdr = m.linked = m.pad = 0;
     add_mod(s, &m);
 }
 
@@ -1338,6 +1474,31 @@ HID void rt_init(u64 *sp) {
     u64 self = (u64)__bincfi_base;
     const struct hdr *h = (const struct hdr *)__bincfi_header;
     struct mod m;
+
+    /* The shadow stack: the main thread's ring, before any rewritten code runs. A loader
+       rewritten with --debug-options honours BINCFI_DEBUG_RET=table|shadow and
+       BINCFI_DEBUG_RING=<entries> (tests and measurements; ignored under AT_SECURE). */
+    s->ss_mode = 1;
+    s->debug_ring = 0;
+    if ((h->flags & FLAG_DEBUG) && !secure) {
+        const char *ret = getenv_(envp, "BINCFI_DEBUG_RET");
+        const char *ring = getenv_(envp, "BINCFI_DEBUG_RING");
+        if (ret && prefix(ret, "table")) s->ss_mode = 0;
+        if (ring && *ring >= '1' && *ring <= '9') {
+            u64 n = 0;
+            for (; *ring >= '0' && *ring <= '9' && n < (1UL << 28); ring++) n = n * 10 + (u64)(*ring - '0');
+            u64 b = 16;
+            while (b < n * 16) b <<= 1;
+            s->debug_ring = b;
+        }
+        if (ret || ring)
+            say("debug options: returns checked ", s->ss_mode ? "on the shadow stack" : "by table only",
+                s->debug_ring ? ", small rings" : "");
+    }
+    u64 lim[2] = {8UL << 20, 8UL << 20};
+    sc4(SYS_prlimit64, 0, 3 /* RLIMIT_STACK */, 0, lim);
+    s->ring_bytes = ring_size(s, lim[0]);
+    if (s->ss_mode) ring_install(s, s->ring_bytes);
     if (h->flags & FLAG_STATIC) {
         /* A static program carrying the runtime (docs/cases.md LDR-7): the only module, with
            the vDSO. Not followed into dynamically linked children: no loader path. */
@@ -1346,13 +1507,13 @@ HID void rt_init(u64 *sp) {
         } else {
             mod_from_hdr(&m, self, self, h, (u64)h - self);
             add_mod(s, &m);
-            fill_link(self + h->link);
+            fill_link(s, self + h->link);
         }
     } else {
         /* ld.so itself. */
         mod_from_hdr(&m, self, self, h, (u64)h - self);
         add_mod(s, &m);
-        fill_link(self + h->link);
+        fill_link(s, self + h->link);
 
         check_current(s, h, secure ? 0 : getenv_(envp, "BINCFI_SYSTEM_LOADER"));
 

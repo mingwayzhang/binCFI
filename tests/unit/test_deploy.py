@@ -51,7 +51,7 @@ def built(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
 
 
 def test_store_path_layout(tmp_path):
-    assert store.path_for(tmp_path, "44900829b3") == tmp_path / "f6" / "44" / "900829b3"
+    assert store.path_for(tmp_path, "44900829b3") == tmp_path / "f7" / "44" / "900829b3"
     with pytest.raises(ValueError):
         store.path_for(tmp_path, "../x")
     with pytest.raises(ValueError):
@@ -116,16 +116,17 @@ def test_ldso_syscall_sites():
 def test_libc_followed_syscall_sites():
     """M5: libc's execve, execveat, readlink(at), openat, mmap, mprotect, pkey_mprotect and
     munmap sites are hooked, and those whose number is not a constant; since the side plan
-    also rt_sigaction and rt_sigreturn (docs/cases.md LDR-6). read (`xor %eax,%eax`) and the
-    many other constant sites are not."""
+    also rt_sigaction and rt_sigreturn (docs/cases.md LDR-6); since M5c exit (the thread's
+    shadow-stack ring) and arch_prctl (ARCH_SET_GS). read (`xor %eax,%eax`) and the many
+    other constant sites are not. clone, clone3 and vfork are inline (BINCFI_CLONE), not hooked."""
     from bincfi.analysis.module import analyze
     from bincfi.rewrite import ldso
 
     a = analyze(ElfImage.from_path("/lib/x86_64-linux-gnu/libc.so.6"))
     numbers = ldso.syscall_numbers(a)
     hooked = ldso.followed_syscalls(a)
-    assert {numbers[s] for s in hooked} - {None} == {59, 322, 89, 267, 257, 9, 10, 329, 11, 13, 15}
-    assert 0 in numbers.values() and len(hooked) < len(numbers) // 10
+    assert {numbers[s] for s in hooked} - {None} == {59, 322, 89, 267, 257, 9, 10, 329, 11, 13, 15, 60, 158}
+    assert 0 in numbers.values() and len(hooked) < len(numbers) // 8
 
 
 @needs_gcc

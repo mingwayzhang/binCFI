@@ -7,7 +7,8 @@ binCFI changes no system call in the kernel and installs no seccomp filter. It h
 | Where | Which | Handler | Since |
 |---|---|---|---|
 | the loader (ld.so) | `openat`, `mmap`, `munmap`, `close` | `rt_openat`, `rt_mmap`, `rt_munmap`, `rt_close` | M3/M4 |
-| every rewritten module (libc, the program, all libraries; ld.so only for `execve`/`execveat`) | `execve`, `execveat`, `readlink`, `readlinkat`, `open`, `openat`, `mmap`, `mprotect`, `pkey_mprotect`, `munmap`; `rt_sigaction`, `rt_sigreturn` (format 6); and any site whose number is not a constant | `rt_syscall` | M5 |
+| every rewritten module (libc, the program, all libraries; ld.so only for `execve`/`execveat`) | `execve`, `execveat`, `readlink`, `readlinkat`, `open`, `openat`, `mmap`, `mprotect`, `pkey_mprotect`, `munmap`; `rt_sigaction`, `rt_sigreturn` (format 6); `exit`, `arch_prctl` (format 7); and any site whose number is not a constant | `rt_syscall` | M5 |
+| every rewritten module | `clone`, `vfork`, `clone3` (also with a number that is not a constant) | inline at the site (`lookup.s` `BINCFI_CLONE`), then rt.c `rt_clone_child` in the child | M5c |
 
 ## 1. How a site is chosen and called
 
@@ -22,7 +23,7 @@ binCFI changes no system call in the kernel and installs no seccomp filter. It h
 
 | Call | What binCFI does |
 |---|---|
-| `openat` (`rt_openat`) | Real `openat` first. If the file is ELF, it reads the build-id and looks up `<store>/f6/<2hex>/<rest>`. If a copy is found (regular file, owned by the user or root, not group- or other-writable, matching build-id in its binCFI header), it is `dup3`ed over the same fd: ld.so maps the rewritten copy while `l_name` keeps the original path. If not, the fd is recorded as *original*. While ld.so runs as the program, the first ELF it opens is the program, and its `/proc/self/fd/N` name is saved (§4). |
+| `openat` (`rt_openat`) | Real `openat` first. If the file is ELF, it reads the build-id and looks up `<store>/f7/<2hex>/<rest>`. If a copy is found (regular file, owned by the user or root, not group- or other-writable, matching build-id in its binCFI header), it is `dup3`ed over the same fd: ld.so maps the rewritten copy while `l_name` keeps the original path. If not, the fd is recorded as *original*. While ld.so runs as the program, the first ELF it opens is the program, and its `/proc/self/fd/N` name is saved (§4). |
 | `mmap` (`rt_mmap`) | A mapping of a recorded fd registers the module in the GTT: a rewritten module with its tables, an original one as `K_ORIGINAL`. Mapping the writable segment also fills the module's link page (lookup routines, slot 32). Originals follow the mode: `deny` exits 127 ("denied: not instrumented") **before** mapping; `warn` warns once per path; `quiet` says nothing. Since format 6 a mapped original faults at its first transfer to or from rewritten code. |
 | `munmap` (`rt_munmap`) | Real `munmap`, then the range is removed from the GTT (`dlclose`). |
 | `close` (`rt_close`) | The fd's record is dropped. |
@@ -90,6 +91,18 @@ A rewritten module's original code is not executable, so the kernel must never e
 
 Signals arriving while a vfork or posix_spawn child resets its handlers to `SIG_DFL` write nothing (only an address is recorded).
 
+## 5b. The shadow stack: `clone`, `vfork`, `clone3`, `exit`, `arch_prctl` (format 7)
+
+In mode 1 every thread has a ring at its `%gs` base (design.md, M5c). The main thread's is mapped by `rt_init` before any translated code runs, sized from `RLIMIT_STACK` (one 16-byte entry per 16 bytes of stack, a power of two from 16 KiB to 4 GiB), at a random address, with guard pages, `MAP_NORESERVE`.
+
+| Call | What binCFI does |
+|---|---|
+| `clone`, `vfork`, `clone3` | The `syscall` stays at its site, because a thread starts on its new stack at the next instruction: `BINCFI_CLONE` saves the ring's top, classifies the clone in the flags from what the parent can still read (CF: no `CLONE_VM`; ZF: `CLONE_VM` without `CLONE_VFORK`; neither: `CLONE_VFORK`), and makes the call. The parent (or an error) restores the top. The child calls `rt_clone_child` with the flags it inherited, and reads nothing else (cases.md SS-3): a copy of the memory (`fork`) makes the copied ring its own (owner tid); a thread maps a new ring, sized from `RLIMIT_STACK`, and sets its `%gs` base; a vfork child (vfork, posix_spawn) shares its parent's ring above an empty entry, so it never drops the parent's entries, and the parent's restored top drops whatever the child pushed. Sites with a number that is not a constant go through `__bincfi_syscall`, which does the same for 56, 58 and 435. |
+| `exit` (60) | A thread's ring is unmapped first, with signals blocked and the `%gs` base cleared, by its owner only (a vfork child shares its parent's). `exit_group` needs nothing. |
+| `arch_prctl(ARCH_SET_GS)` | The program takes `%gs`: every module's link page gets mode 0 (table check only), with a warning unless `quiet` ("shadow stack off, returns checked by table only: the program sets %gs"), and the call proceeds. One way; the rings stay mapped. A module that writes `%gs` itself (`wrgsbase`, a `%gs` load; reported by `bincfi rewrite`, header flag `FLAG_GS`) does the same when it is mapped, before any of its code runs. |
+
+Raw `clone` in code binCFI did not rewrite would give a thread its parent's ring; such code is not run in deny mode.
+
 ## 6. Concurrency
 
 - Before M5 only ld.so changed the GTT, under its own load lock. Since M5 any thread can.
@@ -101,7 +114,7 @@ Signals arriving while a vfork or posix_spawn child resets its handlers to `SIG_
 ## 7. Not handled (by design or out of scope)
 
 - Calls from code binCFI did not rewrite: uninstrumented libraries in `warn` mode, JIT code making raw `syscall`s. These are not intercepted.
-- `fork`, `vfork`, `clone`, `clone3`: not hooked; they need nothing beyond §6.
+- `fork`, `vfork`, `clone`, `clone3`: only the shadow stack's work at the site (§5b); the GTT needs nothing beyond §6.
 - `rt_sigaction`/`rt_sigreturn` only translate handler addresses and the resumed RIP (§5a); binCFI installs no signal handler of its own. SROP (forged signal frames) and `ptrace` are out of scope (§9). `process_vm_writev` respects page protection.
 - `io_uring`, writes to `/proc/self/mem`, `madvise`, `mremap`, `shmat`, `seccomp`: not checked yet; planned for M7 (§9).
 - Executable memory made by `mremap`, `shmat(SHM_EXEC)` or `personality(READ_IMPLIES_EXEC)`: not registered. This fails closed: transfers into such memory are violations.
@@ -133,6 +146,8 @@ An attacker in a protected process has a memory-write primitive and can make CFI
 | 5 | A `seccomp` filter that fakes `mprotect`'s result, then any GTT update | The state area is not made read-only again |
 | 6 | `io_uring` (`IORING_OP_MADVISE`, `IORING_OP_OPENAT`) | Holes 1 and 4 from inside the kernel, outside every hook |
 | 7 | ld.so's own `mprotect` sites | Not hooked |
+| 8 | Writing a thread's shadow-stack ring (M5c) | A return whose slot and original address match the top entry goes to the entry's R' without a table lookup, so a forged entry (with the return address on the stack) sends that return anywhere. The ring is at a random address known only to the `%gs` base, but `/proc/self/maps` shows it. Fixes: hide it (with the state area), or take R'−R from the stub's read-only `subq` (found from R': the `call` before it) instead of the ring, which bounds a forged entry to the RET table's targets |
+| 9 | `arch_prctl(ARCH_SET_GS)`, or loading a module that writes `%gs` (M5c) | Allowed by design: switches the process to the table check (§5b) |
 
 **Residual risks the M7 plan does not close:**
 

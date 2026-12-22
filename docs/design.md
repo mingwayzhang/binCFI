@@ -257,7 +257,7 @@ Every native entry the kernel or code binCFI does not rewrite could make is hand
 | **M5** (done) | **Special syscall handling** (`execve`/`execveat`, `mmap`/`mprotect` with execute permission, `munmap`, `/proc/self/exe`; `rt_sigaction` dropped, see the M5 section) | With `BINCFI_FOLLOW_EXEC=follow` (the default), children started by a protected process through `execve`, `system`, `popen`, `posix_spawn`, `vfork`+`exec` or `#!` scripts run protected. Static targets run their store copy; setuid targets and ones without a copy run as they are (since 2026-12-21 in every mode; before, deny refused them). A small JIT (memory made executable, then jumped to) is reported, or blocked in `deny` mode. `/proc/self/exe` gives the original path under `bincfi run`. The CLI app suite passes with `follow` (bash, git, perl and ssh all start child programs). |
 | **M5b** (done) | **Paired calls and returns** | Every call and return binCFI executes pairs (the pairing tracer finds no exception but native returns from code binCFI does not rewrite and the direct exits of jumps into another module); the stack shows original return addresses as before; all suites pass. |
 | **NX** (done) | **No executable original code** (side plan before M5c) | The overlay is gone and the original code segments are mapped without `PROT_EXEC`. The vDSO, signal handlers, static programs and libffi closures work in deny mode without entering original code; the pairing tracer finds no exception but the `ret $128` exits of checked jumps; all suites pass. |
-| **M5c** | **Software shadow stack** (default) | Returns to frames it tracks are checked exactly (a return address overwritten with another valid return target is caught); the table check stays for untracked frames and as a debug mode. Both modes pass the suites. |
+| **M5c** (done) | **Software shadow stack** (default) | Returns to frames it tracks are checked exactly (a return address overwritten with another valid return target is caught); the table check stays for untracked frames and as a debug mode. Both modes pass the suites. |
 | **M6** | **`bincfid` and `wait` mode** | Starting from an empty store, `BINCFI_UNINSTRUMENTED=wait bincfi run lynx …` instruments everything on demand (including NSS modules loaded with `dlopen`) and passes. With the service stopped, it falls back to `warn` with a clear message. Killing the service mid-rewrite is detected by the heartbeat timeout. Concurrent requests for the same library are done once. Requests from another uid, a tampered store file, a build-id mismatch and a setuid program are all rejected. Exec'd children (M5) also get instrumented on demand. |
 | **M7** | Hardening and evaluation | **binCFI's own memory is protected from the process (self-protection, see the M7 section): every attack in `tests/security/test_tamper.py` ends in a tamper report or a violation.** **The full app suite passes, including gimp, lyx, evince and gedit.** `.eh_frame` generated for translated code, so `pthread_cancel` and unwinding from signal handlers work. Benchmarks: sqlite speedtest1, Lua, Python, nginx with `wrk`. Report of the AIR metric, ROP-gadget reduction, overhead and size. |
 | **P2** | *(deferred)* C++ performance | To be planned after M7. |
@@ -369,8 +369,80 @@ Before M5b no call binCFI executed had a matching return: direct calls pushed th
 8. **Tests:** shape tests (`tests/unit/test_rewrite_shapes.py`: every call followed by its continuation, a call with nothing after it, `call *(%rax)` keeping every register, a call through the red zone; since format 6, the original code unchanged and not executable); a jump into another module (`tests/e2e/test_whole_process.py`); the pairing tracer (`tests/pairing/`, `--pairing`: `tracer.c` single-steps a process and checks every `ret` goes where its `call` pushed; since format 6 a whole process shows no exception but the `ret $128` exits of checked jumps); `scripts/retbench/run.py` (C++ microbenchmarks and a python loop, original vs whole process, against a revision).
 9. **Known gaps** (cases.md, "Known gaps after M5b"): the overlay gaps (targets without an entry, data inside code, the operand read twice) were closed by format 6; open are the unpredicted `ret $128` of checked jumps and the CET shadow stack.
 
-### M5c: Software shadow stack (planned)
-A per-thread ring of `{R', R'−R, slot}` entries reached through %gs, pushed by the call stubs; a return whose slot matches the top entry is checked exactly (R must match) and returns to R' without a table lookup; frames the ring does not track keep the table check, which also stays as an internal debug mode. This section is completed when it is built.
+### M5c: Software shadow stack (done 2026-12-22; `rewrite/emit.py`, `runtime/lookup.s`, `runtime/ldso/rt.c` and `rt.s`, `analysis/targets.py`)
+The default return check under binCFI's runtime (the loader, or a static program's embedded copy). Each thread keeps the return addresses its calls pushed; a return to a frame it tracks must go back exactly where its call came from, and goes there without a table lookup. Frames it does not track keep the RET-table check of M5b, which is also mode 0. Header format 7, store directory `f7`.
+
+1. **The ring.** One per thread, reached only through the `%gs` base: a header page (top, mask, the top saved around a clone, the mapping and its size, the owner's tid), then 16-byte entries `{R' u64, R'−R u32, slot u32}`, where slot is the low 32 bits of the address of the return-address slot. `top` is a masked byte offset, so the ring wraps and the oldest frames fall back to the table. One entry per 16 bytes of stack (a frame that calls uses at least that), a power of two from 16 KiB to 4 GiB, sized from `RLIMIT_STACK` for every thread (cases.md SS-3); `MAP_NORESERVE`, guard pages, at a random page in [1 TiB, 126 TiB). An entry with slot 0 is empty and means "nothing below is known": popped and dropped entries are zeroed, so a walk down the ring always stops.
+2. **Push**, in every call stub (M5b item 1), before the original return address is set (%rsp = F−8, R' at (%rsp)):
+   ```
+   .Lk_S:  cmpb $1, __bincfi_link_mode(%rip)   # mode 1: the shadow stack
+           jne  .Lq_S
+           call __bincfi_ss_push               # the shared push (lookup.s)
+   .Lq_S:  subq $(.Lr_S-R), (%rsp)             # the stack shows R; the push reads this imm32
+           jmp  f'                             # or the icall check
+   ```
+   `__bincfi_ss_push` spills three registers, drops the entries at or below the new slot (frames that are gone: a callee that left by a jump, or anything a return did not pop), moves `top` first and then writes `{R', R'−R, slot}`: R' from 8(%rsp), R'−R from the `subq`'s immediate, reached through its return address. The stub is 27 bytes. An inline push (126-byte stubs) was measured faster by 5–13% on whole programs and dropped for its size ("M5c performance" below). The non-PIE `movq $R,(%rsp)` form is gone; flags are dead at a call.
+3. **Return check** (`__bincfi_ret`), p = the address of the return-address slot:
+
+   | top entry | result |
+   |---|---|
+   | slot = p, R'−(R'−R) = (p) | pop, write R' to (p), return: the original `ret` pops it |
+   | slot = p, R differs | violation: "ret (return address changed; shadow stack)" |
+   | slot below p | a frame that is gone: drop it, look again |
+   | slot above p, or empty | a frame the ring does not track (a signal handler's return to the restorer, a frame entered without a call): the RET table |
+4. **Returns that switch stacks** (`__bincfi_ret_sw`): returns in a function that loads `%rsp` (setcontext, swapcontext, coroutine switches), reached from such a load by falling through or by direct branches (cases.md SS-1), or in code without unwind information (`analysis/targets.py` `switch_returns`; libc 32 of 6,123 returns, libstdc++ 15 of 3,903, ld.so 13 of 476). They drop a mismatching entry instead of reporting it, and a lenient return that matches no entry pushes an empty entry over the ring (cases.md SS-2): after a switch to a frame the ring does not track, no entry is known to belong to the new stack.
+5. **Jumps:** `__bincfi_ij` (unlabelled jumps: longjmp, libgcc's `eh_return`, which ends in `mov %rcx,%rsp; pop %rcx; jmp *%rcx`) drops the entries below its F. A same-stack unwind keeps the frames above its landing point tracked.
+6. **Threads and processes:** `clone`, `vfork` and `clone3` stay at their sites (`BINCFI_CLONE`): the site classifies the clone in RFLAGS before the system call, and the child, which inherits them, maps a new ring and sets its `%gs` base (a thread), shares its parent's ring above an empty entry (a vfork child; the parent restores its top afterwards) or takes the copied ring over (fork). `exit` unmaps the thread's ring with signals blocked. syscalls.md §5b.
+7. **Modes:** one byte per link page, written by `fill_link`: 1 under binCFI's runtime, 0 for a module loaded without it (it also has no dispatchers). `arch_prctl(ARCH_SET_GS)` and loading a module that writes `%gs` (`wrgsbase`, a `%gs` load: header flag `FLAG_GS`, reported by `bincfi rewrite`) switch every module to 0, with a warning unless `quiet`; one way. Static programs carry the runtime (LDR-7), so they run in mode 1 too (the plan left them in mode 0; the shape tests run in mode 1 this way).
+8. **Debug options** (internal): a loader rewritten with `bincfi rewrite <ld.so> --debug-options` (header flag `FLAG_DEBUG`) honours `BINCFI_DEBUG_RET=table|shadow` and `BINCFI_DEBUG_RING=<entries>` (small rings, to test wrapping), not under AT_SECURE, and says so on stderr. The production loader ignores both.
+9. **Security.** A return address overwritten at a tracked frame is caught even when the new value is a valid return target, which the table check let through (`tests/e2e/test_shadow_stack.py`: after longjmp, siglongjmp, exceptions, vDSO calls, threads, vfork/fork/posix_spawn and deep recursion). Residual:
+   - the write-back window between the check and the `ret`, as before;
+   - **the ring is ordinary writable memory:** a return whose entry matches goes to the entry's R' without a table lookup, so an attacker who can find the ring and write it can send that return anywhere. Its address is only in the `%gs` base and random, but `/proc/self/maps` shows it (M7, syscalls.md §9 hole 8). A cheap fix: take R'−R from the stub's read-only `subq` (reached from R' through the `call` before it) instead of the entry, which bounds a forged entry to the RET table's targets;
+   - a **stack pivot** to memory the ring has no entry for gets the table check: frames are known by address (test_stack_pivot);
+   - after a context switch the frames below it are table-checked (item 4); so are frames on an alternate signal stack's other side, and, after a wrap, a thread's deepest frames;
+   - slots compare by their low 32 bits: entries from another stack may be dropped or kept by chance (precision only, item 4), and an exact collision with a dead entry would be a false violation, which item 4 closes for switches;
+   - `arch_prctl(ARCH_SET_GS)` turns the shadow stack off (by design; syscalls.md §9 hole 9);
+   - tools that rewrite return addresses at run time are violations: uretprobes, gcc's split stacks (`__morestack`).
+10. **Performance:** see "M5c performance" below: within about 10% of M5b + NX on whole programs, faster where returns dominate.
+11. **Tests:** `tests/e2e/test_shadow_stack.py` and `shadow_stack.cc` (every shape in the three modes: shadow with the production loader, table and small rings with the debug loader; the overwritten return address after each; `ARCH_SET_GS`; a module with `wrgsbase`; the production loader ignoring the debug variables; a stack pivot); `test_rewrite_shapes` (the shape programs carry the runtime, so they all run in mode 1; SS-2's layout-independent shape; RW-7 widened); `test_targets::test_switch_returns` (SS-1). The pairing tracer passes as before.
+12. **Changed from the plan** (2026-12-20): thread rings are sized from `RLIMIT_STACK`, not `clone3`'s `stack_size`, which the child cannot read safely (SS-3); switches hide the ring (SS-2); static programs run in mode 1 (item 7); RW-7 parks red-zone pointers at F-48 (the push spills down to F-40); per-thread high-water marks and wrap counts under `BINCFI_LOG` were not built (the small-ring test checks wrapping); table mode runs on every push in `test_shadow_stack`, not as a weekly full-suite run (mode 0 is M5b's table check unchanged, and the debug loader's banner would need filtering in every suite); the push is the shared routine, as the plan expected (an inline push was measured and dropped for its size, below).
+
+**M5c performance** (2026-12-22; `scripts/retbench/run.py --base origin/main --macro --runs 5`, with both push variants while the inline push still existed: median of 5 runs, whole process under the rewritten loader in deny mode, i7-13650HX, WSL2). Times in seconds, ratio to the original in brackets. "M5b + NX" is main before M5c (`ec21db8`); "table" is M5c's code with returns checked by table only (debug loader, `BINCFI_DEBUG_RET=table`).
+
+| workload | original | M5b + NX | shadow, inline push (dropped) | shadow, push routine | table |
+|---|---|---|---|---|---|
+| direct_calls (140M call/return pairs) | 0.122 | 0.382 (3.1) | 0.455 (3.7) | 0.645 (5.3) | 0.469 (3.8) |
+| virtual_calls | 0.019 | 0.061 (3.2) | 0.073 (3.8) | 0.082 (4.2) | 0.063 (3.3) |
+| std_function | 0.026 | 0.091 (3.6) | 0.091 (3.6) | 0.105 (4.1) | 0.095 (3.7) |
+| ostringstream | 0.090 | 0.394 (4.4) | 0.333 (3.7) | 0.378 (4.2) | 0.401 (4.4) |
+| istringstream | 0.062 | 0.264 (4.3) | 0.228 (3.7) | 0.258 (4.2) | 0.278 (4.5) |
+| sort_comparator | 0.172 | 0.170 (1.0) | 0.171 (1.0) | 0.170 (1.0) | 0.168 (1.0) |
+| map_string | 0.111 | 0.418 (3.8) | 0.260 (2.3) | 0.280 (2.5) | 0.383 (3.5) |
+| throw_catch | 0.088 | 0.487 (5.6) | 0.473 (5.4) | 0.480 (5.5) | 0.496 (5.7) |
+| vdso_time | 0.003 | 0.108 (33.7) | 0.066 (20.6) | 0.070 (21.9) | 0.110 (34.4) |
+| python_loop | 0.142 | 0.742 (5.2) | 0.797 (5.6) | 0.839 (5.9) | 0.739 (5.2) |
+| python_mix (json, re, classes) | 0.798 | 3.552 (4.4) | 3.521 (4.4) | 3.725 (4.7) | 3.682 (4.6) |
+| perl_mix (hashes, regexes, subs) | 0.232 | 0.706 (3.0) | 0.692 (3.0) | 0.744 (3.2) | 0.744 (3.2) |
+| bash_loop | 0.440 | 2.088 (4.7) | 1.673 (3.8) | 1.774 (4.0) | 2.095 (4.8) |
+| sqlite (600k inserts, index, aggregates) | 0.425 | 1.935 (4.5) | 1.864 (4.4) | 2.013 (4.7) | 2.012 (4.7) |
+| sort, 1M lines | 0.347 | 1.192 (3.4) | 0.872 (2.5) | 1.008 (2.9) | 1.128 (3.3) |
+| xz -1 | 0.338 | 0.662 (2.0) | 0.630 (1.9) | 0.636 (1.9) | 0.665 (2.0) |
+| gzip -6 | 0.511 | 0.595 (1.2) | 0.628 (1.2) | 0.653 (1.3) | 0.610 (1.2) |
+| openssl sha512 | 0.232 | 0.239 (1.0) | 0.235 (1.0) | 0.238 (1.0) | 0.237 (1.0) |
+
+Translated code and tables (bytes; the original code is unchanged and not counted):
+
+| module (call sites) | M5b + NX | inline push (dropped) | push routine |
+|---|---|---|---|
+| libc (13,974) | 2,556,672 | 4,270,656 (+67%) | 2,767,936 (+8%) |
+| libstdc++ (20,046) | 2,415,936 | 4,997,504 (+107%) | 2,731,904 (+13%) |
+| python3.12 (54,931) | 5,245,760 | 11,883,648 (+127%) | 6,056,704 (+15%) |
+
+- **On whole programs the shadow stack (push routine) is within about 10% of M5b + NX** (python 4.4x → 4.7x, perl 3.0x → 3.2x, sqlite 4.5x → 4.7x, gzip 1.2x → 1.3x, xz and openssl equal), and faster where returns dominate: bash 4.7x → 4.0x, sort 3.4x → 2.9x, map_string 3.8x → 2.5x, the stream sections 4.4x → 4.2x, `time()` 33.7x → 21.9x (the trampoline's return is now a ring match). A tracked return compares a slot and an address instead of probing the RET table.
+- **It costs on the smallest calls:** direct_calls 2.7 → 4.6 ns per call/return pair (original 0.9 ns), virtual calls and the python loop 13–31%, where the RET probe hits in L1 and every call now also runs the push routine.
+- **The inline push, dropped:** faster or equal on every workload, 5–13% on the call-heavy whole programs (python 3.73 → 3.52 s, sqlite 2.01 → 1.86 s, sort 1.01 → 0.87 s) and 29% on direct_calls. It inlines the routine's work in every stub, with R' and R'−R as constants instead of loads, but makes the translated code 54–96% larger than the routine (126-byte against 27-byte stubs; libc 4.3 MB against 2.8 MB, python3.12 11.9 MB against 6.1 MB). Not worth it (2026-12-22); M5d's push does less work.
+- **Table mode** (M5c's code, no ring) is M5b + NX within noise but on direct_calls (3.8x against 3.1x): the stub's mode test.
+- **What is left is mostly indirect transfers and the unwinder:** throw_catch 5.4x, the interpreters 4–5.6x, sqlite 4.4x (indirect calls through the CALL table, `ret $128` exits of checked jumps; phase B of the side plan and the read-only call memo are the next steps).
 
 ### M6: `bincfid` and `wait` mode
 1. `src/bincfi/daemon/`, one module per component of the design above:
