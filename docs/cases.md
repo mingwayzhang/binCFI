@@ -685,8 +685,9 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   message.
 - **Fix:** first `bincfi run` decided the launch itself (a static program ran as its store
   copy, which is self-contained). Since M5 the loader's own `execve` site is hooked like
-  every module's (rt.c `exec_follow`): a static target runs as its store copy, or the mode
-  applies (in deny mode the loader already stops when it opens the program). `bincfi run`
+  every module's (rt.c `exec_follow`): a static target runs as its store copy. Without one,
+  deny mode stops already when the loader opens the program; in warn mode it runs as it is,
+  with a warning (exec following is best effort since 2026-12-21). `bincfi run`
   always goes through the loader again.
 - **Why the store copy and not the loader:** a static program has no interpreter; its
   rewritten copy needs none (`deploy.interpreter_for`), and its IFUNC resolvers are handled
@@ -869,6 +870,13 @@ Open:
   that returns into rewritten code faults too. Deny mode is the supported configuration.
 - **`PROT_EXEC` on a module's own original pages** (`mprotect`) is not refused; it would
   make original code executable again. M7, with the other self-protection items.
+- **A followed child with a cleared environment finds no store** (coreutils `env/env-null`):
+  the parent redirects it through the loader because the parent's store has its copy, but
+  the child's loader finds the store from its own environment, and with no `HOME` there is
+  none: its libraries load as originals and it faults. Exec following could pass the store
+  on, or not redirect such a child.
+- **An original library preloaded into a rewritten program** (`LD_PRELOAD` of a shim
+  built on the spot: 3 coreutils tests) faults in warn mode; on-demand rewriting is M6.
 - **`call *d(%rsp,%reg,s)`** with an index that makes the operand overlap the return
   address's bytes is not handled (RW-7 covers base-only `%rsp` operands); compilers do
   not emit it.

@@ -30,8 +30,9 @@ copies of executables name `/tmp/bc<uid>-<hash>/ld` as their interpreter, a syml
 suite's loader standing in for `/lib64/ld-bincfi64.so.2` (the directory must be the user's
 own, mode 0700).
 
-Programs started by a protected process run unprotected until M5 (exec following), so each
-step runs the program under test directly.
+Programs started by a protected process run protected when the store has them (M5, exec
+following; the `children` scenario checks it) and as they are otherwise. Each step still runs
+the program under test directly.
 
 ## Scenarios (CLI, M4)
 

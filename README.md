@@ -28,21 +28,23 @@ Compiler and hardware CFI leave a gap in the programs a Linux system actually ru
 binCFI enforces CFI on binaries as they are shipped:
 
 - **No rebuild, no special hardware:** closed-source and old binaries included, on any x86-64 CPU.
-- **The whole process:** the executable, every shared library, `ld.so`, plugins loaded with `dlopen`, and the programs it starts.
+- **The whole process:** the executable, every shared library, `ld.so`, plugins loaded with `dlopen`, and the programs it starts (best effort: those rewritten ahead of time).
 - **Coverage is checked:** in deny mode, a module binCFI has not rewritten does not run.
 - **The policy is independent of the build:** it is applied to the deployed binary and can be tightened without recompiling.
 
 ## Status
 
-In development; milestones M0–M5 are done:
+In development; milestones M0–M5 and M5b are done, and original code no longer executes:
 
 - **Whole-process protection:** executables, all their libraries and `ld.so` are rewritten.
 - **Two ways to run:** directly (`./prog.cfi`) or through `bincfi run`.
-- **Child programs are followed through `exec`:** `system`, `popen`, `posix_spawn`, scripts.
+- **Original code is never executed:** a rewritten copy keeps every original byte, but only its translated code runs.
+- **Calls and returns pair**, so the CPU's return predictor keeps working.
+- **Child programs are followed through `exec`** (`system`, `popen`, `posix_spawn`, scripts) when the store has them; others run as they are.
 - **`/proc/self/exe`** names the program.
-- **Generated code** (JITs) is reported, or refused in deny mode.
+- **Generated code** (JITs) isn't supported (refused in deny mode); libffi closures (python `ctypes`) work.
 
-Next: on-demand rewriting through a background service (M6), then hardening and evaluation (M7). Progress and decisions: [PROGRESS.md](PROGRESS.md).
+Next: a software shadow stack for precise returns (M5c), on-demand rewriting through a background service (M6), then hardening and evaluation (M7). Progress and decisions: [PROGRESS.md](PROGRESS.md).
 
 **Security status: a research prototype, not for production use yet.**
 - **Coarse-grained:** it enforces the coarse-grained BinCFI policy, as in the paper.
