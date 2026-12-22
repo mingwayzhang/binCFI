@@ -1,8 +1,12 @@
 # SPDX-License-Identifier: BSD-2-Clause
 """The instrumented loader's module check (docs/design.md, "Modules that aren't instrumented"):
-store lookups when ld.so opens a module, the GTT kept up to date across dlopen/dlclose, one
-warning per original module (or none, or a stop before its code runs), and the cases where a
-store file must not be used.
+store lookups when ld.so opens a module, the GTT kept up to date across dlopen/dlclose, a
+warning for each original module when it is mapped (or none, or a stop before its code runs),
+and the cases where a store file must not be used.
+
+A rewritten module's original code is not executable, so the first native entry of an
+original module into one (plugin c's constructor calling libc, a return into its caller)
+faults: in warn and quiet mode the process fails closed after the warning.
 
 Every process here is the binCFI loader running a program (`ld.so.cfi prog args`), with
 libc rewritten in the store (the `cfi_runtime` fixture); the host program and plugins a and
@@ -23,6 +27,7 @@ import pytest
 
 from bincfi import store
 from bincfi.rewrite.rewriter import rewrite
+from tests.conftest import SYSTEM_LOADER
 
 HOST = r"""
 #define _GNU_SOURCE
@@ -120,6 +125,10 @@ def warned(stderr: bytes) -> list[bytes]:
     return WARN_ORIGINAL.findall(stderr)
 
 
+def faulted(r: subprocess.CompletedProcess) -> bool:
+    return r.returncode == -signal.SIGSEGV
+
+
 def test_dlopen_dlclose_rewritten_plugins(progs, cfi_runtime):
     """a, a again, then b: each dlclose removes the module from the GTT, and the next module
     (often mapped at the same address) is looked up through its own tables."""
@@ -130,18 +139,16 @@ def test_dlopen_dlclose_rewritten_plugins(progs, cfi_runtime):
     assert (after.returncode, after.stdout, after.stderr) == (0, before.stdout, b""), after
 
 
-def test_original_plugin_is_reported_once(progs, cfi_runtime):
-    argv = [progs.host, "reload", progs.c, progs.c, progs.a]
-    before = original(*argv)
-    after = cfi_runtime.run(argv)
-    assert (after.returncode, after.stdout) == (0, before.stdout), after
+def test_original_plugin_is_reported_then_faults(progs, cfi_runtime):
+    after = cfi_runtime.run([progs.host, "reload", progs.a, progs.c])
+    assert faulted(after), after
+    assert after.stdout == original(progs.host, "reload", progs.a).stdout  # not "plugin c loaded"
     assert warned(after.stderr) == [str(progs.c).encode()], after.stderr
 
 
 def test_quiet_mode_says_nothing(progs, cfi_runtime):
     after = cfi_runtime.run([progs.host, "reload", progs.c], env=cfi_runtime.env(BINCFI_UNINSTRUMENTED="quiet"))
-    assert (after.returncode, after.stderr) == (0, b""), after
-    assert b"plugin c loaded" in after.stdout
+    assert faulted(after) and after.stderr == b"", after
 
 
 def test_deny_stops_before_the_constructor(progs, cfi_runtime):
@@ -160,7 +167,7 @@ def test_deny_allows_a_fully_instrumented_process(progs, cfi_runtime):
 def test_log_file(progs, cfi_runtime, tmp_path):
     log = tmp_path / "bincfi.log"
     after = cfi_runtime.run([progs.host, "reload", progs.c], env=cfi_runtime.env(BINCFI_LOG=str(log)))
-    assert (after.returncode, after.stderr) == (0, b""), after
+    assert faulted(after) and after.stderr == b"", after
     assert re.findall(rb"^binCFI: WARNING: not instrumented, CFI not enforced: (.*) \(pid \d+\)$", log.read_bytes(), re.M) == [str(progs.c).encode()]
 
 
@@ -175,21 +182,12 @@ def test_call_into_a_plugin_body_is_stopped(progs, cfi_runtime):
 
 
 def test_ld_preload(progs, cfi_runtime):
-    for lib, expect in [(progs.c, [str(progs.c).encode()]), (progs.a, [])]:
-        after = cfi_runtime.run([progs.host, "reload", progs.b], env=cfi_runtime.env(LD_PRELOAD=str(lib)))
-        assert after.returncode == 0, after
-        assert f"plugin {lib.name[8]} loaded".encode() in after.stdout
-        assert warned(after.stderr) == expect, after.stderr
-
-
-def test_nss_module_loaded_by_dlopen_is_reported(progs, cfi_runtime):
-    nss = Path("/lib/x86_64-linux-gnu/libnss_systemd.so.2")
-    conf = Path("/etc/nsswitch.conf")
-    if not nss.exists() or not conf.exists() or not re.search(r"^passwd:.*\bsystemd\b", conf.read_text(), re.M):
-        pytest.skip("needs passwd: ... systemd in /etc/nsswitch.conf")
-    after = cfi_runtime.run([progs.host, "pw", "bincfi-no-such-user"])
-    assert (after.returncode, after.stdout) == (0, b"none\n"), after
-    assert any(w.endswith(b"/libnss_systemd.so.2") for w in warned(after.stderr)), after.stderr
+    after = cfi_runtime.run([progs.host, "reload", progs.b], env=cfi_runtime.env(LD_PRELOAD=str(progs.a)))
+    assert after.returncode == 0 and after.stdout.startswith(b"plugin a loaded\n"), after
+    assert warned(after.stderr) == [], after.stderr
+    after = cfi_runtime.run([progs.host, "reload", progs.b], env=cfi_runtime.env(LD_PRELOAD=str(progs.c)))
+    assert faulted(after) and after.stdout == b"", after  # c's constructor, before main
+    assert warned(after.stderr) == [str(progs.c).encode()], after.stderr
 
 
 @pytest.fixture
@@ -197,7 +195,7 @@ def own_store(progs, cfi_runtime, tmp_path):
     """A store of this test's own (libc, host, a, b copied from the shared one), to damage."""
     from tests.conftest import SYSTEM_LIBC, CfiRuntime
 
-    rt = CfiRuntime(cfi_runtime.loader, tmp_path / "store")
+    rt = CfiRuntime(cfi_runtime.loader, tmp_path / "store", cfi_runtime.short_loader)
     for orig in (SYSTEM_LIBC, progs.host, progs.a, progs.b):
         src = store.lookup(cfi_runtime.store, orig)
         dst = store.path_for(rt.store, _bid(orig))
@@ -212,12 +210,23 @@ def _bid(path: Path) -> str:
     return ElfImage.from_path(path).build_id
 
 
+def test_nss_module_loaded_by_dlopen_is_reported(progs, own_store):
+    """In a store without NSS modules (the session store may have them: tests/e2e)."""
+    nss = Path("/lib/x86_64-linux-gnu/libnss_systemd.so.2")
+    conf = Path("/etc/nsswitch.conf")
+    if not nss.exists() or not conf.exists() or not re.search(r"^passwd:.*\bsystemd\b", conf.read_text(), re.M):
+        pytest.skip("needs passwd: ... systemd in /etc/nsswitch.conf")
+    after = own_store.run([progs.host, "pw", "bincfi-no-such-user"])
+    assert faulted(after), after
+    assert any(w.endswith(b"/libnss_systemd.so.2") for w in warned(after.stderr)), after.stderr
+
+
 def test_stale_store_file_is_not_used(progs, own_store):
     """A store file whose binCFI header names another build-id (here: b's copy at a's name)."""
     a_copy = store.path_for(own_store.store, _bid(progs.a))
     shutil.copy2(store.path_for(own_store.store, _bid(progs.b)), a_copy)
     after = own_store.run([progs.host, "reload", progs.a])
-    assert (after.returncode, after.stdout) == (0, original(progs.host, "reload", progs.a).stdout), after
+    assert faulted(after) and b"plugin a loaded" not in after.stdout, after
     assert f"binCFI: WARNING: stale store file ignored (build-id differs): {a_copy}\n".encode() in after.stderr
     assert warned(after.stderr) == [str(progs.a).encode()]
 
@@ -227,29 +236,29 @@ def test_store_file_writable_by_others_is_not_used(progs, own_store, mode):
     a_copy = store.path_for(own_store.store, _bid(progs.a))
     os.chmod(a_copy, mode)
     after = own_store.run([progs.host, "reload", progs.a])
-    assert after.returncode == 0, after
+    assert faulted(after), after
     assert b"binCFI: WARNING: unsafe store file ignored" in after.stderr
     assert warned(after.stderr) == [str(progs.a).encode()]
 
 
 def test_empty_store_reports_every_module(progs, cfi_runtime, tmp_path):
-    """BINCFI_STORE pointing at an empty directory: nothing is found, every module is original."""
+    """BINCFI_STORE pointing at an empty directory: nothing is found, every module but the
+    loader is original (and the first return into the loader faults)."""
     empty = tmp_path / "empty"
     empty.mkdir()
     after = cfi_runtime.run([progs.host, "reload", progs.a], env=cfi_runtime.env(BINCFI_STORE=str(empty)))
-    assert after.returncode == 0, after
+    assert faulted(after), after
     names = {Path(w.decode()).name for w in warned(after.stderr)}
-    assert {"host", "libplug_a.so", "libc.so.6"} <= names, after.stderr
+    assert {"host", "libc.so.6"} <= names, after.stderr
 
 
-def test_wrong_loader_is_reported_once(progs, cfi_runtime, tmp_path):
-    """A rewritten program run by the system loader: its link page is empty."""
+def test_wrong_loader_fails_closed(progs, cfi_runtime, tmp_path):
+    """A rewritten program run by the system loader stops before any of its code runs: the
+    loader jumps to the original entry point, which is not executable in the copy."""
     copy = tmp_path / "host.cfi"
     rewrite(progs.host, copy)
-    after = original(copy, "reload", progs.a, progs.b)
-    assert after.returncode == 0, after
-    assert after.stdout == original(progs.host, "reload", progs.a, progs.b).stdout
-    assert after.stderr.count(b"binCFI: WARNING: not loaded by the binCFI loader") == 1, after.stderr
+    after = original(SYSTEM_LOADER, copy, "reload", progs.a, progs.b)
+    assert (after.returncode, after.stdout) == (-signal.SIGSEGV, b""), after
 
 
 def test_stale_loader_is_reported(progs, cfi_runtime):
@@ -309,7 +318,7 @@ def test_kernel_loaded_original_program_is_reported(progs, cfi_runtime, short_lo
     exe.write_bytes(bytes(data))
     exe.chmod(0o755)
     after = original(exe, "reload", progs.a, env=cfi_runtime.env())
-    assert after.returncode == 0, after
+    assert faulted(after), after
     assert warned(after.stderr) == [str(exe).encode()], after.stderr
 
 

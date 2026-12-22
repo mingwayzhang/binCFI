@@ -25,7 +25,7 @@ Policy names: RET table = RA|EH|CK|CC; CALL table = ES|CK|CC. Sites are labelled
 | TGT | Target discovery: the RA, EH, ES and CK classes |
 | LBL | Labelling of indirect jumps (policy B) |
 | RW | Translated code |
-| OVL | Overlay of the original code in the rewritten file |
+| OVL | Overlay of the original code in the rewritten file (removed: header format 6) |
 | LDR | Instrumented loader |
 | DEP | Deployment: modules that a process loads |
 
@@ -488,9 +488,10 @@ Open cases, and residue that was explained but not changed, are listed at the en
   `jmp *-8(%rsp)`.
 - **Why:** at function boundaries the red zone and flags are dead; inside a function they
   are not.
-- **Since M5b:** the routine is called and returns to the site, which runs the original
-  jump again into the target's overlay jmp (design.md, M5b); `ret $128` remains for targets
-  in another module (RW-8) and for modules where some target has no overlay jmp.
+- **Since M5b:** the routine is entered by a call from the site (paired). M5b first had the
+  site run the original jump again into the target's overlay jmp; since format 6 there is
+  no overlay, and every jump routine ends in `ret $128` to the translation of the target it
+  checked (design.md, "No executable original code").
 - **Test:** `test_rewrite_shapes::test_jump_table_keeps_red_zone_and_flags`.
 - **Commit:** 11b8a21.
 
@@ -534,6 +535,8 @@ Open cases, and residue that was explained but not changed, are listed at the en
 - **Why:** the user's decision, to keep the design simple. No Ubuntu 24.04 binary uses kCFI
   (byte scan of 3,170 ELF files). clang `cfi-icall` and `cfi-vcall` compare pointer values,
   which transparent calls keep, so those binaries still rewrite.
+- **Since format 6:** the original code is no longer overwritten, so the first symptom is
+  gone (the hashes stay readable); the refusal is kept.
 - **Test:** `test_kcfi.py`.
 - **Commit:** 11b8a21.
 
@@ -558,9 +561,9 @@ Open cases, and residue that was explained but not changed, are listed at the en
 - **Transfer:** checked indirect jump whose target is in another module (M5b).
 - **Where:** found by review: longjmp (libc into the program), exception landing pads
   (libgcc into libstdc++ or the program), cross-module tail calls through memory.
-- **Shape:** the jump routine only checks the target, and the site runs the original jump
-  again into the target's overlay jmp. The rewriter checks that every target of *its*
-  module has one; another module's targets are not its to check.
+- **Shape (M5b):** the jump routine only checked the target, and the site ran the original
+  jump again into the target's overlay jmp. The rewriter checked that every target of *its*
+  module had one; another module's targets were not its to check.
 - **Symptom:** a target without an overlay jmp in the other module (an `int3`, or preserved
   original bytes) would trap or run unchecked original code. Forced in the test: SIGTRAP.
 - **Fix:** a target outside the module leaves the routine with `ret $128` to the
@@ -568,11 +571,20 @@ Open cases, and residue that was explained but not changed, are listed at the en
 - **Why:** the translation is correct whatever the other module's overlay holds. The
   routine was entered by a call, so the return stack buffer stays aligned; only that
   return is mispredicted.
+- **Since format 6:** every jump, in the module or not, leaves this way (there is no
+  overlay to re-run into). The test needs no forced `int3` any more: the other module's
+  original code is not executable, so a jump that reached it would fault.
 - **Test:** `test_whole_process::test_jump_into_another_module_goes_to_the_translation`;
   the pairing tracer counts these exits as "jumps".
 - **Commit:** the M5b commit (2026-12-20).
 
 ## Overlay
+
+**Superseded (header format 6, 2026-12-21).** The overlay was removed: a copy keeps every
+original byte and maps its original code without `PROT_EXEC`, and nothing enters original
+code natively any more (design.md, "No executable original code"; LDR-5 to LDR-8). The
+entries are kept for their IDs; the tests they name (`test_overlay.py`) went with the
+overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the original.
 
 ### OVL-1 Unreachable "instructions" are not overwritten
 - **Where:** corpus `datatext`. The data after a `ret` even contains `90` and `cc` bytes.
@@ -657,8 +669,11 @@ Open cases, and residue that was explained but not changed, are listed at the en
 - **Transfer:** a cross-module lookup in a rewritten module loaded by the system ld.so.
 - **Fix:** the link page is filled only by the binCFI loader, so a null pointer means the
   wrong loader. The module warns once and lets the transfer through.
-- **Test:** `test_modcheck::test_wrong_loader_is_reported_once`.
-- **Commit:** 9ec659f.
+- **Since format 6:** a copy under the system ld.so stops before any of its code runs (the
+  loader enters the original entry point and initializers, which are not executable): it
+  fails closed. The null-page path remains for a link page reverted at run time (M7).
+- **Test:** `test_modcheck::test_wrong_loader_fails_closed`.
+- **Commit:** 9ec659f; the no-executable-original-code commit (2026-12-21).
 
 ### LDR-4 glibc's loader re-executes a static program
 - **Transfer:** `execve` by ld.so itself: `ld.so.cfi PROG` (`bincfi run`) with a static PROG.
@@ -675,9 +690,112 @@ Open cases, and residue that was explained but not changed, are listed at the en
   always goes through the loader again.
 - **Why the store copy and not the loader:** a static program has no interpreter; its
   rewritten copy needs none (`deploy.interpreter_for`), and its IFUNC resolvers are handled
-  in the copy itself (TGT-7).
+  in the copy itself (TGT-7). Since format 6 the copy carries the loader's runtime (LDR-7).
 - **Test:** `test_deploy::test_run_static_program`, `test_syscalls::test_ldso_runs_static_program_from_the_store`.
 - **Commit:** the direct-execution commit (2026-12-19); closed by M5.
+
+### LDR-5 The vDSO returns natively
+- **Transfer:** calls into the vDSO (`clock_gettime`, `gettimeofday`, `time`, `getcpu`),
+  from libc's `dl_vdso_*` pointers (`call *%rax`) and from PLT jumps an IFUNC resolved into
+  the vDSO; the vDSO's `ret`.
+- **Where:** every process; found when the original code became non-executable.
+- **Shape:** the vDSO is the kernel's code and cannot be rewritten. A call pushes the
+  original return address R (transparent calls, RW-4), and the vDSO returns to R natively.
+- **Symptom:** with the overlay, R's entry jmp took the return to R'; without it, R is not
+  executable. The pairing tracer also counted every vDSO return as a mismatch.
+- **Fix:** at start-up rt.c reads the vDSO's exported functions (`STT_FUNC` in its dynamic
+  symbol table, at most 16, `__vdso_sgx_enter_enclave` left out: it takes stack arguments)
+  into the sealed state page. Each has a 16-byte trampoline in rt.s that calls it and
+  then replaces its own return address, R, with R's translation (`rt_vdso_return`, RET
+  class). The dispatcher maps a call or jump to an exported entry to its trampoline; any
+  other vDSO address is a violation (before: let through).
+- **Why:** the vDSO returns into the loader, which is rewritten code's to translate; no
+  original address is entered. The vsyscall page needs nothing: no module covers it, so a
+  transfer there was already a violation.
+- **Cost:** an unwinder walking out of the vDSO from a signal handler stops at the
+  trampoline, which has no FDE.
+- **Test:** `test_whole_process::test_vdso_through_the_loader` (20,000 rounds of the four
+  calls, both call paths; the vDSO's ELF header as a target is a violation); the pairing
+  tracer (`--pairing`) allows no mismatch.
+- **Commit:** the no-executable-original-code commit (2026-12-21).
+
+### LDR-6 Signal handlers and `rt_sigreturn`
+- **Transfer:** the kernel entering a signal handler; `rt_sigreturn` resuming at the
+  frame's RIP.
+- **Where:** every program that installs a handler; found when the original code became
+  non-executable. vim installs `SIG_ERR` (-1) as its SIGTSTP handler, which the kernel
+  accepts.
+- **Shape:** `sigaction` passes the handler's original address, which the kernel enters
+  natively. A handler may also set the frame's RIP (`uc_mcontext.gregs[REG_RIP]`) to an
+  original address before returning.
+- **Symptom:** the handler, or the resumed code, is not executable.
+- **Fix:** `rt_sigaction` (13) and `rt_sigreturn` (15) join the hooked set
+  (`rewrite/ldso.py`). `rt_sigaction` gives the kernel the handler's translation (a
+  CALL-class target, else a violation) and the program the address it gave (`oldact`, from
+  the per-signal tables in the state page). `sa_restorer` stays original: the kernel pushes
+  it as the handler's return address, and the handler's rewritten `ret` translates it
+  (`__restore_rt` is CK, in the RET class). `rt_sigreturn` must run at the site's stack
+  pointer, where the kernel reads the frame: the generic hook drops its own frame, calls
+  `rt_sigreturn_fix` (an original RIP in a rewritten module becomes its translation, CALL
+  then RET table; a translated RIP stays) and makes the system call there (rt.s; lookup.s's
+  no-loader path also drops its frame). A handler with bit 63 set (`SIG_ERR`) is no user
+  address under 4- or 5-level paging: it is passed through, and a delivery faults as in
+  the original. Any other handler outside every module stays a violation (executable memory
+  binCFI does not track, such as `shmat(SHM_EXEC)`, must not be entered unchecked).
+- **Why:** the kernel only ever enters translations, and the program sees only original
+  addresses, as with return addresses (RW-4).
+- **Test:** `test_whole_process::test_signal_handlers` (`signal`, `SA_SIGINFO`, `oldact`,
+  `SIG_DFL`/`SIG_IGN`/`SIG_ERR`, a handler resuming at a label; a handler that is not a
+  function entry is a violation); the vim app scenario.
+- **Commit:** the no-executable-original-code commit (2026-12-21).
+
+### LDR-7 Static programs carry the runtime
+- **Transfer:** the kernel entering a static program (static or static-pie) at `e_entry`;
+  the program's vDSO calls, signals and `execve`.
+- **Where:** static programs (TGT-7); found when the original code became non-executable.
+- **Shape:** a static program has no loader, so nothing translates its entry point, its
+  vDSO returns or its signal handlers.
+- **Symptom:** the kernel's jump to the original `e_entry` faults.
+- **Fix:** the rewriter links rt.c/rt.s and the state pages into a static program's copy
+  too (`ldso.is_static_program`, `prepare_static`), with entry `__bincfi_rt_start` and
+  header flag 4 (static). rt_init registers the program from `AT_PHDR`, fills its link
+  page, and skips the loader-only steps (stale-loader check, main-program registration, the
+  loader's path for exec following).
+- **Why:** one runtime for both: LDR-5, LDR-6 and exec following work in static programs
+  as in dynamic ones. Dynamic executables keep their original `e_entry`: ld.so enters it
+  through a checked jump, which goes to the translation.
+- **Limitation:** a static program's dynamically linked children are not followed (it has
+  no loader path to give them).
+- **Test:** `test_deploy::test_static_program_carries_the_runtime` (static and static-pie:
+  vDSO, signals, threads; output compared).
+- **Commit:** the no-executable-original-code commit (2026-12-21).
+
+### LDR-8 libffi closures (ctypes)
+- **Transfer:** a call to a libffi closure: ctypes `CFUNCTYPE` callbacks, GObject
+  introspection, any `ffi_closure_alloc` user.
+- **Where:** libffi.so.8.1.4 (`ffi_prep_closure_loc`, template at file offset 0x9414);
+  found with a python ctypes `qsort` callback.
+- **Shape:** libffi asks `mmap` for writable and executable memory (or a dual mapping of a
+  temporary file) and writes a trampoline per closure: `[endbr64;] lea -N(%rip),%r10;
+  jmp *M(%rip)`, then the address of `ffi_closure_unix64` or its SSE variant.
+- **Symptom:** before: executable memory outside any module (refused in deny mode;
+  python's ctypes raises MemoryError). Generated code is not supported.
+- **Fix:** the rewriter recognises libffi (`rewrite/libffi.py`: `ffi_prep_closure_loc` and
+  the template's bytes) and records its closure entries (the code addresses
+  `ffi_prep_closure_loc` takes with `lea`, at most 3) in the header (`ffi[3]`, flag 8).
+  libffi's PLT/GOT transfers to `mmap`/`mmap64` set a marker bit in the flags argument
+  (`orl $0x1000000,%ecx`); rt strips it, maps the memory without `PROT_EXEC` and
+  registers it as K_FFI. A call or jump into K_FFI must hold the exact template followed
+  by one of a rewritten libffi's listed entries: the dispatcher returns that entry's
+  translation and sets the caller's saved `%r10` to the trampoline's address, as the `lea`
+  would. Anything else there is a violation.
+- **Why:** the trampolines are interpreted, never run, so deny mode stays strict and no
+  generated code executes. The marker is no security boundary: a K_FFI region allows only
+  what a direct call to a listed entry allows. A closure installed as a signal handler is a
+  violation (the kernel cannot set `%r10`).
+- **Test:** `test_whole_process::test_libffi_closures` (closures called through `qsort`
+  and directly; a forged trampoline is a violation); `test_libffi.py`.
+- **Commit:** the no-executable-original-code commit (2026-12-21).
 
 ## Deployment: what deny mode caught
 
@@ -723,46 +841,34 @@ Open cases, and residue that was explained but not changed, are listed at the en
 
 ### Known gaps after M5b (2026-12-21)
 
-Measured on the app suite's 561 modules (75.2 MB of original code) with
-`scripts/overlay_stats.py --store`; none of these showed up in any test run.
+Measured on the app suite's 561 modules (75.2 MB of original code) with the overlay
+statistics script (removed with the overlay). **Closed by format 6** (no overlay; the
+original code is unchanged and not executable):
 
-- **Targets without an overlay entry: 9 targets in 3 modules, each left as `int3`.** Python
-  3.12's `_decimal` (0x247d6: a 1-byte `ret` that is a target, with the next target 1 byte
-  later) and `_testcapi` (2 return addresses), and python3-cryptography's
-  `_rust.abi3.so` (6 entries of a jump table 4 bytes apart: no room, no island left in
-  reach, and a chain would stop at each entry's `jmp`). binCFI installs no SIGTRAP handler,
-  so control arriving there kills the process with SIGTRAP; nothing translates it. Not
-  reachable through binCFI: the rewriter sees the missing entries and sends those modules'
-  jumps to the translation (`ret $128`), jumps from other modules always go to the
-  translation (RW-8), and calls and returns always do. Reachable only by native entry from
-  code binCFI does not rewrite: a callback from an uninstrumented module (warn or quiet
-  mode), or a JIT stub returning there. Options if it matters: let chains follow a direct
-  `jmp` to its destination's entry (would cover the 6 in `_rust`), or a SIGTRAP handler in
-  the loader limited to these addresses (the paper's approach, dropped to avoid owning
-  SIGTRAP).
-- **Data inside code read through a computed pointer.** The overlay keeps the operands of
-  RIP-relative reads (libcrypto: 130 ranges, 2,528 bytes of constant tables in `.text`),
-  every jump table it found, undecoded gaps and unreachable decoded bytes. Data that is
-  reached only through a computed pointer and that the sweep decoded as reachable code is
-  overwritten in `--original-code int3` mode. The rewriter reports candidates ("data
-  pointers into decoded code"): libc 3 (function entries used as data: harmless), python3.12
-  1 and gdb 37 (values such as 0x420001, 0x4e614e, 0x524542 that look like integers or
-  ASCII falling inside the code range), not verified one by one. `--original-code keep`
-  removes the risk.
-- **The overlay is relied on for 9.75% of the original code** (entry jumps 9.64%, islands
-  0.11%, chains 1,711 bytes); the other changed bytes (89.91%) are `int3` fill. 84% of the
-  entries serve return addresses only, which since M5b only native returns from unrewritten
-  code use (the vDSO, JIT code, uninstrumented modules); they cannot be dropped, since which
-  calls reach unrewritten code is not known statically.
-- **Cross-module jumps are not paired** (RW-8): longjmp, exception landing pads and
-  cross-module tail calls end their lookup with `ret $128` (one misprediction; the return
-  stack buffer stays aligned). A header flag saying "every target has an entry" would let
-  the dispatcher pair them; not done.
-- **Operand read twice** by checked jumps inside functions (form B): a racing write to a
-  pointer in writable memory between the check and the re-run reaches some overlay entry,
-  i.e. a target of some class but not necessarily of the site's policy. Accepted (user
-  2026-12-20), like the write-back window of returns (R' sits on the stack between the
-  check and the `ret`).
+- ~~Targets without an overlay entry~~: 9 targets in 3 modules (Python 3.12's `_decimal`
+  and `_testcapi`, python3-cryptography's `_rust.abi3.so`) were left as `int3`, reachable
+  only by native entry from unrewritten code. Nothing enters original code natively now.
+- ~~Data inside code read through a computed pointer~~: data that the sweep decoded as
+  reachable code could be overwritten with `int3`. Every original byte now stays as it is
+  (`test_rewrite_shapes::test_original_code_unchanged_and_not_executable`).
+- ~~The overlay is relied on for 9.75% of the original code~~ (entry jumps, islands,
+  chains; 89.91% more was `int3` fill).
+- ~~Operand read twice by checked jumps inside functions~~: form B no longer re-runs the
+  jump; the routine returns to the translation of the value it checked.
+
+Open:
+
+- **Checked jumps are not predicted** (RW-2, RW-8): every tail call, jump table and
+  unlabelled jump ends its lookup with `ret $128` (one misprediction; the return stack
+  buffer stays aligned). Phase B of the side plan: translated jump tables, and
+  `jmp *%reg` through a dead register.
+- **A copy runs only under binCFI's runtime** (user decision, 2026-12-21: fail closed).
+  Under a stock loader it faults at its entry point. In warn and quiet mode an
+  uninstrumented module is reported when it is mapped, and its first native entry into a
+  rewritten module (a call into libc, a return, a callback) faults; generated (JIT) code
+  that returns into rewritten code faults too. Deny mode is the supported configuration.
+- **`PROT_EXEC` on a module's own original pages** (`mprotect`) is not refused; it would
+  make original code executable again. M7, with the other self-protection items.
 - **`call *d(%rsp,%reg,s)`** with an index that makes the operand overlap the return
   address's bytes is not handled (RW-7 covers base-only `%rsp` operands); compilers do
   not emit it.

@@ -9,8 +9,8 @@
 // left by longjmp or an exception); an entry at p must hold the address the ret goes to.
 // A ret through a slot no call pushed (a signal handler returning to its restorer) is
 // "untracked". A `ret $128` (c2 80 00) is counted apart, as a "jump": binCFI's jump routines
-// end that way when they go to the translation directly (a target in another module,
-// runtime/lookup.s). Each mismatch and untracked ret is printed as
+// end that way, going to the translation of the target they checked (runtime/lookup.s;
+// every checked jump since header format 6). Each mismatch and untracked ret is printed as
 //   mismatch <ret address> <file@offset or mapping of the ret> -> <target> expected <pushed value>
 //   untracked <ret address> <file@offset or mapping of the ret> -> <target>
 // and the last line is the summary:

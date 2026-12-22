@@ -9,8 +9,9 @@
 #   __bincfi_{ret,call}_shift, __bincfi_{ret,call}_mask   their hash parameters
 # Everything is RIP-relative, so the code needs no relocations in PIE modules.
 #
-# Calling protocol (format 5). Every routine is called from its site and returns there, so
-# calls and returns pair and the return stack buffer predicts every return. The call is
+# Calling protocol (format 6). Every routine is called from its site and, but for the jump
+# routines, returns there, so calls and returns pair and the return stack buffer predicts
+# every return. The call is
 # followed by a 7-byte `nopl <site>(%rax)` (0f 1f 80, then the original site's module offset)
 # that a violation report reads. On entry, (%rsp) points at that nop and 8(%rsp) holds the
 # original branch target. "F" is the stack pointer the original branch would have left at
@@ -24,18 +25,14 @@
 #            pushq OP; call __bincfi_icall; nopl;                  F = rsp+8
 #            lea 8(%rsp),%rsp; jmp *-8(%rsp)
 #            8(%rsp) := the target's translation, which the site jumps to
-#   jumps    lea -128(%rsp),%rsp; pushq OP; call __bincfi_{tail,jtab,ij}; nopl;   F = rsp+144
-#            lea 136(%rsp),%rsp; <the original jmp>
-#            a target in this module is only checked: the routine preserves every register
-#            and the flags, and the original jump runs again and enters its target through
-#            the target's overlay jmp (rewrite/overlay.py). Its operand is a register, or
-#            memory the jump reads again (a jump table, a vtable).
+#   jumps    lea -128(%rsp),%rsp; pushq OP; call __bincfi_{tail,jtab,ij}; nopl   F = rsp+144
+#            the routine preserves every register and the flags and ends with `ret $128`
+#            to the target's translation: it pops the translation and the 128 bytes of red
+#            zone together. The return stack buffer stays aligned (one call, one return)
+#            but that return is mispredicted.
 #
-# The jump routines end with `ret $128` to the translated target instead (which keeps the
-# return stack buffer aligned but is mispredicted) for a target in another module, whose
-# overlay this module cannot vouch for, and for every target in a module where some target
-# has no overlay jmp (rewrite/rewriter.py checks): that module is assembled with
-# __bincfi_jump_reexec = 0.
+# The original code is not executable (rewrite/rewriter.py): every transfer goes to a
+# translation.
 #
 # Which routine a site calls is its policy (docs/design.md, "Policy"): an indirect jump
 # labelled a tail call or a jump-table dispatch calls __bincfi_tail or __bincfi_jtab, which
@@ -157,20 +154,10 @@
 .else
 	BINCFI_LOOKUP __bincfi_mtt_call, __bincfi_call_shift, __bincfi_call_mask, .Ljother\@, .Ljbad\@
 .endif
-.Ljfound\@:
-.if __bincfi_jump_reexec
-	mov	-32(%rsp), %rax
-	add	$0x7f, %al			# OF := (%al == 1)
-	sahf
-	mov	-8(%rsp), %rax
-	mov	-16(%rsp), %rcx
-	mov	-24(%rsp), %rdx
-	ret					# the site runs the original jump again
-.endif
-.Ljfar\@:					# %rax = translation: jump there directly
+.Ljfound\@:					# %rax = translation: go there
 	mov	%rax, 8(%rsp)
 	mov	-32(%rsp), %rax
-	add	$0x7f, %al
+	add	$0x7f, %al			# OF := (%al == 1)
 	sahf
 	mov	-8(%rsp), %rax
 	mov	-16(%rsp), %rcx
@@ -183,9 +170,9 @@
 	BINCFI_LOOKUP __bincfi_mtt_ret, __bincfi_ret_shift, __bincfi_ret_mask, .Ljbad\@, .Ljbad\@
 	jmp	.Ljfound\@
 .endif
-.Ljother\@:					# another module, whose overlay this one cannot (RW-8)
-	BINCFI_OTHER \slot, .Ljbad\@		# vouch for: always to the translation
-	jmp	.Ljfar\@
+.Ljother\@:					# another module: the dispatcher's translation
+	BINCFI_OTHER \slot, .Ljbad\@
+	jmp	.Ljfound\@
 .Ljbad\@:
 	lea	\kind(%rip), %rdi
 	jmp	.Lbincfi_report
@@ -270,7 +257,10 @@ __bincfi_syscall:
 	test	%rcx, %rcx
 	jz	1f
 	jmp	*%rcx
-1:	syscall
+1:	cmp	$15, %eax			# rt_sigreturn reads the signal frame at %rsp:
+	jne	2f				# make it at the site's %rsp (it does not return)
+	lea	136(%rsp), %rsp
+2:	syscall
 	ret
 
 # The module was not loaded by the binCFI loader (its link page is empty, and writable):

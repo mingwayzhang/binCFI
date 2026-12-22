@@ -5,14 +5,11 @@ predicts.
 
 Opt-in (`--pairing`): single-stepping a whole process takes a few seconds per program.
 
-Expected exceptions:
-  - code binCFI does not rewrite returns natively to the original return address R while
-    the call pushed its translation R' (the vDSO: `time()`). The overlay jmp at R then
-    enters R';
-  - a checked jump to another module ends its lookup routine with `ret $128` to the
-    translated target (runtime/lookup.s): counted as "jumps" (here longjmp, from libc into
-    the program). The routine was entered by a call, so the return stack buffer stays
-    aligned.
+Expected exception: a checked jump ends its lookup routine with `ret $128` to the translated
+target (runtime/lookup.s): counted as "jumps" (here jump tables, and longjmp from libc into
+the program). The routine was entered by a call, so the return stack buffer stays aligned.
+The vDSO is called through the loader's trampolines, which return to their caller and then
+translate the vDSO's return (docs/cases.md LDR-5), so it pairs too.
 """
 
 from __future__ import annotations
@@ -57,7 +54,8 @@ def test_static_program_pairs(assemble, tmp_path, tracer, kind, shape):
     rewrite(assemble(PRELUDE + body, kind=kind), copy)
     p, s, bad = trace(tracer, [copy])
     assert p.returncode == 0, p.stdout
-    assert s["rets"] > 0 and s["matched"] == s["rets"], p.stdout
+    assert s["rets"] > 0 and s["matched"] + s["jumps"] == s["rets"], p.stdout
+    assert (s["jumps"] > 0) == (shape == "jump_table"), p.stdout  # each dispatch: `ret $128`
     assert not bad
 
 
@@ -81,7 +79,7 @@ int main(void) {
     qsort(v, 64, sizeof v[0], cmp);          /* callbacks from libc */
     if (!setjmp(jb)) deep(10);               /* frames left by longjmp */
     char buf[64];
-    snprintf(buf, sizeof buf, "%d %d", v[63], time(NULL) > 0);   /* time(): the vDSO */
+    snprintf(buf, sizeof buf, "%d %d", v[63], time(NULL) > 0);   /* time(): the vDSO, through the loader */
     puts(buf);
     return strcmp(buf, "63 1") != 0;
 }
@@ -97,8 +95,9 @@ def test_whole_process_pairs(cfi_runtime, tmp_path, tracer):
     p, s, bad = trace(tracer, [cfi_runtime.loader, prog], env=cfi_runtime.env(BINCFI_UNINSTRUMENTED="deny"))
     assert p.returncode == 0, p.stdout[-2000:]
     assert "63 1" in p.stdout
-    # Every mismatch is a native return from the vDSO.
-    assert bad and all(" [vdso] -> " in line for line in bad), "\n".join(bad[:20])
+    # The vDSO returns to its trampoline in the loader, which returns to the caller through
+    # the translation: no native return into original code, so nothing mismatches.
+    assert not bad, "\n".join(bad[:20])
     assert s["matched"] + s["mismatched"] + s["untracked"] + s["jumps"] == s["rets"]
     assert s["untracked"] == 0, p.stdout[-2000:]
     assert s["jumps"] >= 1  # longjmp: libc's jump into the program

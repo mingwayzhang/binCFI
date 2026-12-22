@@ -3,10 +3,10 @@
 
 Layout, shared with the instrumented ld.so (runtime/ldso/rt.c, swap_in):
 
-    <root>/f5/<first two hex digits of the build-id>/<remaining hex digits>
+    <root>/f6/<first two hex digits of the build-id>/<remaining hex digits>
     <root>/overrides/<build-id>
 
-`f5` is the binCFI header format the loader understands. The loader looks a module up by
+`f6` is the binCFI header format the loader understands. The loader looks a module up by
 the build-id of the file it opened and uses the store copy only if it is a regular file
 owned by the user (or root), not writable by group or others, and carries the same build-id
 in its binCFI header.
@@ -26,7 +26,7 @@ from pathlib import Path
 
 from bincfi.elf import ElfImage
 
-FORMAT_DIR = "f5"
+FORMAT_DIR = "f6"
 OVERRIDES_DIR = "overrides"
 
 

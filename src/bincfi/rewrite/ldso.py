@@ -6,6 +6,11 @@ ld.so is rewritten like any module, plus:
   - rt.c, compiled with `gcc -S`, and rt.s are assembled into its code segment;
   - its openat, mmap, munmap and close `syscall` instructions call the runtime's hooks;
   - its entry point becomes rt.s's __bincfi_rt_start, which runs rt_init first.
+
+A static program's copy carries the same runtime (docs/cases.md LDR-7): it has no loader,
+and the runtime is what makes the vDSO, signal handlers and executable memory work without
+executable original code. Its `syscall` sites are hooked like any module's (FOLLOWED), and
+rt_init registers only the program itself and the vDSO.
 """
 
 from __future__ import annotations
@@ -30,8 +35,9 @@ HOOKED = {257: "__bincfi_sys_openat", 9: "__bincfi_sys_mmap", 11: "__bincfi_sys_
 # numbers, or with a number that is not a constant, call the module's __bincfi_syscall stub,
 # which goes to the loader's rt_syscall through the link page (a plain `syscall` without the
 # binCFI loader): execve, execveat (exec following), readlink, readlinkat, openat, open
-# (/proc/self/exe), mmap, mprotect, pkey_mprotect, munmap (executable memory).
-FOLLOWED = frozenset({59, 322, 89, 267, 257, 2, 9, 10, 329, 11})
+# (/proc/self/exe), mmap, mprotect, pkey_mprotect, munmap (executable memory), rt_sigaction
+# (the kernel enters handlers at their translation), rt_sigreturn (a RIP a handler set).
+FOLLOWED = frozenset({59, 322, 89, 267, 257, 2, 9, 10, 329, 11, 13, 15})
 # In ld.so, whose loading system calls have their own hooks: only its execve (it re-executes
 # a static program it was asked to run, docs/cases.md LDR-4).
 LDSO_FOLLOWED = frozenset({59, 322})
@@ -71,6 +77,11 @@ def is_ldso(image: ElfImage) -> bool:
     return (image.soname or "").startswith("ld-linux")
 
 
+def is_static_program(image: ElfImage) -> bool:
+    """A statically linked executable (static or static-pie): no interpreter."""
+    return image.kind in ("exec", "pie") and image.interp is None and image.entry != 0 and not is_ldso(image)
+
+
 @functools.lru_cache(maxsize=4)
 def runtime_source(state_size: int = STATE_PAGES * PAGE) -> str:
     """rt.c compiled to assembly that can be pasted into a module's code section, followed
@@ -104,6 +115,7 @@ class LdsoRuntime:
     source: str  # assembly for the runtime
     state: int  # module-relative address of rt.c's struct state
     state_size: int
+    static: bool = False  # a static program's copy, not ld.so's
 
 
 def syscall_numbers(a: Analysis) -> dict[int, int | None]:
@@ -155,3 +167,8 @@ def prepare(a: Analysis, state: int) -> LdsoRuntime:
     if missing:
         raise RuntimeBuildError(f"ld.so: no syscall site found for {', '.join(sorted(missing))}")
     return LdsoRuntime(hooks, runtime_source(), state, STATE_PAGES * PAGE)
+
+
+def prepare_static(a: Analysis, state: int) -> LdsoRuntime:
+    """The runtime for a static program's copy (is_static_program)."""
+    return LdsoRuntime(followed_syscalls(a), runtime_source(), state, STATE_PAGES * PAGE, static=True)

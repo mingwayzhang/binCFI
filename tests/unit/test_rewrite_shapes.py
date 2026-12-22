@@ -186,7 +186,7 @@ pick:
 @pytest.mark.parametrize("kind", KINDS)
 def test_jump_table_keeps_red_zone_and_flags(assemble, tmp_path, kind):
     r = check_same(assemble, tmp_path, JUMP_TABLE_RED_ZONE, kind)
-    assert r.stats.kinds["jtab"] == 1 and r.jump_reexec
+    assert r.stats.kinds["jtab"] == 1
 
 
 @pytest.mark.parametrize("kind", KINDS)
@@ -726,18 +726,37 @@ desc: .quad 0, 0
 
 
 @pytest.mark.parametrize("kind", KINDS)
-def test_jumps_without_overlay_entries_end_in_ret_128(assemble, tmp_path, kind, monkeypatch):
-    # A module where some target has no overlay jmp cannot run a checked jump again into
-    # it: its jump routines end in `ret $128` to the translation instead (runtime/lookup.s).
-    from bincfi.rewrite import rewriter
+def test_original_code_unchanged_and_not_executable(assemble, tmp_path, kind):
+    # The copy keeps every original byte and maps the original segments without PROT_EXEC.
+    # The program reads its own code through a computed pointer (data inside code, or an
+    # unwinder reading instructions): it sees the original bytes, which the overlay used to
+    # replace with a jump at every indirect target (docs/cases.md, "Known gaps after M5b").
+    from bincfi.elf import ElfImage
+    from bincfi.elf import constants as C
 
-    real = rewriter.build_overlay
-
-    def missing_entry(*args, **kwargs):
-        o = real(*args, **kwargs)
-        o.preserved_targets.append(0)  # pretend: one target without an entry
-        return o
-
-    monkeypatch.setattr(rewriter, "build_overlay", missing_entry)
-    r = check_same(assemble, tmp_path, JUMP_TABLE_RED_ZONE, kind)
-    assert r.stats.kinds["jtab"] == 1 and not r.jump_reexec
+    body = r"""
+    .globl _start
+_start:
+    lea f(%rip), %rax               # f is a code-pointer target
+    add $1, %rax                    # computed: not itself a constant
+    cmpl $0x90909090, (%rax)        # f's second to fifth bytes
+    jne 9f
+    call f
+    SAY ok
+    EXIT 0
+9:  EXIT 3
+    .type f, @function
+f:  ret
+    nop; nop; nop; nop
+    ret
+"""
+    original, copy, result = build_and_rewrite(assemble, tmp_path, body, kind)
+    assert (run(copy).returncode, run(copy).stdout) == (0, b"ok\n")
+    before, after = ElfImage.from_path(original), ElfImage.from_path(copy)
+    for seg in before.load_segments:  # all but the ELF header (entry, header table offsets)
+        lo, hi = max(seg.offset, 64), seg.offset + seg.filesz
+        assert after.data[lo:hi] == before.data[lo:hi]
+    originals = after.load_segments[: len(before.load_segments)]  # the new ones come after them
+    assert [s.vaddr for s in originals] == [s.vaddr for s in before.load_segments]
+    assert not any(s.flags & C.PF_X for s in originals)
+    assert [s.vaddr for s in after.load_segments if s.flags & C.PF_X] == [result.segment]

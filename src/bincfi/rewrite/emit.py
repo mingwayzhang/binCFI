@@ -28,16 +28,21 @@ Per instruction:
   - indirect jump: through a lookup routine (see runtime/lookup.s for the protocol). An
     indirect jump calls the routine for its label (analysis.targets.label_jumps):
     __bincfi_tail, __bincfi_jtab or __bincfi_ij; a relaxed site (an override) calls
-    __bincfi_ij. Then the original jump runs again, into the target's overlay jmp (a
-    target in another module: the routine goes to its translation directly).
+    __bincfi_ij. The routine goes to the target's translation (`ret $128`).
+
+The original code is not touched: the copy maps it without PROT_EXEC (elf/writer.py).
 
 Non-allocated sections: `.bincfi.map` lists (original, translated) offsets for every
 instruction; `.bincfi.sites` describes every indirect branch site but returns
 (rewrite/sites.py).
 
-Header (format 5; 4 before calls and returns were paired, 3 before the system-call hooks), all offsets relative to the module's load base:
+Header (format 6; 5 before the original code became non-executable, 4 before calls and
+returns were paired, 3 before the system-call hooks), all offsets relative to the module's
+load base:
     0  "BINCFI\\0\\0"          8  u32 format, u32 flags (bit 0: position independent;
-                                              bit 1: original code kept, not int3-filled)
+                                              bit 1: unused (was: original code kept);
+                                              bit 2: a static program with the runtime;
+                                              bit 3: libffi, closure entries at 84)
    16  u32 mtt_ret, log2      24  u32 mtt_call, log2
    32  u32 code_lo, code_hi   (original executable range)
    40  u32 segment, span      (start of the binCFI area, i.e. the data segment; end of the image)
@@ -45,6 +50,7 @@ Header (format 5; 4 before calls and returns were paired, 3 before the system-ca
    64  u32 link, data_size    (the link page; the data segment's size)
    72  u32 tail, jtab         (lookup routine entry points)
    80  u32 relaxed            (number of relaxed sites)
+   84  u32 ffi[3]             (libffi's closure entries, 0 if unused; rewrite/libffi.py)
    96  u8 build-id length, build-id bytes (at most 31)
 
 The link page (first page of the data segment) holds three pointers that ld.so's runtime
@@ -68,12 +74,15 @@ from bincfi.analysis.targets import CALL_CLASS, RET_CLASS, BranchKind
 from bincfi.disasm import Flow, Insn
 from bincfi.disasm.insn import LEGACY_PREFIXES
 from bincfi.rewrite import sites
+from bincfi.rewrite.libffi import MAP_FFI
+from bincfi.rewrite.libffi import MAX_ENTRIES as MAX_FFI_ENTRIES
 from bincfi.rewrite.mtt import HashTable, build_table
 
-FORMAT = 5
+FORMAT = 6
 HEADER_SIZE = 128
 FLAG_PIC = 1
-FLAG_KEEP_ORIGINAL = 2
+FLAG_STATIC = 4  # a static program carrying the loader's runtime (rewrite/ldso.py)
+FLAG_FFI = 8  # libffi: closure entries listed at offset 84 (rewrite/libffi.py)
 PAGE = 0x1000
 PHDR_SIZE = 56
 MAGIC = b"BINCFI\0\0"
@@ -183,10 +192,9 @@ class Emitter:
         analysis: Analysis,
         layout: Layout,
         annotate: bool = False,
-        keep_original: bool = False,
         ldso=None,
         relax: frozenset[int] = frozenset(),
-        jump_reexec: bool = True,
+        ffi=None,
     ):
         for addr in sorted(relax):
             kind = analysis.branches.get(addr)
@@ -194,12 +202,11 @@ class Emitter:
                 what = f"an {kind.value} site" if kind is not None else "not an indirect branch"
                 raise RewriteError(f"cannot relax {addr:#x}: {what}; only indirect jumps can be relaxed")
         self.relax = relax
-        self.jump_reexec = jump_reexec  # jumps re-run the original jump (runtime/lookup.s)
+        self.ffi = ffi  # rewrite.libffi.Libffi when rewriting libffi
         self.stubs: list[str] = []  # call stubs waiting for a place where flow ends
         self.site_records: list[tuple[int, BranchKind, str]] = []  # (site, kind, routine)
         self.a = analysis
-        self.keep_original = keep_original
-        self.ldso = ldso  # rewrite.ldso.LdsoRuntime when rewriting ld.so
+        self.ldso = ldso  # rewrite.ldso.LdsoRuntime when rewriting ld.so or a static program
         if ldso is not None:
             self.sys_hooks = ldso.hooks
         else:
@@ -320,6 +327,11 @@ class Emitter:
             self._unsupported(insn, "unsupported indirect branch")
             return
         boundary_exit = ["\tlea 8(%rsp), %rsp", "\tjmp *-8(%rsp)"]
+        if self.ffi is not None and insn.rip_ref in self.ffi.mmap_slots:
+            # libffi's mmap: mark the request as libffi's (rewrite/libffi.py). The flags
+            # argument is an int in %ecx; the flags register is dead at a call or PLT jump.
+            self.stats.kinds["ffi_mmap"] += 1
+            self.out.append(f"\torl ${MAP_FFI:#x}, %ecx")
         if kind is BranchKind.IC:
             # The operand is read in the stub, after the call pushed R': %rsp is 8 lower.
             self.stats.kinds["icall"] += 1
@@ -343,10 +355,8 @@ class Emitter:
             if insn.addr in self.relax:
                 self.stats.kinds["relaxed"] += 1
             self.out.append(f"\tlea -128(%rsp), %rsp\n\tpushq {_branch_operand(insn, 128)}")
+            # The routine goes to the target's translation; it does not return here.
             self.out += self._lookup_call(insn, kind, routine)
-            # The target is checked: run the original jump again (runtime/lookup.s).
-            self.out.append("\tlea 136(%rsp), %rsp")
-            self._raw(insn)
         else:
             self._unsupported(insn, f"indirect branch of kind {kind.value}")
 
@@ -400,7 +410,8 @@ class Emitter:
             falls = insn.flow in (Flow.NONE, Flow.JCC, Flow.SYSCALL, Flow.CALL) or insn.mnemonic == ".byte"
             if falls and (nxt is None or nxt.addr != insn.end):
                 # The original runs into data or off the end of the section here (after a
-                # call: returns there); so does the translation, at the same original address.
+                # call: returns there). The translation jumps to that original address,
+                # which is not executable: SIGSEGV there.
                 self.stats.fallthrough_into_data.append(insn.addr)
                 out.append(f"\tjmp {_o(insn.end)}")
                 falls = False
@@ -426,6 +437,18 @@ class Emitter:
         if empty:
             out.append(f"\t.zero {8 * empty}")
 
+    def _ffi_entries(self) -> list[int]:
+        entries = list(self.ffi.entries) if self.ffi is not None else []
+        return entries + [0] * (MAX_FFI_ENTRIES - len(entries))
+
+    def _flags(self) -> int:
+        flags = FLAG_PIC if self.pic else 0
+        if self.ldso is not None and self.ldso.static:
+            flags |= FLAG_STATIC
+        if self.ffi is not None:
+            flags |= FLAG_FFI
+        return flags
+
     def _header(self, ret_table: HashTable, call_table: HashTable) -> None:
         image = self.image
         lo = min(r.start for r in image.code_ranges)
@@ -435,7 +458,7 @@ class Emitter:
         self.out += [
             "__bincfi_header:",
             '\t.ascii "BINCFI\\0\\0"',
-            f"\t.long {FORMAT}, {(FLAG_PIC if self.pic else 0) | (FLAG_KEEP_ORIGINAL if self.keep_original else 0)}",
+            f"\t.long {FORMAT}, {self._flags()}",
             f"\t.long __bincfi_mtt_ret{rel}, {ret_table.log2}",
             f"\t.long __bincfi_mtt_call{rel}, {call_table.log2}",
             f"\t.long {lo:#x}, {hi:#x}",
@@ -443,6 +466,7 @@ class Emitter:
             f"\t.long __bincfi_ret{rel}, __bincfi_plt{rel}, __bincfi_icall{rel}, __bincfi_ij{rel}",
             f"\t.long {self.layout.data:#x}, {self.layout.data_size:#x}",
             f"\t.long __bincfi_tail{rel}, __bincfi_jtab{rel}, {len(self.relax)}",
+            "\t.long " + ", ".join(f"{e:#x}" for e in self._ffi_entries()),
             "\t.org __bincfi_header+96",
             f"\t.byte {len(bid)}" + "".join(f", {b:#04x}" for b in bid),
             f"\t.org __bincfi_header+{HEADER_SIZE}",
@@ -467,7 +491,6 @@ class Emitter:
             f"\t.set __bincfi_ret_mask, {ret_table.mask}",
             f"\t.set __bincfi_call_shift, {call_table.shift}",
             f"\t.set __bincfi_call_mask, {call_table.mask}",
-            f"\t.set __bincfi_jump_reexec, {int(self.jump_reexec)}",
         ]
         self._header(ret_table, call_table)
         out.append(importlib.resources.files("bincfi.runtime").joinpath("lookup.s").read_text())
@@ -502,9 +525,8 @@ def emit_module(
     analysis: Analysis,
     layout: Layout | None = None,
     annotate: bool = False,
-    keep_original: bool = False,
     ldso=None,
     relax: frozenset[int] = frozenset(),
-    jump_reexec: bool = True,
+    ffi=None,
 ) -> EmittedModule:
-    return Emitter(analysis, layout or plan_layout(analysis), annotate, keep_original, ldso, relax, jump_reexec).emit()
+    return Emitter(analysis, layout or plan_layout(analysis), annotate, ldso, relax, ffi).emit()

@@ -86,21 +86,14 @@ bincfi rewrite /usr/bin/sort -o sort.cfi --prewarm
 ```
 /usr/bin/sort -> sort.cfi
   15931 instructions: call 930, copy 11740, icall 22, ijmp 2, jcc 1610, jmp 760, jtab 10, plt 122, ret 116, riprel 619
-  new segment 0x1b000, translated code + tables 123328 bytes
-  original code (int3 mode): 1093 targets, unreachable bytes kept 0
-  original code 66810 bytes; changed 66567 (99.64%); relied on at run time 5473 (8.19%)
-    entry jmp rel32 at a target: 1089 places, 5445 bytes (8.15%)
-    jmp rel8 to an island: 4 places, 8 + 20 island bytes (0.04%)
-    chain (original instructions run in place): 0 places, 0 bytes (0.00%, unchanged)
-    int3 at a target without an entry: 0; target in preserved bytes: 0
-    int3 fill (traps stray entries, not relied on): 61300 bytes (91.75%)
-    entries by target class (a target can have several): RA 952, ES 6, CK 16, CC 121; return addresses only (RA): 950
-  time analyze 0.24s, emit 0.04s, assemble 0.02s, write 0.01s
+  new segment 0x1b000, translated code + tables 123136 bytes
+  original code: 66810 bytes, unchanged and not executable; 1093 targets
+  time analyze 0.29s, emit 0.04s, assemble 0.02s, write 0.00s
   interpreter: /lib64/ld-bincfi64.so.2
   store: 6 modules (6 rewritten), /home/you/.cache/bincfi/store
 ```
 
-The "original code" lines describe the only change binCFI makes to the original instructions in the copy: an entry jump at every indirect target into the translated code ("relied on at run time": code binCFI does not rewrite enters there, and so do checked indirect jumps), and `int3` over every other instruction byte, so that a stray entry traps. `scripts/overlay_stats.py` gives the same numbers for many modules at once.
+The copy keeps every byte of the original, but its original code is mapped without execute permission: only the translated code runs, and data a program keeps inside its code reads as before. "Targets" are the addresses indirect branches may reach (section 6).
 
 Then run the copy like any program:
 
@@ -110,18 +103,20 @@ printf 'b\na\nc\n' | ./sort.cfi          # a, b, c
 
 Each library is rewritten once and then reused by every program. The first `--prewarm` above took about 20 s, mostly for libc and libcrypto. Later programs that use the same libraries only rewrite what is new.
 
-Without `--prewarm`, the copy still runs, but `rewrite` tells you which libraries will load unprotected:
+Without `--prewarm`, `rewrite` tells you which libraries the store lacks:
 
 ```
-bincfi: note: not in the store /home/you/.cache/bincfi/store, so loaded uninstrumented: libcrypto.so.3, libc.so.6 (rewrite with --prewarm, or run `bincfi prewarm /usr/bin/sort`)
+bincfi: note: not in the store /home/you/.cache/bincfi/store: libcrypto.so.3, libc.so.6; the copy runs only among rewritten modules (rewrite with --prewarm, or run `bincfi prewarm /usr/bin/sort`)
 ```
 
-When you run such a copy, the loader warns once for each module it loads unprotected:
+A copy runs only among rewritten modules, under the binCFI loader. Run with a library missing, the loader warns when it loads the original, and the program then crashes (a segmentation fault) at its first call into or return through that library (section 5):
 
 ```
 binCFI: WARNING: not instrumented, CFI not enforced: /lib/x86_64-linux-gnu/libcrypto.so.3
-binCFI: WARNING: not instrumented, CFI not enforced: /lib/x86_64-linux-gnu/libc.so.6
+Segmentation fault
 ```
+
+Started by another loader (for example `/lib64/ld-linux-x86-64.so.2 ./sort.cfi`), a copy crashes before any of its code runs: binCFI fails closed.
 
 ## 4. Or: run installed programs protected without making copies
 
@@ -178,8 +173,8 @@ loader /lib64/ld-bincfi64.so.2: installed; store /home/you/.cache/bincfi/store
 
 | Value | What happens |
 |---|---|
-| `warn` (default) | Load the original and print one warning for each module. |
-| `quiet` | Load the original silently. |
+| `warn` (default) | Load the original and print one warning for each module. The program then crashes at its first transfer between that module and a rewritten one. |
+| `quiet` | The same, silently. |
 | `deny` | Stop before any of that module's code runs (exit status 127). |
 | `wait` | Planned: ask a background service to rewrite the module, then load it. For now it behaves like `warn`. |
 
@@ -190,7 +185,7 @@ BINCFI_UNINSTRUMENTED=deny ./sort.cfi data.txt
 # binCFI: denied: not instrumented: /lib/x86_64-linux-gnu/libcrypto.so.3      (exit 127)
 ```
 
-Use `deny` when you want a guarantee that the whole process is protected. Use `warn` while you're finding out what a program loads.
+Use `deny`: it says which module is missing and stops cleanly. `warn` only names the module before the crash. (A rewritten module's original code isn't executable, so an original library can't call into it or return to it; see section 9.)
 
 Loader messages go to stderr. To send them to a file instead, set `BINCFI_LOG=/path/to/file`; each line is tagged with the process id.
 
@@ -204,15 +199,17 @@ This means the store must also hold the programs your program runs. A shell scri
 bincfi prewarm /usr/bin/bash /usr/bin/sort /usr/bin/grep /usr/bin/sed
 ```
 
-In `deny` mode, a child that isn't in the store stops with "denied: not instrumented", exactly as a missing library would.
+Protecting children is best effort: binCFI protects the program itself, and a program may start anything. A child that isn't ready runs as the original program, with the system loader and original libraries, in every mode (`deny` included), with one warning (none in `quiet` mode):
 
-Some children can't be protected:
+```
+binCFI: WARNING: exec not followed, CFI not enforced: /usr/bin/xz (not in the store)
+```
 
+This applies to:
+
+- programs with no store copy (prewarm them to protect them);
 - set-id programs and programs with file capabilities: running them through the loader would drop their privileges;
-- static programs with no store copy;
 - programs started with `execveat` on a file descriptor.
-
-For these, the mode decides: `warn` runs the original with a warning, `quiet` runs it silently, and `deny` makes the exec fail with "Permission denied" while the parent keeps running.
 
 `BINCFI_FOLLOW_EXEC` changes this behaviour:
 
@@ -222,7 +219,9 @@ For these, the mode decides: `warn` runs the original with a warning, `quiet` ru
 | `warn` | Children run as originals, with a warning each. |
 | `off` | Children run as originals, silently. |
 
-**Code a program generates at run time** includes JIT compilers and libffi closures, which python `ctypes` callbacks use. binCFI can't check such code. In `warn` mode it runs, with one warning per process: `binCFI: WARNING: executable memory outside any module, CFI not enforced in it`. In `deny` mode, making memory executable fails with "Permission denied". So `deny` mode breaks JITs and ctypes callbacks.
+**Code a program generates at run time** (JIT compilers) isn't supported. In `deny` mode, making memory executable fails with "Permission denied" (most JITs then fall back to an interpreter, as pcre2 does). In `warn` mode it is allowed with one warning per process (`binCFI: WARNING: executable memory outside any module, CFI not enforced in it`), but generated code that returns into rewritten code crashes.
+
+**libffi closures** (python `ctypes` callbacks, GObject introspection) work in every mode: binCFI recognises a rewritten libffi's closure trampolines and carries out what they would do without running them, so a callback is entered like any checked indirect call.
 
 ## 6. What a CFI violation looks like
 
@@ -298,7 +297,7 @@ An override applies to the store copy of the original you name. The store copy i
 
 - **Location:** `$BINCFI_STORE` if set, otherwise `$XDG_CACHE_HOME/bincfi/store`, otherwise `~/.cache/bincfi/store`. Every command takes `--store DIR`.
 - **Lookup:** copies are found by the original's **build-id**, a hash the linker records in each file. `bincfi store path FILE` shows a file's copy.
-- **Library upgrades:** an upgraded library has a new build-id, so its old copy is never used for it. The new version is simply missing from the store, so under `warn` it loads unprotected with a warning. Run `bincfi prewarm` again for your programs after an upgrade.
+- **Library upgrades:** an upgraded library has a new build-id, so its old copy is never used for it. The new version is simply missing from the store: `deny` stops the program with a message, `warn` loads the original with a warning and the program crashes at its first transfer through it. Run `bincfi prewarm` again for your programs after an upgrade.
 - **Pinned copies:** a copy written with `rewrite -o` keeps the program's code from when it was made. Rewrite it again after the program is upgraded.
 - **Permissions:** the loader ignores store files that aren't regular files owned by you (or root), or that are writable by others.
 - **New binCFI versions** sometimes change the format of rewritten files. The loader then ignores the old copies, and modules show up as not instrumented. After updating binCFI, run `sudo bincfi install-loader --if-stale` (it reinstalls the loader when the format changed) and `bincfi prewarm` your programs again.
@@ -307,14 +306,15 @@ An override applies to the store copy of the original you name. The store copy i
 
 The system calls binCFI intercepts, and those it leaves alone, are listed in [syscalls.md](syscalls.md).
 
-- **Children that can't be protected** (set-id, static without a store copy, `execveat` on a descriptor) follow the mode; see section 5. binCFI protects the process itself; protecting what it starts is best effort ([syscalls.md](syscalls.md) §8).
+- **A copy runs only under binCFI**, among rewritten modules: its original code isn't executable. Under another loader it crashes at once; in `warn` or `quiet` mode, an uninstrumented library crashes the program at its first call into or return to rewritten code. Use `deny` and `bincfi prewarm` (section 5).
+- **Children that aren't ready** (no store copy, set-id, `execveat` on a descriptor) run unprotected, in every mode; see section 5. binCFI protects the process itself; protecting what it starts is best effort ([syscalls.md](syscalls.md) §8).
 - **binCFI's own memory isn't yet protected from the program it guards.** An exploit that can already make policy-compliant calls with chosen arguments (`madvise`, `mprotect`, writes through `/proc/self/mem`) can turn the checks off. The fix is planned for M7 ([syscalls.md](syscalls.md) §9).
-- **Generated code** (JITs, ctypes callbacks) isn't checked, and `deny` mode refuses it.
-- **Static programs** have no loader. Their store copy runs on its own, whether started by `bincfi run`, by a protected parent or as a `rewrite -o` copy.
+- **Generated code** (JITs) isn't supported: `deny` mode refuses it, and in `warn` mode it crashes when it returns into rewritten code. libffi closures (ctypes callbacks) are supported, except as signal handlers, which is reported as a violation.
+- **Static programs** have no loader: their copy carries binCFI's runtime and runs on its own, whether started by `bincfi run`, by a protected parent or as a `rewrite -o` copy. A static program's dynamically linked children aren't followed (they run as originals).
 - **Under `bincfi run`,** the auxiliary-vector entry `AT_EXECFN` names the loader. `/proc/self/exe` names the program.
-- **setuid/setgid programs:** `rewrite` never copies the set-id bits; an administrator grants them if wanted. A set-id copy runs with the loader ignoring your environment and store, so its libraries load unprotected, with a warning each.
+- **setuid/setgid programs:** `rewrite` never copies the set-id bits; an administrator grants them if wanted. A set-id copy runs with the loader ignoring your environment and store, so its libraries load unprotected, and it crashes at the first transfer into one of them.
 - **Very large libraries** such as libLLVM are currently too slow and memory-hungry to rewrite.
-- **A few entry points can't be placed** in the original code (9 of 1.46 million targets measured, in python's `_decimal` and `_testcapi` and in python3-cryptography's Rust module). binCFI's own transfers never use them, but an uninstrumented module (`warn` or `quiet` mode) calling back into one of them stops the program with SIGTRAP. With the default `--original-code int3`, data that a program keeps inside its code and reaches only through a computed pointer may be overwritten; `--original-code keep` avoids it. Details in [cases.md](cases.md), "Known gaps after M5b".
+- **Backtraces from inside the vDSO:** the vDSO (`clock_gettime`, `gettimeofday`, `time`) is called through a loader trampoline; an unwinder started inside the vDSO by a signal handler stops at that trampoline.
 - **Not supported:** 32-bit programs; modules built with kernel-style `-fsanitize=kcfi` (refused); the Intel CET shadow stack: rewritten copies are marked as not supporting it, so on a machine that enables it the protected process runs without it.
 - **Debugging:** gdb works on rewritten programs, but breakpoints on original addresses aren't redirected to the translated code yet.
 
@@ -350,7 +350,7 @@ rm -rf ~/.cache/bincfi                           # your store (and the test cach
 
 | Environment variable | Effect |
 |---|---|
-| `BINCFI_UNINSTRUMENTED=warn\|quiet\|deny\|wait` | What the loader does with an unprotected module, an unprotectable child, generated code, or a stale loader. |
+| `BINCFI_UNINSTRUMENTED=warn\|quiet\|deny\|wait` | What the loader does with an unprotected module, generated code, or a stale loader; `quiet` also silences the warning for a child that runs unprotected. |
 | `BINCFI_FOLLOW_EXEC=follow\|warn\|off` | Whether children of a protected program run protected (default `follow`). |
 | `BINCFI_LOG=FILE` | Write the loader's messages to a file instead of stderr. |
 | `BINCFI_STORE=DIR` | Use another store. |
