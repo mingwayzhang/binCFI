@@ -27,6 +27,7 @@ Policy names: RET table = RA|EH|CK|CC; CALL table = ES|CK|CC. Sites are labelled
 | RW | Translated code |
 | OVL | Overlay of the original code in the rewritten file (removed: header format 6) |
 | LDR | Instrumented loader |
+| SS | Shadow stack (M5c) |
 | DEP | Deployment: modules that a process loads |
 
 Open cases, and residue that was explained but not changed, are listed at the end.
@@ -546,16 +547,20 @@ Open cases, and residue that was explained but not changed, are listed at the en
   data in the red zone, so a non-leaf function may store a pointer just below `%rsp` and
   call through it.
 - **Shape:** `call *d(%rsp)` with -16 < d < 0: the pointer overlaps the 8 bytes the call
-  overwrites with its return address. The CPU reads the operand first.
+  overwrites with its return address. The CPU reads the operand first. Since M5c also
+  -48 < d <= -16: the stub's shadow-stack push writes there before the operand is read
+  (`call __bincfi_ss_push` puts its return address at F-16 and spills three registers
+  down to F-40).
 - **Symptom:** the paired call's stub reads the operand after `call .Lk_S` has pushed R':
-  it would check, and call, R' instead of the pointer.
-- **Fix:** before the call, `lea -8(%rsp),%rsp; pushq d+8(%rsp); lea 16(%rsp),%rsp` copies
-  the pointer to F-16, below the return address; the stub pushes `-8(%rsp)`
-  (`rewrite/emit.py`).
+  it would check, and call, R' (or a spilled register) instead of the pointer.
+- **Fix:** before the call, `lea -40(%rsp),%rsp; pushq d+40(%rsp); lea 48(%rsp),%rsp`
+  copies the pointer to F-48, below everything the stub writes; the stub pushes
+  `-40(%rsp)` (`rewrite/emit.py`, `IC_PARK`; M5b parked it at F-16).
 - **Why:** everything below the return address is dead at a call (the callee's frame goes
-  there), and F-16 is within the 128 bytes a signal frame skips.
-- **Test:** `test_rewrite_shapes::test_indirect_call_through_the_red_zone`.
-- **Commit:** the M5b commit (2026-12-20).
+  there), and F-48 is within the 128 bytes a signal frame skips.
+- **Test:** `test_rewrite_shapes::test_indirect_call_through_the_red_zone` (d = -8, -12,
+  -16, -24, -40, and -48, which is read as usual).
+- **Commit:** the M5b commit (2026-12-20); widened in the M5c commit (2026-12-22).
 
 ### RW-8 Indirect jump into another module
 - **Transfer:** checked indirect jump whose target is in another module (M5b).
@@ -685,8 +690,9 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   message.
 - **Fix:** first `bincfi run` decided the launch itself (a static program ran as its store
   copy, which is self-contained). Since M5 the loader's own `execve` site is hooked like
-  every module's (rt.c `exec_follow`): a static target runs as its store copy, or the mode
-  applies (in deny mode the loader already stops when it opens the program). `bincfi run`
+  every module's (rt.c `exec_follow`): a static target runs as its store copy. Without one,
+  deny mode stops already when the loader opens the program; in warn mode it runs as it is,
+  with a warning (exec following is best effort since 2026-12-21). `bincfi run`
   always goes through the loader again.
 - **Why the store copy and not the loader:** a static program has no interpreter; its
   rewritten copy needs none (`deploy.interpreter_for`), and its IFUNC resolvers are handled
@@ -706,9 +712,11 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
 - **Fix:** at start-up rt.c reads the vDSO's exported functions (`STT_FUNC` in its dynamic
   symbol table, at most 16, `__vdso_sgx_enter_enclave` left out: it takes stack arguments)
   into the sealed state page. Each has a 16-byte trampoline in rt.s that calls it and
-  then replaces its own return address, R, with R's translation (`rt_vdso_return`, RET
-  class). The dispatcher maps a call or jump to an exported entry to its trampoline; any
-  other vDSO address is a violation (before: let through).
+  then returns through the loader's own `call __bincfi_ret; nopl; ret`, which checks its
+  return address, R, like any rewritten return: on the shadow stack (the caller's call
+  stub pushed R) or in the RET table (before M5c: `rt_vdso_return`, RET class). The
+  dispatcher maps a call or jump to an exported entry to its trampoline; any other vDSO
+  address is a violation (before: let through).
 - **Why:** the vDSO returns into the loader, which is rewritten code's to translate; no
   original address is entered. The vsyscall page needs nothing: no module covers it, so a
   transfer there was already a violation.
@@ -797,6 +805,76 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   and directly; a forged trampoline is a violation); `test_libffi.py`.
 - **Commit:** the no-executable-original-code commit (2026-12-21).
 
+## Shadow stack
+
+### SS-1 A stack switch whose `ret` is under the next FDE (glibc `setcontext`)
+- **Transfer:** return that switches stacks (M5c: `__bincfi_ret_sw`, lenient).
+- **Where:** libc `setcontext` (0x4a960): `mov 0xa0(%rdx),%rsp ... push %rcx; xor %eax,%eax;
+  ret`. The final `xor; ret` (0x4aaac) starts the FDE that `PSEUDO_END` opens for the
+  system call's error path; the stack load is in the function's own FDE, and the code
+  falls through from one to the other.
+- **Shape:** a stack-switching return whose stack move is in another FDE.
+- **Symptom:** `switch_returns` judged each `ret` by the FDE that contains it, so this one
+  was strict: `setcontext` back into a live frame was a false violation ("return address
+  changed; shadow stack"), the stale entry being the frame's call to the function that
+  called `setcontext`.
+- **Fix:** `switch_returns` also takes every `ret` that code after a stack move reaches by
+  falling through or by direct branches, across FDEs (`analysis/targets.py`,
+  `_returns_after`, 256 instructions). libc: 32 lenient returns of 6,123 (15 before).
+- **Why:** what makes a return a switch is the stack move before it, not the FDE around
+  it; a lenient return is never less correct, only less precise.
+- **Test:** `test_targets::test_switch_returns`; `test_shadow_stack` (`setcontext`).
+- **Commit:** the M5c commit (2026-12-22).
+
+### SS-2 A context switch leaves entries of other stacks and of dead frames
+- **Transfer:** return in a frame that no call made, after a context switch.
+- **Where:** `makecontext` contexts that finish through `uc_link` on a reused stack: the
+  entry function returns to `__start_context`, which makecontext wrote into the stack,
+  and `__start_context` then does `mov %rbx,%rsp; call setcontext` with `%rsp` one slot
+  above, so the call's entry has the very slot of the next context's entry frame.
+- **Shape:** the shadow stack compares slots by the low 32 bits of their addresses. Across
+  stacks (a coroutine's, the thread's) that order means nothing, so a switching return
+  that drops the entries below its slot may keep another stack's entries above it, among
+  them dead ones. A frame entered without a call (makecontext's, or a coroutine
+  library's) whose slot is a dead entry's then has its strict return compared with that
+  entry.
+- **Symptom:** a false violation in `shadow_stack swapcontext`, in some address layouts
+  only (ASLR): the pooled contexts' `co_finite` returning to `__start_context`.
+- **Fix:** a lenient return that matches no entry pushes an empty entry over the ring
+  (`runtime/lookup.s`, `BINCFI_SS_RET`): returns and the push's discard stop at an empty
+  entry, so everything below it is hidden for good (O(1); no new empty entry over an
+  empty top).
+- **Why:** after a switch to a frame the ring does not track, no entry is known to belong
+  to the new stack; losing them costs precision (the frames below are table-checked, as
+  in mode 0), keeping them can cost a false violation. Same-stack unwinds (longjmp,
+  exceptions) go through jumps, which keep the exact rule (drop below F), so the frames
+  above a landing pad stay tracked.
+- **Test:** `test_rewrite_shapes::test_context_switch_hides_entries_of_other_frames`
+  (a second stack placed above the main frames, so the layout is fixed); `test_shadow_stack`
+  (`swapcontext`, 40 runs clean).
+- **Commit:** the M5c commit (2026-12-22).
+
+### SS-3 A thread child may not read its parent's memory
+- **Transfer:** the first code of a clone-family child (M5c: `BINCFI_CLONE`, rt.c
+  `rt_clone_child`).
+- **Where:** glibc's `pthread_create`: `clone3`'s `struct clone_args` is a local of
+  `create_thread`, which returns as soon as `clone3` does.
+- **Shape:** a thread child that reads the clone's flags (and `stack_size`) through `%rdi`,
+  or the parent's ring header, races with its parent reusing that memory.
+- **Symptom:** corpus `threads_tls`, 4 of 5 runs a segfault: a child read garbage flags,
+  took itself for a fork child, made itself the owner of its parent's ring, and unmapped
+  it at its exit; the main thread faulted on its next `%gs` access.
+- **Fix:** the site classifies the clone before the system call, from the flags it can
+  still read (`mov <flags>,%rcx; and $0x4100,%ecx; cmp $0x100,%ecx`), and the child
+  inherits the result in RFLAGS: CF a copy, ZF a thread, neither a vfork child. The child
+  pushes its flags for `rt_clone_child`. Every thread's ring is sized from RLIMIT_STACK.
+- **Why:** the kernel gives the child the parent's registers and flags at the `syscall`;
+  nothing else is the child's. No program keeps flags across a `syscall`: compilers treat
+  inline `syscall` asm as clobbering them, and glibc's `clone`, `clone3` and `vfork` test
+  `%rax` right after it.
+- **Test:** corpus `threads_tls` (e2e), 30 runs clean; `test_shadow_stack` (`threads`).
+- **Commit:** the M5c commit (2026-12-22).
+
 ## Deployment: what deny mode caught
 
 ### DEP-1 glibc's own dlopen modules
@@ -869,6 +947,13 @@ Open:
   that returns into rewritten code faults too. Deny mode is the supported configuration.
 - **`PROT_EXEC` on a module's own original pages** (`mprotect`) is not refused; it would
   make original code executable again. M7, with the other self-protection items.
+- **A followed child with a cleared environment finds no store** (coreutils `env/env-null`):
+  the parent redirects it through the loader because the parent's store has its copy, but
+  the child's loader finds the store from its own environment, and with no `HOME` there is
+  none: its libraries load as originals and it faults. Exec following could pass the store
+  on, or not redirect such a child.
+- **An original library preloaded into a rewritten program** (`LD_PRELOAD` of a shim
+  built on the spot: 3 coreutils tests) faults in warn mode; on-demand rewriting is M6.
 - **`call *d(%rsp,%reg,s)`** with an index that makes the operand overlap the return
   address's bytes is not handled (RW-7 covers base-only `%rsp` operands); compilers do
   not emit it.

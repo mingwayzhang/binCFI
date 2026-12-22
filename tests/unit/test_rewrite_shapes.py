@@ -615,8 +615,9 @@ done:
 @pytest.mark.parametrize("kind", KINDS)
 def test_indirect_call_through_the_red_zone(assemble, tmp_path, kind):
     # docs/cases.md RW-7: the pointer sits in the bytes the call overwrites with its return
-    # address (the original reads it first). The paired call's stub reads its operand after
-    # the call, so the rewriter parks the pointer below the return address first.
+    # address, or that the stub's shadow-stack push spills into (the original reads it
+    # first). The paired call's stub reads its operand after the call, so the rewriter parks
+    # the pointer below both first (IC_PARK).
     body = r"""
     .globl _start
 _start:
@@ -632,8 +633,20 @@ _start:
 2:  lea f(%rip), %rax
     mov %rax, -16(%rsp)
     lea 3f(%rip), %r12
-    call *-16(%rsp)                 # just below them: read as usual
-3:  cmp $3, %ebx
+    call *-16(%rsp)                 # just below them: the push routine's return address
+3:  lea f(%rip), %rax
+    mov %rax, -24(%rsp)
+    lea 4f(%rip), %r12
+    call *-24(%rsp)                 # a push spill
+4:  lea f(%rip), %rax
+    mov %rax, -40(%rsp)
+    lea 5f(%rip), %r12
+    call *-40(%rsp)                 # the lowest push spill
+5:  lea f(%rip), %rax
+    mov %rax, -48(%rsp)
+    lea 6f(%rip), %r12
+    call *-48(%rsp)                 # below everything the stub writes: read as usual
+6:  cmp $6, %ebx
     jne 9f
     SAY ok
     EXIT 0
@@ -644,7 +657,51 @@ f:  cmp (%rsp), %r12                # the original return address
     ret
 """
     r = check_same(assemble, tmp_path, body, kind)
-    assert r.stats.kinds["icall"] == 3
+    assert r.stats.kinds["icall"] == 6
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_context_switch_hides_entries_of_other_frames(assemble, tmp_path, kind):
+    # docs/cases.md SS-2. f runs on a second stack T (here above the main frames, so the
+    # slots compare the same way whatever the layout) and leaves it by a stack-switching
+    # return without returning from its call: the shadow stack keeps an entry for the slot
+    # T-8. Then a frame at T-8 that no call made (as makecontext makes one) is entered by a
+    # jump: its return address is ra_b, and its strict `ret` must not take the dead entry
+    # for its own. The switching return hides every entry it does not match.
+    body = r"""
+    .globl _start
+_start:
+    lea -64(%rsp), %r14             # T, the second stack's top
+    lea -4096(%rsp), %rsp           # the main frames, below T
+    lea back_a(%rip), %rax
+    push %rax
+    mov %rsp, %r13                  # f's switch returns here, to back_a
+    mov %r14, %rsp
+    call f                          # the shadow stack: an entry for the slot T-8
+    EXIT 2
+back_a:
+    lea ra_b(%rip), %rax
+    mov %rax, -8(%r14)              # a frame at T-8 that no call made
+    lea -8(%r14), %rsp
+    lea h(%rip), %rax
+    jmp *%rax
+ra_b:
+    SAY ok
+    EXIT 0
+
+    .type f, @function
+f:  .cfi_startproc
+    mov %r13, %rsp                  # back to the main stack, as swapcontext does
+    ret
+    .cfi_endproc
+
+    .type h, @function
+h:  .cfi_startproc
+    ret                             # strict: R is ra_b, the dead entry says otherwise
+    .cfi_endproc
+"""
+    r = check_same(assemble, tmp_path, body, kind)
+    assert r.stats.kinds["ret_switch"] == 1 and r.stats.kinds["ret"] == 2
 
 
 @pytest.mark.parametrize("kind", KINDS)

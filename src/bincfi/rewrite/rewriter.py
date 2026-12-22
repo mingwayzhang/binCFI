@@ -46,6 +46,8 @@ class RewriteResult:
             f"  original code: {self.original_code_bytes} bytes, unchanged and not executable;"
             f" {len(a.targets.classes)} targets",
         ]
+        if s.kinds.get("gs_write"):
+            lines.append(f"  writes %gs ({s.kinds['gs_write']} sites): the shadow stack is turned off when it is loaded")
         if s.unsupported_unreachable or s.bad_direct_targets or s.fallthrough_into_data:
             lines.append(
                 f"  unreachable unsupported {len(s.unsupported_unreachable)}, branches to non-code "
@@ -62,9 +64,11 @@ def rewrite(
     annotate: bool = False,
     interp: str | None = None,
     relax: set[int] | frozenset[int] = frozenset(),
+    debug_options: bool = False,
 ) -> RewriteResult:
     """`relax` lists indirect jumps (original addresses) that check both tables whatever
-    their label (overrides; docs/design.md, "Policy")."""
+    their label (overrides; docs/design.md, "Policy"). `debug_options`: the runtime in the
+    copy (ld.so's, or a static program's) honours BINCFI_DEBUG_RET and BINCFI_DEBUG_RING."""
     path, output = Path(path), Path(output)
     if path.resolve() == output.resolve():
         raise ValueError("refusing to overwrite the original file")
@@ -100,6 +104,7 @@ def rewrite(
         ldso=rt,
         relax=frozenset(relax),
         ffi=libffi.find(a),
+        debug_options=debug_options and rt is not None,
     )
     seconds["emit"] = time.monotonic() - t
 

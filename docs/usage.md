@@ -6,7 +6,7 @@ For how binCFI works inside, see [design.md](design.md).
 
 ## What binCFI does
 
-binCFI writes a **rewritten copy** of an x86-64 ELF program or library. In the copy, every `ret`, indirect `call` and indirect `jmp` is checked against the targets the binary analysis found. A hijacked transfer, for example a corrupted function pointer or return address, stops the process instead of running the attacker's choice of code.
+binCFI writes a **rewritten copy** of an x86-64 ELF program or library. In the copy, every `ret`, indirect `call` and indirect `jmp` is checked against the targets the binary analysis found. A hijacked transfer, for example a corrupted function pointer or return address, stops the process instead of running the attacker's choice of code. Returns are checked more strictly still: under the binCFI loader each thread keeps a **shadow stack** of the return addresses its calls pushed, and a return must go back exactly where its call came from.
 
 Three things make it work:
 
@@ -191,7 +191,7 @@ Loader messages go to stderr. To send them to a file instead, set `BINCFI_LOG=/p
 
 ### Programs it starts, and code it generates
 
-**Child programs run protected too.** When a protected program starts another one (`system`, `popen`, `posix_spawn`, a shell running commands, a `#!` script), the loader runs the child through itself, just as `bincfi run` would. So the child's own store copy and libraries are used. The child sees its normal `argv[0]`, and `/proc/self/exe` names the child program. The environment, including the `BINCFI_*` settings, is passed on.
+**Child programs run protected too, when the store has them.** When a protected program starts another one (`system`, `popen`, `posix_spawn`, a shell running commands, a `#!` script) whose copy is in the store, the loader runs the child through itself, just as `bincfi run` would. So the child's own store copy and libraries are used. The child sees its normal `argv[0]`, and `/proc/self/exe` names the child program. The environment, including the `BINCFI_*` settings, is passed on.
 
 This means the store must also hold the programs your program runs. A shell script needs its commands there; prewarm them with the script's interpreter:
 
@@ -260,7 +260,8 @@ Aborted (core dumped)                     (exit status 134, SIGABRT)
 
 The message gives the kind of transfer, where it happened and where it tried to go. The kind is one of:
 
-- `ret`;
+- `ret`: the return address is not a valid return target;
+- `ret (return address changed; shadow stack)`: the return address is a valid return target, but not the one its call pushed;
 - `icall` (an indirect call);
 - `plt`;
 - a jump: `tail call`, `jump table` or `ijmp` (one the analysis could not label).
@@ -307,13 +308,14 @@ An override applies to the store copy of the original you name. The store copy i
 The system calls binCFI intercepts, and those it leaves alone, are listed in [syscalls.md](syscalls.md).
 
 - **A copy runs only under binCFI**, among rewritten modules: its original code isn't executable. Under another loader it crashes at once; in `warn` or `quiet` mode, an uninstrumented library crashes the program at its first call into or return to rewritten code. Use `deny` and `bincfi prewarm` (section 5).
-- **Children that aren't ready** (no store copy, set-id, `execveat` on a descriptor) run unprotected, in every mode; see section 5. binCFI protects the process itself; protecting what it starts is best effort ([syscalls.md](syscalls.md) §8).
+- **Children that aren't ready** (no store copy, set-id, `execveat` on a descriptor) run unprotected, in every mode; see section 5. binCFI protects the process itself; protecting what it starts is best effort ([syscalls.md](syscalls.md) §8). A child started with an empty environment (`env -i prog`) is run through the loader but, without `HOME` or `BINCFI_STORE`, finds no store, and crashes at its first library call.
 - **binCFI's own memory isn't yet protected from the program it guards.** An exploit that can already make policy-compliant calls with chosen arguments (`madvise`, `mprotect`, writes through `/proc/self/mem`) can turn the checks off. The fix is planned for M7 ([syscalls.md](syscalls.md) §9).
 - **Generated code** (JITs) isn't supported: `deny` mode refuses it, and in `warn` mode it crashes when it returns into rewritten code. libffi closures (ctypes callbacks) are supported, except as signal handlers, which is reported as a violation.
 - **Static programs** have no loader: their copy carries binCFI's runtime and runs on its own, whether started by `bincfi run`, by a protected parent or as a `rewrite -o` copy. A static program's dynamically linked children aren't followed (they run as originals).
 - **Under `bincfi run`,** the auxiliary-vector entry `AT_EXECFN` names the loader. `/proc/self/exe` names the program.
 - **setuid/setgid programs:** `rewrite` never copies the set-id bits; an administrator grants them if wanted. A set-id copy runs with the loader ignoring your environment and store, so its libraries load unprotected, and it crashes at the first transfer into one of them.
 - **Very large libraries** such as libLLVM are currently too slow and memory-hungry to rewrite.
+- **The shadow stack** checks returns exactly where it can and falls back to the target check elsewhere: after a context switch (`swapcontext`, `setcontext`, coroutine libraries) for the frames below it, in signal handlers on an alternate stack for the frames below them, and in threads with stacks larger than `RLIMIT_STACK` for their deepest frames. It is turned off (with a warning unless `quiet`) when the program sets the `%gs` register (`arch_prctl(ARCH_SET_GS)`) or loads a library that writes it; `bincfi rewrite` says when a module does. Tools that rewrite return addresses at run time are reported as violations: **uretprobes** (`perf probe -x … %return`, bpftrace `uretprobe:`) on a protected process, and gcc's split stacks (`-fsplit-stack`, `__morestack`).
 - **Backtraces from inside the vDSO:** the vDSO (`clock_gettime`, `gettimeofday`, `time`) is called through a loader trampoline; an unwinder started inside the vDSO by a signal handler stops at that trampoline.
 - **Not supported:** 32-bit programs; modules built with kernel-style `-fsanitize=kcfi` (refused); the Intel CET shadow stack: rewritten copies are marked as not supporting it, so on a machine that enables it the protected process runs without it.
 - **Debugging:** gdb works on rewritten programs, but breakpoints on original addresses aren't redirected to the translated code yet.

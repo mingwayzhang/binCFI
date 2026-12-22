@@ -36,8 +36,10 @@ HOOKED = {257: "__bincfi_sys_openat", 9: "__bincfi_sys_mmap", 11: "__bincfi_sys_
 # which goes to the loader's rt_syscall through the link page (a plain `syscall` without the
 # binCFI loader): execve, execveat (exec following), readlink, readlinkat, openat, open
 # (/proc/self/exe), mmap, mprotect, pkey_mprotect, munmap (executable memory), rt_sigaction
-# (the kernel enters handlers at their translation), rt_sigreturn (a RIP a handler set).
-FOLLOWED = frozenset({59, 322, 89, 267, 257, 2, 9, 10, 329, 11, 13, 15})
+# (the kernel enters handlers at their translation), rt_sigreturn (a RIP a handler set),
+# exit (a thread's shadow stack is unmapped, M5c), arch_prctl (ARCH_SET_GS turns the shadow
+# stack off). clone, vfork and clone3 are handled inline at their sites (emit.CLONE_FAMILY).
+FOLLOWED = frozenset({59, 322, 89, 267, 257, 2, 9, 10, 329, 11, 13, 15, 60, 158})
 # In ld.so, whose loading system calls have their own hooks: only its execve (it re-executes
 # a static program it was asked to run, docs/cases.md LDR-4).
 LDSO_FOLLOWED = frozenset({59, 322})
