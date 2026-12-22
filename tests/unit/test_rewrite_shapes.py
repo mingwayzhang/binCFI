@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from bincfi.disasm import Flow
 from bincfi.rewrite.rewriter import rewrite
 
 KINDS = ["exec", "static-pie"]
@@ -122,11 +123,9 @@ table: .quad 0, 0
     assert r.stats.kinds["icall"] == 4
 
 
-@pytest.mark.parametrize("kind", KINDS)
-def test_jump_table_keeps_red_zone_and_flags(assemble, tmp_path, kind):
-    # A leaf function keeps values in its red zone across an indirect jump, and the jump
-    # target reads flags set just before the jump.
-    body = r"""
+# A leaf function keeps values in its red zone across an indirect jump, and the jump target
+# reads flags set just before the jump.
+JUMP_TABLE_RED_ZONE = r"""
     .globl _start
 _start:
     xor %r12d, %r12d
@@ -182,8 +181,12 @@ pick:
     .p2align 2
 .Ljt: .long .Lc0-.Ljt, .Lc1-.Ljt, .Lc2-.Ljt, .Lc3-.Ljt
 """
-    r = check_same(assemble, tmp_path, body, kind)
-    assert r.stats.kinds["jtab"] == 1
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_jump_table_keeps_red_zone_and_flags(assemble, tmp_path, kind):
+    r = check_same(assemble, tmp_path, JUMP_TABLE_RED_ZONE, kind)
+    assert r.stats.kinds["jtab"] == 1 and r.jump_reexec
 
 
 @pytest.mark.parametrize("kind", KINDS)
@@ -555,3 +558,186 @@ f:  ret
         module.with_relaxed({icall})
     with pytest.raises(SiteError, match="not an indirect branch site"):
         module.with_relaxed({icall + 1})
+
+
+# -- paired calls and returns (format 5) -----------------------------------------------------
+
+PAIRED = r"""
+    .globl _start
+_start:
+    call f                          # a direct call
+    lea f(%rip), %rax
+    call *%rax                      # an indirect call
+    call f
+    call f                          # back to back
+    lea fp(%rip), %rax
+    lea f(%rip), %rcx
+    mov %rcx, (%rax)                # stored at run time: a static PIE has no relocations
+    call *(%rax)                    # a 2-byte memory call
+    SAY ok
+    EXIT 0
+f:  ret
+    .data
+fp: .quad 0
+"""
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_every_call_is_followed_by_its_continuation(assemble, tmp_path, kind):
+    # A call pushes the address right after it (R'), which must be the translation of the
+    # original return address R: the return check writes it back, `ret` pops it, and the
+    # return stack buffer predicted it. The stubs go elsewhere.
+    r = check_same(assemble, tmp_path, PAIRED, kind)
+    calls = [i for i in r.analysis.dis.insns if i.flow is Flow.CALL]
+    assert len(calls) == 5
+    for c in calls:
+        assert r.translation[c.addr] + 5 == r.translation[c.end], hex(c.addr)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_call_with_nothing_after_it(assemble, tmp_path, kind):
+    # The last instruction of the code is a call that does not return: the translation
+    # continues at the original address after it, and the call's stub still gets a place.
+    body = r"""
+    .globl _start
+_start:
+    jmp 2f
+done:
+    SAY ok
+    EXIT 0
+2:  call done
+"""
+    r = check_same(assemble, tmp_path, body, kind)
+    (call,) = [i for i in r.analysis.dis.insns if i.flow is Flow.CALL]
+    assert r.stats.fallthrough_into_data == [call.addr]
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_indirect_call_through_the_red_zone(assemble, tmp_path, kind):
+    # docs/cases.md RW-7: the pointer sits in the bytes the call overwrites with its return
+    # address (the original reads it first). The paired call's stub reads its operand after
+    # the call, so the rewriter parks the pointer below the return address first.
+    body = r"""
+    .globl _start
+_start:
+    xor %ebx, %ebx
+    lea f(%rip), %rax
+    mov %rax, -8(%rsp)
+    lea 1f(%rip), %r12
+    call *-8(%rsp)                  # exactly the return address's bytes
+1:  lea f(%rip), %rax
+    mov %rax, -12(%rsp)
+    lea 2f(%rip), %r12
+    call *-12(%rsp)                 # overlapping them
+2:  lea f(%rip), %rax
+    mov %rax, -16(%rsp)
+    lea 3f(%rip), %r12
+    call *-16(%rsp)                 # just below them: read as usual
+3:  cmp $3, %ebx
+    jne 9f
+    SAY ok
+    EXIT 0
+9:  EXIT 3
+f:  cmp (%rsp), %r12                # the original return address
+    jne 9b
+    inc %ebx
+    ret
+"""
+    r = check_same(assemble, tmp_path, body, kind)
+    assert r.stats.kinds["icall"] == 3
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_memory_call_keeps_every_register(assemble, tmp_path, kind):
+    # The TLS descriptor call `call *(%rax)`: the resolver may rely on every register but
+    # %rax, and the caller keeps all of them across it.
+    body = r"""
+    .macro SETREGS
+    mov $0x1111, %rbx
+    mov $0x2222, %rcx
+    mov $0x3333, %rdx
+    mov $0x4444, %rsi
+    mov $0x5555, %rdi
+    mov $0x6666, %r8
+    mov $0x7777, %r9
+    mov $0x8888, %r10
+    mov $0x9999, %r11
+    mov $0xaaaa, %r12
+    mov $0xbbbb, %r13
+    mov $0xcccc, %r14
+    mov $0xdddd, %r15
+    mov $0xeeee, %rbp
+    .endm
+    .macro CHECKREGS code
+    cmp $0x1111, %rbx
+    jne 8f
+    cmp $0x2222, %rcx
+    jne 8f
+    cmp $0x3333, %rdx
+    jne 8f
+    cmp $0x4444, %rsi
+    jne 8f
+    cmp $0x5555, %rdi
+    jne 8f
+    cmp $0x6666, %r8
+    jne 8f
+    cmp $0x7777, %r9
+    jne 8f
+    cmp $0x8888, %r10
+    jne 8f
+    cmp $0x9999, %r11
+    jne 8f
+    cmp $0xaaaa, %r12
+    jne 8f
+    cmp $0xbbbb, %r13
+    jne 8f
+    cmp $0xcccc, %r14
+    jne 8f
+    cmp $0xdddd, %r15
+    jne 8f
+    cmp $0xeeee, %rbp
+    jne 8f
+    jmp 7f
+8:  EXIT \code
+7:
+    .endm
+    .globl _start
+_start:
+    lea resolver(%rip), %rax
+    mov %rax, desc(%rip)            # stored at run time: a static PIE has no relocations
+    SETREGS
+    lea desc(%rip), %rax
+    call *(%rax)
+    CHECKREGS 4
+    cmp $0x42, %rax
+    jne 9f
+    SAY ok
+    EXIT 0
+9:  EXIT 5
+resolver:
+    CHECKREGS 3
+    mov $0x42, %eax
+    ret
+    .data
+desc: .quad 0, 0
+"""
+    r = check_same(assemble, tmp_path, body, kind)
+    assert r.stats.kinds["icall"] == 1
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_jumps_without_overlay_entries_end_in_ret_128(assemble, tmp_path, kind, monkeypatch):
+    # A module where some target has no overlay jmp cannot run a checked jump again into
+    # it: its jump routines end in `ret $128` to the translation instead (runtime/lookup.s).
+    from bincfi.rewrite import rewriter
+
+    real = rewriter.build_overlay
+
+    def missing_entry(*args, **kwargs):
+        o = real(*args, **kwargs)
+        o.preserved_targets.append(0)  # pretend: one target without an entry
+        return o
+
+    monkeypatch.setattr(rewriter, "build_overlay", missing_entry)
+    r = check_same(assemble, tmp_path, JUMP_TABLE_RED_ZONE, kind)
+    assert r.stats.kinds["jtab"] == 1 and not r.jump_reexec

@@ -86,13 +86,21 @@ bincfi rewrite /usr/bin/sort -o sort.cfi --prewarm
 ```
 /usr/bin/sort -> sort.cfi
   15931 instructions: call 930, copy 11740, icall 22, ijmp 2, jcc 1610, jmp 760, jtab 10, plt 122, ret 116, riprel 619
-  new segment 0x1b000, translated code + tables 120640 bytes
-  original code: int3, 66562 bytes changed
-  targets 1093: overlay jmp 1089, via island 4, chained 0, int3 fallback 0; unreachable bytes kept 0
+  new segment 0x1b000, translated code + tables 123328 bytes
+  original code (int3 mode): 1093 targets, unreachable bytes kept 0
+  original code 66810 bytes; changed 66567 (99.64%); relied on at run time 5473 (8.19%)
+    entry jmp rel32 at a target: 1089 places, 5445 bytes (8.15%)
+    jmp rel8 to an island: 4 places, 8 + 20 island bytes (0.04%)
+    chain (original instructions run in place): 0 places, 0 bytes (0.00%, unchanged)
+    int3 at a target without an entry: 0; target in preserved bytes: 0
+    int3 fill (traps stray entries, not relied on): 61300 bytes (91.75%)
+    entries by target class (a target can have several): RA 952, ES 6, CK 16, CC 121; return addresses only (RA): 950
   time analyze 0.24s, emit 0.04s, assemble 0.02s, write 0.01s
   interpreter: /lib64/ld-bincfi64.so.2
   store: 6 modules (6 rewritten), /home/you/.cache/bincfi/store
 ```
+
+The "original code" lines describe the only change binCFI makes to the original instructions in the copy: an entry jump at every indirect target into the translated code ("relied on at run time": code binCFI does not rewrite enters there, and so do checked indirect jumps), and `int3` over every other instruction byte, so that a stray entry traps. `scripts/overlay_stats.py` gives the same numbers for many modules at once.
 
 Then run the copy like any program:
 
@@ -306,7 +314,8 @@ The system calls binCFI intercepts, and those it leaves alone, are listed in [sy
 - **Under `bincfi run`,** the auxiliary-vector entry `AT_EXECFN` names the loader. `/proc/self/exe` names the program.
 - **setuid/setgid programs:** `rewrite` never copies the set-id bits; an administrator grants them if wanted. A set-id copy runs with the loader ignoring your environment and store, so its libraries load unprotected, with a warning each.
 - **Very large libraries** such as libLLVM are currently too slow and memory-hungry to rewrite.
-- **Not supported:** 32-bit programs; modules built with kernel-style `-fsanitize=kcfi` (refused); Intel CET shadow stacks (turned off in rewritten copies).
+- **A few entry points can't be placed** in the original code (9 of 1.46 million targets measured, in python's `_decimal` and `_testcapi` and in python3-cryptography's Rust module). binCFI's own transfers never use them, but an uninstrumented module (`warn` or `quiet` mode) calling back into one of them stops the program with SIGTRAP. With the default `--original-code int3`, data that a program keeps inside its code and reaches only through a computed pointer may be overwritten; `--original-code keep` avoids it. Details in [cases.md](cases.md), "Known gaps after M5b".
+- **Not supported:** 32-bit programs; modules built with kernel-style `-fsanitize=kcfi` (refused); the Intel CET shadow stack: rewritten copies are marked as not supporting it, so on a machine that enables it the protected process runs without it.
 - **Debugging:** gdb works on rewritten programs, but breakpoints on original addresses aren't redirected to the translated code yet.
 
 ## 10. Uninstall

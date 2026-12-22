@@ -165,3 +165,52 @@ def test_cancellation_and_backtrace_load_libgcc_s(m4_runtime, tmp_path):
     assert expected.stdout.startswith(b"cleanup ran\ncancelled: 1\n")
     # deny mode: libgcc_s, loaded with dlopen, came from the store
     assert (actual.returncode, actual.stdout, actual.stderr) == (0, expected.stdout, expected.stderr), actual
+
+
+FAR_LIB = r"""
+long f(long x) { return x * 3 + 1; }
+"""
+FAR_MAIN = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdio.h>
+long f(long);
+static long (*volatile fp)(long);
+__attribute__((noinline)) long tail(long x) { return fp(x); }   /* jmp *%rax into libt */
+int main(void) {
+    fp = (long (*)(long))dlsym(RTLD_DEFAULT, "f");
+    printf("%ld %ld\n", f(1), tail(2));
+    return 0;
+}
+"""
+
+
+@needs_compilers
+def test_jump_into_another_module_goes_to_the_translation(m4_runtime, tmp_path, monkeypatch):
+    # docs/cases.md RW-8: a checked jump into this module runs the original jump again into
+    # the target's overlay jmp, but this module cannot vouch for another module's overlay.
+    # libt's copy here has an int3 where f's overlay jmp would be; the program's tail call
+    # into f must still reach f's translation.
+    from bincfi.rewrite import rewriter
+
+    main, lib = _build(tmp_path, FAR_LIB, FAR_MAIN, cxx=False)
+    nm = subprocess.run(["nm", "-D", "--defined-only", lib], capture_output=True, text=True, check=True).stdout
+    f = next(int(line.split()[0], 16) for line in nm.splitlines() if line.split()[-1] == "f")
+    real = rewriter.build_overlay
+
+    def trap_f(*args, **kwargs):
+        o = real(*args, **kwargs)
+        for k, (start, data) in enumerate(o.patches):
+            if start <= f < start + len(data):
+                o.patches[k] = (start, data[: f - start] + b"\xcc" + data[f - start + 1 :])
+        o.trapped.append(f)
+        return o
+
+    with monkeypatch.context() as m:
+        m.setattr(rewriter, "build_overlay", trap_f)
+        copy = m4_runtime.put(lib)
+    from bincfi.elf import ElfImage
+
+    assert ElfImage.from_path(copy).read(f, 1) == b"\xcc"
+    r = _compare(m4_runtime, main, lib)
+    assert r.stdout == b"4 7\n"

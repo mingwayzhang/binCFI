@@ -65,4 +65,5 @@ pythonpath = ["."]
 markers = [
     "corpus: needs the compiled test corpus (tests/corpus, requires gcc/clang)",
     "apps: the functionality app suite (tests/apps); runs only with --apps",
+    "pairing: the pairing tracer (tests/pairing); runs only with --pairing",
 ]

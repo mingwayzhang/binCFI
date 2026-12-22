@@ -159,3 +159,44 @@ def test_jump_table_inside_code_is_untouched(assemble, tmp_path, mode):
     assert ElfImage.from_path(copy).read(table, 16) == ElfImage.from_path(original).read(table, 16)
     assert subprocess.run([str(original)]).returncode == 0
     assert subprocess.run([str(copy)]).returncode == 0
+
+
+# 160 `syscall` instructions, each an indirect target (a pointer in .data), 2 bytes apart:
+# no room for a jmp rel32, and the jmp rel8s of the others leave no free bytes for islands.
+SYSCALLS = 160
+SYSCALL_PROGRAM = (
+    "    .globl _start\n_start:\n    mov $0, %edi\n    mov $60, %eax\n    syscall\n"
+    + "".join(f"s{k}: syscall\n" for k in range(SYSCALLS))
+    + "last: mov $60, %eax\n    xor %edi, %edi\n    syscall\n"
+    + "    .data\n    .quad " + ", ".join([f"s{k}" for k in range(SYSCALLS)] + ["last"]) + "\n"
+)
+
+
+def test_chains_do_not_run_a_syscall_in_place(assemble, tmp_path):
+    """docs/cases.md OVL-4: run in place, a `syscall` would skip the system-call hook its
+    translation may have; a target with no room whose chain would start with one traps."""
+    original = assemble(SYSCALL_PROGRAM, kind="exec")
+    copy = tmp_path / "copy"
+    result = rewrite(original, copy)
+    o = result.overlay
+    img = ElfImage.from_path(copy)
+    starts = {img.read(_addr(original, f"s{k}"), 1) for k in range(SYSCALLS)}
+    assert starts <= {b"\xe9", b"\xeb", b"\xcc"}  # a jmp or a trap, never the syscall
+    assert o.trapped and o.chained == 0
+    assert not result.jump_reexec  # a target without an overlay jmp: jumps go to the translation
+    assert subprocess.run([str(copy)]).returncode == 0
+
+
+def test_accounting_adds_up(assemble, tmp_path):
+    """overlay_report's numbers: every target is served one way, and every changed byte is
+    an entry jmp, an island, a trap or fill."""
+    original, copy, result = _rewritten(assemble, tmp_path)
+    o, classes = result.overlay, result.analysis.targets.classes
+    assert set(o.served) == set(classes)
+    kinds = list(o.served.values())
+    assert o.code_bytes == sum(r.size for r in ElfImage.from_path(original).code_ranges)
+    assert o.modified_bytes <= 5 * kinds.count("direct") + 7 * kinds.count("island") + kinds.count("trap") + o.fill_bytes
+    assert o.chain_bytes >= kinds.count("chain") >= 2  # ra and t1 (test_tight_targets_...)
+    from bincfi.rewrite.overlay import overlay_report
+
+    assert any("relied on at run time" in line for line in overlay_report(o, classes))

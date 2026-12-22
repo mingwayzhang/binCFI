@@ -37,15 +37,25 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         help="run the app suite (tests/apps): real programs, every module rewritten, deny mode; "
         "the first run after a code change rewrites ~200 modules",
     )
+    parser.addoption(
+        "--pairing",
+        action="store_true",
+        help="run the pairing tracer (tests/pairing): single-steps rewritten programs and checks "
+        "that every ret goes where its call pushed",
+    )
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    if config.getoption("--apps"):
-        return
-    skip = pytest.mark.skip(reason="app suite: run with --apps")
-    for item in items:
-        if "apps" in item.keywords:
-            item.add_marker(skip)
+    for marker, option, reason in (
+        ("apps", "--apps", "app suite: run with --apps"),
+        ("pairing", "--pairing", "pairing tracer: run with --pairing"),
+    ):
+        if config.getoption(option):
+            continue
+        skip = pytest.mark.skip(reason=reason)
+        for item in items:
+            if marker in item.keywords:
+                item.add_marker(skip)
 
 
 def program_id(path: Path) -> str:

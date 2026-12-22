@@ -16,7 +16,7 @@ from bincfi.elf import writer
 from bincfi.rewrite.assemble import assemble
 from bincfi.rewrite import ldso, sites
 from bincfi.rewrite.emit import HEADER_SIZE, EmitStats, emit_module, plan_layout
-from bincfi.rewrite.overlay import Overlay, build_overlay
+from bincfi.rewrite.overlay import Overlay, build_overlay, overlay_report
 
 
 @dataclass
@@ -32,6 +32,7 @@ class RewriteResult:
     code_size: int
     data_refs_in_code: list[int]
     original_code: str = "int3"
+    jump_reexec: bool = True  # checked jumps run the original jump again (runtime/lookup.s)
     seconds: dict[str, float] = field(default_factory=dict)
 
     def summary(self) -> str:
@@ -41,11 +42,12 @@ class RewriteResult:
             f"{self.path} -> {self.output}",
             f"  {s.instructions} instructions: {kinds}",
             f"  new segment {self.segment:#x}, translated code + tables {self.code_size} bytes",
-            f"  original code: {self.original_code}, {o.modified_bytes} bytes changed",
-            f"  targets {len(a.targets.classes)}: overlay jmp {o.direct}, via island {o.via_island}, "
-            f"chained {o.chained}, int3 fallback {len(o.trapped)}; "
+            f"  original code ({self.original_code} mode): {len(a.targets.classes)} targets, "
             f"unreachable bytes kept {o.unreachable_bytes}",
+            *overlay_report(o, a.targets.classes),
         ]
+        if not self.jump_reexec:
+            lines.append("  indirect jumps end in `ret $128`: some targets have no overlay jmp")
         if s.unsupported_unreachable or s.bad_direct_targets or s.fallthrough_into_data:
             lines.append(
                 f"  unreachable unsupported {len(s.unsupported_unreachable)}, branches to non-code "
@@ -123,24 +125,39 @@ def rewrite(
         rt = ldso.prepare(a, state=layout.data + ldso.PAGE)
     else:
         layout = plan_layout(a)
-    em = emit_module(
-        a, layout, annotate=annotate or keep_asm is not None, keep_original=keep, ldso=rt, relax=frozenset(relax)
-    )
-    seconds["emit"] = time.monotonic() - t
-
-    t = time.monotonic()
-    asm = assemble(em.source, keep_asm)
-    seconds["assemble"] = time.monotonic() - t
-
-    t = time.monotonic()
-    code = asm.text
-    code_start = em.layout.code
-    if code[:8] != b"BINCFI\0\0":
-        raise AssertionError("assembled section does not start with the binCFI header")
-    mapping = asm.sections[".bincfi.map"]
-    translation = dict(struct.iter_unpack("<II", mapping))
     preserve = _preserved_ranges(a)
-    overlay = build_overlay(a.dis, a.targets.classes, translation, a.reachable, preserve, fill=not keep)
+    jump_reexec = True
+    while True:
+        t = time.monotonic()
+        em = emit_module(
+            a,
+            layout,
+            annotate=annotate or keep_asm is not None,
+            keep_original=keep,
+            ldso=rt,
+            relax=frozenset(relax),
+            jump_reexec=jump_reexec,
+        )
+        seconds["emit"] = seconds.get("emit", 0.0) + time.monotonic() - t
+
+        t = time.monotonic()
+        asm = assemble(em.source, keep_asm)
+        seconds["assemble"] = seconds.get("assemble", 0.0) + time.monotonic() - t
+
+        t = time.monotonic()
+        code = asm.text
+        code_start = em.layout.code
+        if code[:8] != b"BINCFI\0\0":
+            raise AssertionError("assembled section does not start with the binCFI header")
+        mapping = asm.sections[".bincfi.map"]
+        translation = dict(struct.iter_unpack("<II", mapping))
+        overlay = build_overlay(a.dis, a.targets.classes, translation, a.reachable, preserve, fill=not keep)
+        # A checked indirect jump runs again into its target's overlay jmp (runtime/lookup.s).
+        # A target without one (none in the modules measured) would trap there: such a module
+        # gets jump routines that end in `ret $128` to the translation instead.
+        if not jump_reexec or not (overlay.trapped or overlay.preserved_targets):
+            break
+        jump_reexec = False
     data_refs_in_code = sorted(x for x in a.targets.data_refs | set(a.targets.misaligned) if a.dis.containing(x))
     seg = writer.NewSegment(
         vaddr=em.layout.segment,
@@ -170,5 +187,6 @@ def rewrite(
         code_size=len(code),
         data_refs_in_code=data_refs_in_code,
         original_code=original_code,
+        jump_reexec=jump_reexec,
         seconds=seconds,
     )

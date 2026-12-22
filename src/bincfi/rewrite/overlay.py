@@ -3,8 +3,10 @@
 
 Code that is not rewritten (the kernel, the vDSO, and until M4 the original libraries)
 still enters the module at original addresses: the entry point, signal handlers, callbacks,
-init functions, and returns into the module from a library function it called. So in the
-rewritten copy's original code:
+init functions, and returns into the module from a library function it called. Since M5b
+the module's own checked indirect jumps also land here: the lookup routine only checks the
+target, and the site runs the original jump again into the target's jmp (runtime/lookup.s).
+So in the rewritten copy's original code:
 
   - every indirect target (any class) gets a `jmp rel32` to its translation, or, when the
     next target is closer than 5 bytes, a `jmp rel8` to an "island" `jmp rel32` placed in
@@ -13,8 +15,10 @@ rewritten copy's original code:
     target, say) keeps its original instructions and falls through them into the next
     `jmp`: ordinary instructions are copied verbatim into the translation, and RIP-relative
     ones are right at their original address, so running them in place is equivalent.
-    The chain stops at any control transfer. (It always ends at another target's jmp or
-    chain: if there were 5 free bytes on the way, the target would have had room itself.)
+    The chain stops at any control transfer (it always ends at another target's jmp or
+    chain: if there were 5 free bytes on the way, the target would have had room itself),
+    and at `syscall`, whose translation may be a system-call hook (rewrite/ldso.py) that
+    running it in place would skip;
   - with `fill` (the default, `--original-code int3`), every other byte of a reachable
     instruction becomes `int3`, so stale or unexpected entries trap instead of running
     unchecked original code. Data inside code (gaps), bytes the code reads as data, and
@@ -56,6 +60,11 @@ class Overlay:
     preserved_bytes: int = 0
     unreachable_bytes: int = 0  # instruction bytes left as they are (not reachable)
     modified_bytes: int = 0  # bytes that differ from the original
+    # Accounting (overlay_report): how each target is served and what the bytes are for.
+    served: dict[int, str] = field(default_factory=dict)  # target -> direct|island|chain|trap|preserved
+    code_bytes: int = 0  # size of the original code ranges
+    chain_bytes: int = 0  # original bytes run in place by chains (relied on, not changed)
+    fill_bytes: int = 0  # bytes set to int3 by `fill` (not relied on: they only trap)
 
 
 def _rel32(src_end: int, dst: int) -> bytes:
@@ -77,6 +86,7 @@ def build_overlay(
     preserve = sorted(preserve)
     for rng in image.code_ranges:
         start, size = rng.start, rng.size
+        result.code_bytes += size
         original = image.read(start, size)
         data = bytearray(original)
         free = bytearray(size)  # 1: an instruction byte the overlay may overwrite
@@ -121,6 +131,7 @@ def build_overlay(
             off = t - start
             if not free[off]:
                 result.preserved_targets.append(t)
+                result.served[t] = "preserved"
                 continue
             limit = (local[k + 1] if k + 1 < len(local) else rng.end) - start
             room = 0
@@ -132,6 +143,7 @@ def build_overlay(
                 used[off : off + 5] = b"\x01" * 5
                 slot_starts.add(off)
                 result.direct += 1
+                result.served[t] = "direct"
             elif room >= 2:
                 used[off : off + 2] = b"\x01\x01"
                 shorts.append(t)
@@ -164,6 +176,7 @@ def build_overlay(
             used[island : island + 5] = b"\x01" * 5
             slot_starts.add(off)
             result.via_island += 1
+            result.served[t] = "island"
 
         def unclaimed(lo: int, hi: int) -> bool:
             return hi <= size and all(free[j] and not used[j] for j in range(lo, hi))
@@ -177,22 +190,71 @@ def build_overlay(
                     end = u
                     break
                 insn = dis.at(start + u)
-                if insn is None or insn.flow not in (Flow.NONE, Flow.SYSCALL) or not unclaimed(u, u + insn.size):
+                # Not through a `syscall`: run in place it would skip the system-call hook
+                # the translation puts there (rewrite/ldso.py); such a target traps instead (OVL-4).
+                if insn is None or insn.flow is not Flow.NONE or not unclaimed(u, u + insn.size):
                     break
                 u += insn.size
             if end is None:
                 used[off] = 1
                 data[off] = INT3
                 result.trapped.append(t)
+                result.served[t] = "trap"
             else:
                 used[off:end] = b"\x01" * (end - off)  # original bytes, run in place
                 slot_starts.add(off)
                 result.chained += 1
+                result.chain_bytes += end - off
+                result.served[t] = "chain"
 
         if fill:
             for i in range(size):
                 if free[i] and not used[i]:
+                    result.fill_bytes += data[i] != INT3
                     data[i] = INT3
         result.modified_bytes += sum(a != b for a, b in zip(original, data))
         result.patches.append((start, bytes(data)))
     return result
+
+
+def overlay_report(o: Overlay, classes: dict[int, int]) -> list[str]:
+    """What the overlay changes in the original code, and what binCFI relies on there.
+
+    The overlay is the only change to the original code. Its bytes serve one purpose,
+    entering the translation at a target, reached by:
+      - code binCFI does not rewrite: the kernel (entry point, signal handlers), the vDSO
+        returning natively, callbacks from unrewritten modules;
+      - since M5b, the module's own checked indirect jumps, which run the original jump
+        again into the target's entry (runtime/lookup.s).
+    Relied on: the entry jumps, islands and chains. The int3 fill only traps stray entries."""
+    from bincfi.analysis.targets import TargetClass
+
+    def pct(n: int) -> str:
+        return f"{100 * n / o.code_bytes:.2f}%" if o.code_bytes else "-"
+
+    count = {k: 0 for k in ("direct", "island", "chain", "trap", "preserved")}
+    for how in o.served.values():
+        count[how] += 1
+    entry = 5 * count["direct"]
+    short, island = 2 * count["island"], 5 * count["island"]
+    relied = entry + short + island + o.chain_bytes
+    lines = [
+        f"  original code {o.code_bytes} bytes; changed {o.modified_bytes} ({pct(o.modified_bytes)}); "
+        f"relied on at run time {relied} ({pct(relied)})",
+        f"    entry jmp rel32 at a target: {count['direct']} places, {entry} bytes ({pct(entry)})",
+        f"    jmp rel8 to an island: {count['island']} places, {short} + {island} island bytes ({pct(short + island)})",
+        f"    chain (original instructions run in place): {count['chain']} places, {o.chain_bytes} bytes "
+        f"({pct(o.chain_bytes)}, unchanged)",
+        f"    int3 at a target without an entry: {count['trap']}; target in preserved bytes: {count['preserved']}",
+        f"    int3 fill (traps stray entries, not relied on): {o.fill_bytes} bytes ({pct(o.fill_bytes)})",
+    ]
+    names = [c for c in TargetClass if c.name]
+    by_class = []
+    for c in names:
+        n = sum(1 for t in o.served if classes.get(t, 0) & c)
+        if n:
+            by_class.append(f"{c.name} {n}")
+    only_ra = sum(1 for t in o.served if classes.get(t, 0) == TargetClass.RA)
+    lines.append(f"    entries by target class (a target can have several): {', '.join(by_class)}; "
+                 f"return addresses only (RA): {only_ra}")
+    return lines

@@ -488,6 +488,9 @@ Open cases, and residue that was explained but not changed, are listed at the en
   `jmp *-8(%rsp)`.
 - **Why:** at function boundaries the red zone and flags are dead; inside a function they
   are not.
+- **Since M5b:** the routine is called and returns to the site, which runs the original
+  jump again into the target's overlay jmp (design.md, M5b); `ret $128` remains for targets
+  in another module (RW-8) and for modules where some target has no overlay jmp.
 - **Test:** `test_rewrite_shapes::test_jump_table_keeps_red_zone_and_flags`.
 - **Commit:** 11b8a21.
 
@@ -506,6 +509,9 @@ Open cases, and residue that was explained but not changed, are listed at the en
   `call next; subq $delta,(%rsp)` (PIE), then `jmp`. Every `ret` is a lookup.
 - **Why:** the original `.eh_frame` and C++ exceptions keep working unchanged. This is also
   why returns dominate the overhead.
+- **Since M5b:** calls are real `call`s to a per-site stub that writes R over the pushed
+  R', and returns are the original `ret` after a check, so calls and returns pair
+  (design.md, M5b). The program still sees R.
 - **Test:** `test_rewrite_shapes::test_direct_call_pushes_original_return_address`,
   `test_rewrite_shapes::test_indirect_call_forms`.
 - **Commit:** 11b8a21.
@@ -531,6 +537,41 @@ Open cases, and residue that was explained but not changed, are listed at the en
 - **Test:** `test_kcfi.py`.
 - **Commit:** 11b8a21.
 
+### RW-7 Indirect call through the red zone
+- **Transfer:** indirect call (M5b paired call).
+- **Where:** found by review; no binary known. The psABI lets any function keep temporary
+  data in the red zone, so a non-leaf function may store a pointer just below `%rsp` and
+  call through it.
+- **Shape:** `call *d(%rsp)` with -16 < d < 0: the pointer overlaps the 8 bytes the call
+  overwrites with its return address. The CPU reads the operand first.
+- **Symptom:** the paired call's stub reads the operand after `call .Lk_S` has pushed R':
+  it would check, and call, R' instead of the pointer.
+- **Fix:** before the call, `lea -8(%rsp),%rsp; pushq d+8(%rsp); lea 16(%rsp),%rsp` copies
+  the pointer to F-16, below the return address; the stub pushes `-8(%rsp)`
+  (`rewrite/emit.py`).
+- **Why:** everything below the return address is dead at a call (the callee's frame goes
+  there), and F-16 is within the 128 bytes a signal frame skips.
+- **Test:** `test_rewrite_shapes::test_indirect_call_through_the_red_zone`.
+- **Commit:** the M5b commit (2026-12-20).
+
+### RW-8 Indirect jump into another module
+- **Transfer:** checked indirect jump whose target is in another module (M5b).
+- **Where:** found by review: longjmp (libc into the program), exception landing pads
+  (libgcc into libstdc++ or the program), cross-module tail calls through memory.
+- **Shape:** the jump routine only checks the target, and the site runs the original jump
+  again into the target's overlay jmp. The rewriter checks that every target of *its*
+  module has one; another module's targets are not its to check.
+- **Symptom:** a target without an overlay jmp in the other module (an `int3`, or preserved
+  original bytes) would trap or run unchecked original code. Forced in the test: SIGTRAP.
+- **Fix:** a target outside the module leaves the routine with `ret $128` to the
+  translation the dispatcher returned (`runtime/lookup.s`, `.Ljfar`).
+- **Why:** the translation is correct whatever the other module's overlay holds. The
+  routine was entered by a call, so the return stack buffer stays aligned; only that
+  return is mispredicted.
+- **Test:** `test_whole_process::test_jump_into_another_module_goes_to_the_translation`;
+  the pairing tracer counts these exits as "jumps".
+- **Commit:** the M5b commit (2026-12-20).
+
 ## Overlay
 
 ### OVL-1 Unreachable "instructions" are not overwritten
@@ -551,8 +592,8 @@ Open cases, and residue that was explained but not changed, are listed at the en
   getopt loop head at 0x28b0, a jump-table target, follows 3 bytes later, so there is no
   room for a 5-byte `jmp`.
 - **Fix:** a target without room runs its original instructions in place and falls through
-  into the next target's `jmp`, stopping at any control transfer. `int3` is used only when
-  that fails (`rewrite/overlay.py`).
+  into the next target's `jmp`, stopping at any control transfer (and, since M5b, at
+  `syscall`: OVL-4). `int3` is used only when that fails (`rewrite/overlay.py`).
 - **Why:** ordinary instructions copied verbatim behave the same, and RIP-relative ones are
   correct at their original address.
 - **Test:** `test_overlay::test_tight_targets_fall_through_original_bytes_into_a_jump`;
@@ -570,6 +611,21 @@ Open cases, and residue that was explained but not changed, are listed at the en
   original addresses.
 - **Test:** `test_overlay::test_jump_table_inside_code_is_untouched`.
 - **Commit:** 11b8a21.
+
+### OVL-4 Chains do not run a `syscall` in place
+- **Transfer:** entry at a target with no room for a `jmp` (a native return, or since M5b
+  an indirect jump run again into the overlay).
+- **Where:** found by review; no chain in libc, ld.so, libstdc++, python3.12, perl, bash or
+  libcrypto passes a `syscall`.
+- **Shape:** the chain of OVL-2 runs original instructions in place, and a `syscall` among
+  them would run as the original instruction.
+- **Symptom:** the translation of a `syscall` may be a system-call hook (`execve` and the
+  others the loader follows, rewrite/ldso.py); running it in place would skip the hook.
+- **Fix:** chains stop at `syscall` (`rewrite/overlay.py`); such a target keeps an `int3`,
+  and its module's jumps go to the translation (RW-8's `ret $128`).
+- **Why:** an `int3` fails closed, as everywhere else in the overlay.
+- **Test:** `test_overlay::test_chains_do_not_run_a_syscall_in_place`.
+- **Commit:** the M5b commit (2026-12-20).
 
 ## Loader
 
@@ -664,3 +720,55 @@ Open cases, and residue that was explained but not changed, are listed at the en
   loads under the binCFI loader. This is part of M7 (`.bincfi.map`).
 - **libLLVM** (57 MB of code, loaded by BFD's LLVMgold plugin and by mesa) is beyond the
   Python rewriter: about 7 minutes and 15 GB. Phase 2.
+
+### Known gaps after M5b (2026-12-21)
+
+Measured on the app suite's 561 modules (75.2 MB of original code) with
+`scripts/overlay_stats.py --store`; none of these showed up in any test run.
+
+- **Targets without an overlay entry: 9 targets in 3 modules, each left as `int3`.** Python
+  3.12's `_decimal` (0x247d6: a 1-byte `ret` that is a target, with the next target 1 byte
+  later) and `_testcapi` (2 return addresses), and python3-cryptography's
+  `_rust.abi3.so` (6 entries of a jump table 4 bytes apart: no room, no island left in
+  reach, and a chain would stop at each entry's `jmp`). binCFI installs no SIGTRAP handler,
+  so control arriving there kills the process with SIGTRAP; nothing translates it. Not
+  reachable through binCFI: the rewriter sees the missing entries and sends those modules'
+  jumps to the translation (`ret $128`), jumps from other modules always go to the
+  translation (RW-8), and calls and returns always do. Reachable only by native entry from
+  code binCFI does not rewrite: a callback from an uninstrumented module (warn or quiet
+  mode), or a JIT stub returning there. Options if it matters: let chains follow a direct
+  `jmp` to its destination's entry (would cover the 6 in `_rust`), or a SIGTRAP handler in
+  the loader limited to these addresses (the paper's approach, dropped to avoid owning
+  SIGTRAP).
+- **Data inside code read through a computed pointer.** The overlay keeps the operands of
+  RIP-relative reads (libcrypto: 130 ranges, 2,528 bytes of constant tables in `.text`),
+  every jump table it found, undecoded gaps and unreachable decoded bytes. Data that is
+  reached only through a computed pointer and that the sweep decoded as reachable code is
+  overwritten in `--original-code int3` mode. The rewriter reports candidates ("data
+  pointers into decoded code"): libc 3 (function entries used as data: harmless), python3.12
+  1 and gdb 37 (values such as 0x420001, 0x4e614e, 0x524542 that look like integers or
+  ASCII falling inside the code range), not verified one by one. `--original-code keep`
+  removes the risk.
+- **The overlay is relied on for 9.75% of the original code** (entry jumps 9.64%, islands
+  0.11%, chains 1,711 bytes); the other changed bytes (89.91%) are `int3` fill. 84% of the
+  entries serve return addresses only, which since M5b only native returns from unrewritten
+  code use (the vDSO, JIT code, uninstrumented modules); they cannot be dropped, since which
+  calls reach unrewritten code is not known statically.
+- **Cross-module jumps are not paired** (RW-8): longjmp, exception landing pads and
+  cross-module tail calls end their lookup with `ret $128` (one misprediction; the return
+  stack buffer stays aligned). A header flag saying "every target has an entry" would let
+  the dispatcher pair them; not done.
+- **Operand read twice** by checked jumps inside functions (form B): a racing write to a
+  pointer in writable memory between the check and the re-run reaches some overlay entry,
+  i.e. a target of some class but not necessarily of the site's policy. Accepted (user
+  2026-12-20), like the write-back window of returns (R' sits on the stack between the
+  check and the `ret`).
+- **`call *d(%rsp,%reg,s)`** with an index that makes the operand overlap the return
+  address's bytes is not handled (RW-7 covers base-only `%rsp` operands); compilers do
+  not emit it.
+- **The CET shadow stack is not supported** (design.md M5b item 7): rewritten files keep
+  the SHSTK and IBT bits cleared, so glibc runs them without CET.
+- **Tooling:** the pairing tracer follows the main thread only; `libstdcxx_check.py` counts
+  the 328 tests that must abort (`dg-shouldfail`, `dg-xfail-run-if`) as "fail in both"
+  instead of expected failures; M5b's performance has not been measured yet
+  (`scripts/retbench/run.py --base REV`).

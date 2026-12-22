@@ -16,18 +16,26 @@ Per instruction:
   - no RIP-relative operand, not a branch: the original bytes;
   - RIP-relative operand: the original bytes with the displacement recomputed;
   - direct jmp/jcc: retargeted to the translated label (`as` picks rel8 or rel32);
-  - direct call: transparent, i.e. push the *original* return address, then jmp. Unwinding,
-    exceptions and `__builtin_return_address` keep seeing original addresses;
-  - ret, indirect call, indirect jump: through a lookup routine (see runtime/lookup.s for
-    the protocol). Indirect calls are transparent too. An indirect jump calls the routine
-    for its label (analysis.targets.label_jumps): __bincfi_tail, __bincfi_jtab or
-    __bincfi_ij; a relaxed site (an override) calls __bincfi_ij.
+  - call (direct or indirect): a real `call` to a per-site stub, so the return stack buffer
+    holds the translated return address R' (the label right after the call). The stub
+    rewrites the return address on the stack to the original R, so unwinding, exceptions
+    and `__builtin_return_address` keep seeing original addresses, then jumps to the
+    callee: directly, or for an indirect call through __bincfi_icall. Stubs are placed
+    after the next instruction that does not fall through, never between a call and its
+    continuation;
+  - ret: __bincfi_ret replaces R on the stack by its translation R', then the original `ret`
+    pops it, as the return stack buffer predicted;
+  - indirect jump: through a lookup routine (see runtime/lookup.s for the protocol). An
+    indirect jump calls the routine for its label (analysis.targets.label_jumps):
+    __bincfi_tail, __bincfi_jtab or __bincfi_ij; a relaxed site (an override) calls
+    __bincfi_ij. Then the original jump runs again, into the target's overlay jmp (a
+    target in another module: the routine goes to its translation directly).
 
 Non-allocated sections: `.bincfi.map` lists (original, translated) offsets for every
 instruction; `.bincfi.sites` describes every indirect branch site but returns
 (rewrite/sites.py).
 
-Header (format 4; 3 before the system-call hooks), all offsets relative to the module's load base:
+Header (format 5; 4 before calls and returns were paired, 3 before the system-call hooks), all offsets relative to the module's load base:
     0  "BINCFI\\0\\0"          8  u32 format, u32 flags (bit 0: position independent;
                                               bit 1: original code kept, not int3-filled)
    16  u32 mtt_ret, log2      24  u32 mtt_call, log2
@@ -62,7 +70,7 @@ from bincfi.disasm.insn import LEGACY_PREFIXES
 from bincfi.rewrite import sites
 from bincfi.rewrite.mtt import HashTable, build_table
 
-FORMAT = 4
+FORMAT = 5
 HEADER_SIZE = 128
 FLAG_PIC = 1
 FLAG_KEEP_ORIGINAL = 2
@@ -107,6 +115,9 @@ def plan_layout(analysis: Analysis, data_pages: int = 1, extra_phdrs: int = 3) -
     segment = data + data_pages * PAGE
     phnum = len(image.segments) + extra_phdrs
     return Layout(data, data_pages * PAGE, segment, segment + align_up(phnum * PHDR_SIZE, 64), phnum)
+
+
+NOPL_SITE = "\t.byte 0x0f, 0x1f, 0x80"  # nopl disp32(%rax), with the site as disp32 (runtime/lookup.s)
 
 
 @dataclass
@@ -175,6 +186,7 @@ class Emitter:
         keep_original: bool = False,
         ldso=None,
         relax: frozenset[int] = frozenset(),
+        jump_reexec: bool = True,
     ):
         for addr in sorted(relax):
             kind = analysis.branches.get(addr)
@@ -182,6 +194,8 @@ class Emitter:
                 what = f"an {kind.value} site" if kind is not None else "not an indirect branch"
                 raise RewriteError(f"cannot relax {addr:#x}: {what}; only indirect jumps can be relaxed")
         self.relax = relax
+        self.jump_reexec = jump_reexec  # jumps re-run the original jump (runtime/lookup.s)
+        self.stubs: list[str] = []  # call stubs waiting for a place where flow ends
         self.site_records: list[tuple[int, BranchKind, str]] = []  # (site, kind, routine)
         self.a = analysis
         self.keep_original = keep_original
@@ -216,24 +230,28 @@ class Emitter:
         self.stats.kinds["ud2"] += 1
         self.out.append("\tud2")
 
-    def _push_return_address(self, insn: Insn) -> None:
+    def _call_with_stub(self, insn: Insn, body: list[str]) -> None:
+        """A paired call: `call` the site's stub, which sets the original return address and
+        then runs `body` (the transfer to the callee). The call pushes R', the label right
+        after it, which is the translation of R when the next instruction is at R."""
+        a = insn.addr
+        self.out.append(f"\tcall .Lk_{a:x}\n.Lr_{a:x}:")
         ret = insn.end
         if not self.pic and ret < 0x80000000:
-            self.out.append(f"\tpushq ${ret:#x}")
+            set_ra = f"\tmovq ${ret:#x}, (%rsp)"  # keeps the flags, as the pushq it replaces did
         else:
-            # Push the translated address of the next instruction, then turn it into the
-            # original return address: both are fixed offsets from the load base.
-            lab = f".Lc_{insn.addr:x}"
-            self.out.append(f"\tcall {lab}\n{lab}:\n\tsubq $({lab}-{_o(ret)}), (%rsp)")
+            # R' and R are both fixed offsets from the load base.
+            set_ra = f"\tsubq $(.Lr_{a:x}-{_o(ret)}), (%rsp)"
+        self.stubs += [f".Lk_{a:x}:", set_ra, *body]
 
-    def _site(self, insn: Insn, *extra: int) -> str:
-        return "\t.long " + ", ".join(f"{v:#x}" for v in (insn.addr, *extra))
+    def _site(self, insn: Insn) -> list[str]:
+        """The nop after a lookup call that carries the site for a violation report."""
+        return [NOPL_SITE, f"\t.long {insn.addr:#x}"]
 
-    def _lookup_call(self, insn: Insn, kind: BranchKind, routine: str, *extra: int) -> None:
+    def _lookup_call(self, insn: Insn, kind: BranchKind, routine: str) -> list[str]:
         """The call into a lookup routine, labelled so .bincfi.sites can locate it."""
-        self.out.append(f".Ls_{insn.addr:x}:\n\tcall __bincfi_{routine}")
-        self.out.append(self._site(insn, *extra))
         self.site_records.append((insn.addr, kind, routine))
+        return [f".Ls_{insn.addr:x}:\n\tcall __bincfi_{routine}", *self._site(insn)]
 
     # -- one instruction -------------------------------------------------------------------
 
@@ -275,8 +293,7 @@ class Emitter:
         mn = insn.mnemonic
         if insn.flow is Flow.CALL:
             self.stats.kinds["call"] += 1
-            self._push_return_address(insn)
-            self.out.append(f"\tjmp {target}")
+            self._call_with_stub(insn, [f"\tjmp {target}"])
         elif insn.flow is Flow.JMP:
             if mn != "jmp":
                 self._unsupported(insn, "far jump")
@@ -302,21 +319,34 @@ class Emitter:
         if insn.mnemonic not in ("call", "jmp") or kind is None or (insn.mem is not None and insn.mem.size != 8):
             self._unsupported(insn, "unsupported indirect branch")
             return
+        boundary_exit = ["\tlea 8(%rsp), %rsp", "\tjmp *-8(%rsp)"]
         if kind is BranchKind.IC:
+            # The operand is read in the stub, after the call pushed R': %rsp is 8 lower.
             self.stats.kinds["icall"] += 1
-            self.out.append(f"\tpushq {_branch_operand(insn)}")
-            self._lookup_call(insn, kind, "icall", insn.end)
+            m = insn.mem
+            if m is not None and m.base == "rsp" and m.index is None and m.segment is None and -16 < m.disp < 0:
+                # The pointer is in the red zone, in the bytes the call overwrites with R'
+                # (the original reads it before pushing). Everything below the return
+                # address is dead at a call: park the pointer at F-16 first, where the stub
+                # (%rsp = F-8) reads it as -8(%rsp). docs/cases.md RW-7.
+                self.out += ["\tlea -8(%rsp), %rsp", f"\tpushq {m.disp + 8}(%rsp)", "\tlea 16(%rsp), %rsp"]
+                push = "\tpushq -8(%rsp)"
+            else:
+                push = f"\tpushq {_branch_operand(insn, 8)}"
+            self._call_with_stub(insn, [push, *self._lookup_call(insn, kind, "icall"), *boundary_exit])
         elif kind is BranchKind.PLT:
             self.stats.kinds["plt"] += 1
-            self.out.append(f"\tpushq {_branch_operand(insn)}")
-            self._lookup_call(insn, kind, "plt")
+            self.out += [f"\tpushq {_branch_operand(insn)}", *self._lookup_call(insn, kind, "plt"), *boundary_exit]
         elif kind in sites.RELAXABLE:
             routine = sites.RELAXED_ROUTINE if insn.addr in self.relax else sites.DEFAULT_ROUTINE[kind]
             self.stats.kinds[kind.value] += 1
             if insn.addr in self.relax:
                 self.stats.kinds["relaxed"] += 1
             self.out.append(f"\tlea -128(%rsp), %rsp\n\tpushq {_branch_operand(insn, 128)}")
-            self._lookup_call(insn, kind, routine)
+            self.out += self._lookup_call(insn, kind, routine)
+            # The target is checked: run the original jump again (runtime/lookup.s).
+            self.out.append("\tlea 136(%rsp), %rsp")
+            self._raw(insn)
         else:
             self._unsupported(insn, f"indirect branch of kind {kind.value}")
 
@@ -325,11 +355,9 @@ class Emitter:
             self._unsupported(insn, f"unsupported return ({insn.mnemonic})")
             return
         self.stats.kinds["ret"] += 1
-        pop = insn.imms[0] if insn.imms else 0
-        if pop:
-            self.out.append(f"\tpopq {pop - 8}(%rsp)\n\tlea {pop - 8}(%rsp), %rsp")
         self.out.append("\tcall __bincfi_ret")
-        self.out.append(self._site(insn))
+        self.out += self._site(insn)
+        self._raw(insn)  # the original ret (or ret $n), popping the translated return address
 
     def _one(self, insn: Insn, nxt: Insn | None) -> None:
         if insn.mnemonic == ".byte":
@@ -369,12 +397,18 @@ class Emitter:
                 out.append(f"# {insn}")
             out.append(f"{_label(insn.addr)}:")
             self._one(insn, nxt)
-            falls = insn.flow in (Flow.NONE, Flow.JCC, Flow.SYSCALL) or insn.mnemonic == ".byte"
+            falls = insn.flow in (Flow.NONE, Flow.JCC, Flow.SYSCALL, Flow.CALL) or insn.mnemonic == ".byte"
             if falls and (nxt is None or nxt.addr != insn.end):
-                # The original runs into data or off the end of the section here; so does
-                # the translation, at the same original address.
+                # The original runs into data or off the end of the section here (after a
+                # call: returns there); so does the translation, at the same original address.
                 self.stats.fallthrough_into_data.append(insn.addr)
                 out.append(f"\tjmp {_o(insn.end)}")
+                falls = False
+            if not falls and insn.mnemonic != ".byte" and self.stubs:
+                out += self.stubs
+                self.stubs = []
+        out += self.stubs
+        self.stubs = []
         self.stats.instructions = len(insns)
 
     def _table(self, name: str, table: HashTable) -> None:
@@ -433,6 +467,7 @@ class Emitter:
             f"\t.set __bincfi_ret_mask, {ret_table.mask}",
             f"\t.set __bincfi_call_shift, {call_table.shift}",
             f"\t.set __bincfi_call_mask, {call_table.mask}",
+            f"\t.set __bincfi_jump_reexec, {int(self.jump_reexec)}",
         ]
         self._header(ret_table, call_table)
         out.append(importlib.resources.files("bincfi.runtime").joinpath("lookup.s").read_text())
@@ -470,5 +505,6 @@ def emit_module(
     keep_original: bool = False,
     ldso=None,
     relax: frozenset[int] = frozenset(),
+    jump_reexec: bool = True,
 ) -> EmittedModule:
-    return Emitter(analysis, layout or plan_layout(analysis), annotate, keep_original, ldso, relax).emit()
+    return Emitter(analysis, layout or plan_layout(analysis), annotate, keep_original, ldso, relax, jump_reexec).emit()
