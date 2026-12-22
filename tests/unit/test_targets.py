@@ -607,7 +607,7 @@ def test_non_pie_personality_and_canonical_plt_entries(tmp_path):
 def test_constant_table_in_code_used_long_after_its_address_is_loaded(assemble):
     # libgcrypt's SHA-512 AVX2 code loads its round constants' address 115 instructions before
     # the first load from it; the table follows the function's `ret` in .text and must stay
-    # data (not a target, not reachable code, so the overlay leaves it alone).
+    # data (not a target, not reachable code).
     filler = "".join(f"    rorx ${k % 63 + 1}, %rdx, %r13\n    xor %r13, %r14\n" for k in range(40))
     src = (
         "    .text\n"

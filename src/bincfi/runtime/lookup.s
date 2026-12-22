@@ -9,16 +9,30 @@
 #   __bincfi_{ret,call}_shift, __bincfi_{ret,call}_mask   their hash parameters
 # Everything is RIP-relative, so the code needs no relocations in PIE modules.
 #
-# Calling protocol. Every instrumented branch ends in `call __bincfi_<kind>` followed by
-# `.long <original site offset>` (indirect calls add `.long <original return offset>`). The
-# routines never return to that call; the pushed address only locates the .long data. On
-# entry, (%rsp) is that address and 8(%rsp) the original branch target. "F" is the stack
-# pointer the original branch would have left at its target.
+# Calling protocol (format 6). Every routine is called from its site and, but for the jump
+# routines, returns there, so calls and returns pair and the return stack buffer predicts
+# every return. The call is
+# followed by a 7-byte `nopl <site>(%rax)` (0f 1f 80, then the original site's module offset)
+# that a violation report reads. On entry, (%rsp) points at that nop and 8(%rsp) holds the
+# original branch target. "F" is the stack pointer the original branch would have left at
+# its target.
 #
-#   ret      site: call __bincfi_ret                         F = rsp+16
-#   plt      site: pushq OP; call __bincfi_plt               F = rsp+16
-#   icall    site: pushq OP; call __bincfi_icall             F = rsp+8; (F) := original return
-#   jumps    site: lea -128(%rsp),%rsp; pushq OP; call __bincfi_{tail,jtab,ij}   F = rsp+144
+#   ret      call __bincfi_ret; nopl; ret [$n]                     F = rsp+16
+#            8(%rsp) := the return address's translation, which the original `ret` pops
+#   plt      pushq OP; call __bincfi_plt; nopl;                    F = rsp+16
+#            lea 8(%rsp),%rsp; jmp *-8(%rsp)
+#   icall    in the call's stub, after it has set the original return address:
+#            pushq OP; call __bincfi_icall; nopl;                  F = rsp+8
+#            lea 8(%rsp),%rsp; jmp *-8(%rsp)
+#            8(%rsp) := the target's translation, which the site jumps to
+#   jumps    lea -128(%rsp),%rsp; pushq OP; call __bincfi_{tail,jtab,ij}; nopl   F = rsp+144
+#            the routine preserves every register and the flags and ends with `ret $128`
+#            to the target's translation: it pops the translation and the 128 bytes of red
+#            zone together. The return stack buffer stays aligned (one call, one return)
+#            but that return is mispredicted.
+#
+# The original code is not executable (rewrite/rewriter.py): every transfer goes to a
+# translation.
 #
 # Which routine a site calls is its policy (docs/design.md, "Policy"): an indirect jump
 # labelled a tail call or a jump-table dispatch calls __bincfi_tail or __bincfi_jtab, which
@@ -29,11 +43,9 @@
 #
 # ret, plt and icall are function-boundary transfers: memory below the stack pointer is dead
 # there (the SysV red zone belongs to a leaf function, and a call or return ends it), and
-# flags are not preserved across calls. They save scratch registers just below %rsp and
-# finish with `jmp *-8(%rsp)` after restoring %rsp to F. An indirect jump can sit in a leaf
-# function whose red zone [F-128, F) is live, and flags may be live too: the site moves
-# below the red zone first, the routine saves the flags, and finishes with `ret $128`, which
-# pops the translated target and restores %rsp to F in one instruction.
+# flags are not preserved across calls. They save scratch registers just below %rsp. An
+# indirect jump can sit in a leaf function whose red zone [F-128, F) is live, and flags may
+# be live too: the site moves below the red zone first, and the routine saves the flags.
 #
 # Signal safety: the kernel builds a signal frame 128 bytes below the interrupted %rsp, so
 # anything within 128 bytes below %rsp survives a signal. All scratch slots, and the
@@ -95,83 +107,38 @@
 	add	%rcx, %rax
 .endm
 
-	.type	__bincfi_ret, @function
-__bincfi_ret:
+# A function-boundary routine (ret, plt, icall): 8(%rsp) := the translation of the target
+# found in `table`; targets outside the module go to the dispatcher in `slot`.
+.macro BINCFI_BOUNDARY name, kind, table, shift, mask, slot
+	.type	\name, @function
+\name:
 	mov	%rax, -8(%rsp)
 	mov	%rcx, -16(%rsp)
 	mov	%rdx, -24(%rsp)
 	mov	8(%rsp), %rax
-	BINCFI_LOOKUP __bincfi_mtt_ret, __bincfi_ret_shift, __bincfi_ret_mask, .Lret_other, .Lret_bad
-.Lret_found:
+	BINCFI_LOOKUP \table, \shift, \mask, .Lbother\@, .Lbbad\@
+.Lbfound\@:
 	mov	%rax, 8(%rsp)
-.Lret_out:
 	mov	-8(%rsp), %rax
 	mov	-16(%rsp), %rcx
 	mov	-24(%rsp), %rdx
-	lea	16(%rsp), %rsp
-	jmp	*-8(%rsp)
-.Lret_other:
-	BINCFI_OTHER __bincfi_link_ret, .Lret_bad
-	jmp	.Lret_found
-.Lret_bad:
-	lea	.Lbincfi_kind_ret(%rip), %rdi
+	ret
+.Lbother\@:
+	BINCFI_OTHER \slot, .Lbbad\@
+	jmp	.Lbfound\@
+.Lbbad\@:
+	lea	\kind(%rip), %rdi
 	jmp	.Lbincfi_report
+.endm
 
-	.type	__bincfi_plt, @function
-__bincfi_plt:
-	mov	%rax, -8(%rsp)
-	mov	%rcx, -16(%rsp)
-	mov	%rdx, -24(%rsp)
-	mov	8(%rsp), %rax
-	BINCFI_LOOKUP __bincfi_mtt_call, __bincfi_call_shift, __bincfi_call_mask, .Lplt_other, .Lplt_bad
-.Lplt_found:
-	mov	%rax, 8(%rsp)
-.Lplt_out:
-	mov	-8(%rsp), %rax
-	mov	-16(%rsp), %rcx
-	mov	-24(%rsp), %rdx
-	lea	16(%rsp), %rsp
-	jmp	*-8(%rsp)
-.Lplt_other:
-	BINCFI_OTHER __bincfi_link_call, .Lplt_bad
-	jmp	.Lplt_found
-.Lplt_bad:
-	lea	.Lbincfi_kind_plt(%rip), %rdi
-	jmp	.Lbincfi_report
+	BINCFI_BOUNDARY __bincfi_ret, .Lbincfi_kind_ret, __bincfi_mtt_ret, __bincfi_ret_shift, __bincfi_ret_mask, __bincfi_link_ret
+	BINCFI_BOUNDARY __bincfi_plt, .Lbincfi_kind_plt, __bincfi_mtt_call, __bincfi_call_shift, __bincfi_call_mask, __bincfi_link_call
+	BINCFI_BOUNDARY __bincfi_icall, .Lbincfi_kind_icall, __bincfi_mtt_call, __bincfi_call_shift, __bincfi_call_mask, __bincfi_link_call
 
-	.type	__bincfi_icall, @function
-__bincfi_icall:
-	mov	%rax, -8(%rsp)
-	mov	%rcx, -16(%rsp)
-	mov	%rdx, -24(%rsp)
-	mov	8(%rsp), %rax
-	mov	%rax, -32(%rsp)			# target, kept for the report
-	mov	(%rsp), %rdx
-	mov	4(%rdx), %edx			# original return offset
-	lea	__bincfi_base(%rip), %rcx
-	add	%rcx, %rdx
-	mov	%rdx, 8(%rsp)			# transparent call: the original return address
-	BINCFI_LOOKUP __bincfi_mtt_call, __bincfi_call_shift, __bincfi_call_mask, .Licall_other, .Licall_bad
-.Licall_out:
-	mov	%rax, (%rsp)
-	mov	-8(%rsp), %rax
-	mov	-16(%rsp), %rcx
-	mov	-24(%rsp), %rdx
-	lea	8(%rsp), %rsp
-	jmp	*-8(%rsp)
-.Licall_other:
-	BINCFI_OTHER __bincfi_link_call, .Licall_bad
-	jmp	.Licall_out
-.Licall_bad:
-	mov	-32(%rsp), %rax
-	mov	%rax, 8(%rsp)
-	lea	.Lbincfi_kind_icall(%rip), %rdi
-	jmp	.Lbincfi_report
-
-# An indirect-jump routine (the "jumps" protocol above): flags saved with lahf/seto, the
-# translated target popped by `ret $128`. Looks the target up in the CALL table and, with
-# `both` = 1, then in the RET table; targets outside the module go to the dispatcher in
-# `slot`. `kind` names the policy in a violation report.
+# An indirect-jump routine (the "jumps" protocol above), flags saved with lahf/seto. Looks
+# the target up in the CALL table and, with `both` = 1, then in the RET table; targets
+# outside the module go to the dispatcher in `slot`. `kind` names the policy in a violation
+# report.
 .macro BINCFI_JUMP name, kind, slot, both
 	.type	\name, @function
 \name:
@@ -187,7 +154,7 @@ __bincfi_icall:
 .else
 	BINCFI_LOOKUP __bincfi_mtt_call, __bincfi_call_shift, __bincfi_call_mask, .Ljother\@, .Ljbad\@
 .endif
-.Ljfound\@:
+.Ljfound\@:					# %rax = translation: go there
 	mov	%rax, 8(%rsp)
 	mov	-32(%rsp), %rax
 	add	$0x7f, %al			# OF := (%al == 1)
@@ -203,7 +170,7 @@ __bincfi_icall:
 	BINCFI_LOOKUP __bincfi_mtt_ret, __bincfi_ret_shift, __bincfi_ret_mask, .Ljbad\@, .Ljbad\@
 	jmp	.Ljfound\@
 .endif
-.Ljother\@:
+.Ljother\@:					# another module: the dispatcher's translation
 	BINCFI_OTHER \slot, .Ljbad\@
 	jmp	.Ljfound\@
 .Ljbad\@:
@@ -217,7 +184,8 @@ __bincfi_icall:
 
 # CFI violation: print "binCFI: CFI violation: <kind> at <site> to <target>" with raw
 # system calls and abort (SIGABRT with the default action, as abort(3) does). %rdi = kind
-# string; (%rsp) = site record, 8(%rsp) = target. Never returns.
+# string; (%rsp) = the routine's return address (the site's nopl), 8(%rsp) = target. Never
+# returns.
 .Lbincfi_report:
 	mov	(%rsp), %r13
 	mov	8(%rsp), %r14
@@ -231,7 +199,7 @@ __bincfi_icall:
 	call	.Lbincfi_puts
 	lea	.Lbincfi_msg_at(%rip), %rsi
 	call	.Lbincfi_puts
-	mov	(%r13), %esi
+	mov	3(%r13), %esi			# the nopl's displacement
 	lea	__bincfi_base(%rip), %rax
 	add	%rax, %rsi
 	call	.Lbincfi_puthex
@@ -289,7 +257,10 @@ __bincfi_syscall:
 	test	%rcx, %rcx
 	jz	1f
 	jmp	*%rcx
-1:	syscall
+1:	cmp	$15, %eax			# rt_sigreturn reads the signal frame at %rsp:
+	jne	2f				# make it at the site's %rsp (it does not return)
+	lea	136(%rsp), %rsp
+2:	syscall
 	ret
 
 # The module was not loaded by the binCFI loader (its link page is empty, and writable):

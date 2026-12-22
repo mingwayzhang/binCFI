@@ -3,7 +3,7 @@
 """Run libstdc++'s own test suite, every test both normally and as a binCFI-protected process.
 
     uv run scripts/libstdcxx_check.py [--jobs N] [--workdir DIR] [--filter REGEX]
-                                      [--libs-only] [--original-code int3|keep]
+                                      [--libs-only]
 
 1. Downloads the GCC release matching the installed g++ (checked against a pinned SHA-256)
    into WORKDIR (default ~/.cache/bincfi/libstdcxx), outside the repository, and unpacks
@@ -356,19 +356,19 @@ def short_loader(target: Path) -> Path:
     return link
 
 
-def make_runtime(workdir: Path, programs: list[Path], extra: list[Path], original_code: str, libs_only: bool) -> tuple[Path, Path]:
+def make_runtime(workdir: Path, programs: list[Path], extra: list[Path], libs_only: bool) -> tuple[Path, Path]:
     sys.path.insert(0, str(REPO / "src"))
     from bincfi import deploy
     from bincfi.rewrite.rewriter import rewrite
 
-    tree = workdir / "runtime" / f"{tool_hash()}-{original_code}{'-libs' if libs_only else ''}"
+    tree = workdir / "runtime" / f"{tool_hash()}{'-libs' if libs_only else ''}"
     loader, store = tree / "ld.so.cfi", tree / "store"
     if not loader.exists():
         for old in (workdir / "runtime").glob("*"):
             shutil.rmtree(old, ignore_errors=True)
         tree.mkdir(parents=True)
         log("rewriting the loader")
-        rewrite(deploy.SYSTEM_LOADER, tree / "ld.so.tmp", original_code=original_code)
+        rewrite(deploy.SYSTEM_LOADER, tree / "ld.so.tmp")
         (tree / "ld.so.tmp").rename(loader)
     manifest = deploy.default_manifest() + deploy.read_manifest("gconv") + extra
     if libs_only:
@@ -379,7 +379,7 @@ def make_runtime(workdir: Path, programs: list[Path], extra: list[Path], origina
     counts: dict[str, int] = {}
     failed = []
     jobs = max(1, min(16, (os.cpu_count() or 2) - 2))
-    for e in deploy.prewarm(programs, store, manifest=manifest, jobs=jobs, original_code=original_code,
+    for e in deploy.prewarm(programs, store, manifest=manifest, jobs=jobs,
                             loader=short_loader(loader)):
         counts[e.status] = counts.get(e.status, 0) + 1
         if not e.ok:
@@ -429,7 +429,6 @@ def main() -> int:
     ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) - 2))
     ap.add_argument("--filter", help="only tests whose path matches this regular expression")
     ap.add_argument("--libs-only", action="store_true", help="rewrite the libraries only; test programs stay original")
-    ap.add_argument("--original-code", choices=("int3", "keep"), default="int3")
     ap.add_argument("--launch", choices=("loader", "direct", "both"), default="loader",
                     help="run the protected test through the loader (bincfi run), as its rewritten copy, or both")
     args = ap.parse_args()
@@ -460,7 +459,7 @@ def main() -> int:
 
     exes = [exe_path(build, t) for t in tests]
     os.chdir(build)  # dependencies are listed from here: tests name ./testsuite_shared.so
-    loader, store = make_runtime(workdir, exes, [build / "testsuite_shared.so"], args.original_code, args.libs_only)
+    loader, store = make_runtime(workdir, exes, [build / "testsuite_shared.so"], args.libs_only)
     base = {k: v for k, v in os.environ.items() if not k.startswith(("BINCFI_", "LC_", "LANG"))}
     base.update(LOCPATH=str(locpath), LANG="C")
     log_file = workdir / "bincfi.log"

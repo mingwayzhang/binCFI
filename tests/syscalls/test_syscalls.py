@@ -3,8 +3,9 @@
 
 A protected process's children run protected (exec following, BINCFI_FOLLOW_EXEC), whatever
 starts them: system, popen, posix_spawn, vfork + execve, execvp, `#!` scripts. Children
-binCFI cannot protect (set-id, static without a store copy) follow the mode. Under `ld.so
-prog`, /proc/self/exe names the program. Executable memory the program makes itself is
+binCFI cannot protect (no store copy, static without one, set-id) run as they are, in every
+mode, with a warning unless quiet: following is best effort. Under `ld.so prog`,
+/proc/self/exe names the program. Executable memory the program makes itself is
 reported, or refused in deny mode.
 
 Every process is the binCFI loader running a program (`cfi_runtime`), mostly in deny mode,
@@ -16,6 +17,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 from pathlib import Path
@@ -39,6 +41,8 @@ PARENT = r"""
 
 extern char **environ;
 
+/* Executable memory made and unmapped (GTT updates), not run: its `ret` would return
+   natively into the program's original code, which is not executable in the copy. */
 static void *jit_loop(void *arg) {
     long sum = 0;
     for (int i = 0; i < 300; i++) {
@@ -46,7 +50,7 @@ static void *jit_loop(void *arg) {
         void *p = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         memcpy(p, code, sizeof code);
         if (mprotect(p, 4096, PROT_READ | PROT_EXEC)) return (void *)-1L;
-        sum += ((int (*)(void))p)();
+        sum += ((volatile unsigned char *)p)[1];
         munmap(p, 4096);
     }
     return (void *)sum;
@@ -172,6 +176,7 @@ class Programs:
         self.child = d / "child"
         self.static = d / "static_child"
         self.static_cached = d / "static_cached"
+        self.stranger = d / "stranger"  # dynamic, never put in the store
 
 
 @pytest.fixture(scope="module")
@@ -187,6 +192,7 @@ def progs(tmp_path_factory: pytest.TempPathFactory, cfi_runtime) -> Programs:
     subprocess.run(["gcc", *FLAGS, "-static", "-o", p.static, d / "child.c"], check=True)
     # Another static build (a different build-id), put in the store.
     subprocess.run(["gcc", *FLAGS, "-static", "-DCACHED", "-o", p.static_cached, d / "child.c"], check=True)
+    subprocess.run(["gcc", *FLAGS, "-DCACHED", "-o", p.stranger, d / "child.c"], check=True)
     for prog in (p.parent, p.child, p.static_cached, Path("/bin/sh"), Path("/usr/bin/env")):
         cfi_runtime.put(prog)
     return p
@@ -247,31 +253,43 @@ def test_follow_off_and_warn(progs, cfi_runtime):
     assert r.stderr.decode().count("exec not followed (BINCFI_FOLLOW_EXEC=warn)") == 1, r.stderr
 
 
+def test_children_without_a_store_copy_run_as_they_are(progs, cfi_runtime):
+    """A child that is not ready for CFI runs as the original program, with the system loader
+    and original libraries, in every mode (under the binCFI loader it would be an original
+    among rewritten libraries, and its first call into one would fault)."""
+    for mode in ("deny", "warn"):
+        r = run(cfi_runtime, progs.parent, "spawn", str(progs.stranger), "x", mode=mode)
+        assert r.returncode == 0 and f"child unprotected: {progs.stranger} x\n" in r.stdout.decode(), r
+        assert r.stderr == f"binCFI: WARNING: exec not followed, CFI not enforced: {progs.stranger} (not in the store)\n".encode()
+    r = run(cfi_runtime, progs.parent, "spawn", str(progs.stranger), mode="quiet")
+    assert (r.returncode, r.stderr) == (0, b""), r
+    # Through /bin/sh, which is in the store: the shell runs protected, its child as it is.
+    r = run(cfi_runtime, progs.parent, "system", f"{progs.stranger} y; {progs.child} z")
+    out = r.stdout.decode()
+    assert f"child unprotected: {progs.stranger} y\n" in out and f"child protected: {progs.child} z\n" in out, r
+
+
 def test_static_children(progs, cfi_runtime):
-    """A static child runs as its store copy; without one, the mode decides: deny makes the
-    exec fail with EACCES (the parent goes on), warn runs the original."""
+    """A static child runs as its store copy; without one, as it is, in every mode."""
     r = run(cfi_runtime, progs.parent, "spawn", str(progs.static_cached))
     assert (r.returncode, r.stderr) == (0, b""), r
     assert "child protected:" in r.stdout.decode()
-    r = run(cfi_runtime, progs.parent, "spawn", str(progs.static))
-    assert r.returncode == 0 and "spawn: error 13" in r.stdout.decode(), r
-    assert b"denied: exec of a program binCFI cannot protect: " in r.stderr and b"(static, not in the store)" in r.stderr
-    r = run(cfi_runtime, progs.parent, "spawn", str(progs.static), mode="warn")
-    assert "child unprotected:" in r.stdout.decode(), r
-    assert b"WARNING: exec not followed, CFI not enforced: " in r.stderr
+    for mode in ("deny", "warn"):
+        r = run(cfi_runtime, progs.parent, "spawn", str(progs.static), mode=mode)
+        assert r.returncode == 0 and "child unprotected:" in r.stdout.decode(), r
+        assert b"WARNING: exec not followed, CFI not enforced: " in r.stderr and b"(static, not in the store)" in r.stderr
 
 
 def test_setid_children_are_not_redirected(progs, cfi_runtime, tmp_path):
-    """Running a set-id program through the loader would drop its privileges: it is not
-    redirected, and the mode decides (setuid to oneself is enough to test it)."""
+    """Running a set-id program through the loader would drop its privileges: it runs as it
+    is, in every mode (setuid to oneself is enough to test it)."""
     suid = tmp_path / "suid_child"
     shutil.copy(progs.child, suid)
     suid.chmod(0o4755)
-    r = run(cfi_runtime, progs.parent, "vfork", str(suid))
-    assert "vfork: 113" in r.stdout.decode(), r  # 100 + EACCES
-    assert b"(set-id or capabilities)" in r.stderr
-    r = run(cfi_runtime, progs.parent, "vfork", str(suid), mode="warn")
-    assert "child unprotected:" in r.stdout.decode() and "vfork: 0" in r.stdout.decode(), r
+    for mode in ("deny", "warn"):
+        r = run(cfi_runtime, progs.parent, "vfork", str(suid), mode=mode)
+        assert "child unprotected:" in r.stdout.decode() and "vfork: 0" in r.stdout.decode(), r
+        assert b"(set-id or capabilities)" in r.stderr
 
 
 def test_proc_self_exe(progs, cfi_runtime):
@@ -283,8 +301,10 @@ def test_proc_self_exe(progs, cfi_runtime):
 
 
 def test_executable_memory(progs, cfi_runtime):
+    # Warn mode reports the region; the generated code's `ret` into the program's original
+    # code then faults (JIT code is not supported).
     r = run(cfi_runtime, progs.parent, "jit", mode="warn")
-    assert (r.returncode, r.stdout) == (0, b"jit: 42\n"), r
+    assert (r.returncode, r.stdout) == (-signal.SIGSEGV, b""), r
     assert r.stderr.decode().count("executable memory outside any module") == 1
     r = run(cfi_runtime, progs.parent, "jit", mode="deny")
     assert (r.returncode, r.stdout) == (0, b"jit: error 13\n"), r

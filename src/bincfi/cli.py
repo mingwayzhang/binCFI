@@ -43,15 +43,14 @@ def cmd_rewrite(args: argparse.Namespace) -> int:
 
     try:
         image = ElfImage.from_path(args.elf)
-        # An executable gets the binCFI loader as its interpreter (it then runs as ./prog),
-        # unless asked not to.
-        interp = None if args.keep_interp else deploy.interpreter_for(image, args.loader)
+        # An executable gets the binCFI loader as its interpreter (it then runs as ./prog):
+        # a copy needs binCFI's runtime, its original code is not executable.
+        interp = deploy.interpreter_for(image, args.loader)
         manifest = _manifest(args) if args.prewarm else []
         result = rewrite(
             args.elf,
             args.output,
             keep_asm=args.keep_asm,
-            original_code=args.original_code,
             interp=interp,
             relax=set(args.relax or ()),
         )
@@ -74,7 +73,7 @@ def cmd_rewrite(args: argparse.Namespace) -> int:
     if args.prewarm:
         entries = deploy.prewarm(
             [args.elf], root, manifest=manifest, jobs=args.jobs, exclude=[args.elf],
-            loader=args.loader, original_code=args.original_code,
+            loader=args.loader,
         )
         failed = [e for e in entries if not e.ok]
         for e in failed:
@@ -85,8 +84,9 @@ def cmd_rewrite(args: argparse.Namespace) -> int:
         return 1 if failed else 0
     if interp is None:
         return 0
-    # Modules the program needs that the store does not have run uninstrumented (a warning
-    # each, or a stop in deny mode): say so now rather than at run time.
+    # Modules the program needs that the store does not have would load uninstrumented, and
+    # the copy fails at its first transfer through one (or stops in deny mode): say so now
+    # rather than at run time.
     try:
         missing = [e for e in deploy.audit(Path(args.elf), root)[1:] if e.status != "instrumented"]
     except (OSError, ValueError):
@@ -94,8 +94,8 @@ def cmd_rewrite(args: argparse.Namespace) -> int:
     if missing:
         names = ", ".join(e.name for e in missing[:6]) + (", ..." if len(missing) > 6 else "")
         print(
-            f"bincfi: note: not in the store {root}, so loaded uninstrumented: {names}"
-            f" (rewrite with --prewarm, or run `bincfi prewarm {args.elf}`)",
+            f"bincfi: note: not in the store {root}: {names}; the copy runs only among rewritten"
+            f" modules (rewrite with --prewarm, or run `bincfi prewarm {args.elf}`)",
             file=sys.stderr,
         )
     return 0
@@ -151,7 +151,7 @@ def cmd_store(args: argparse.Namespace) -> int:
         try:
             if args.action == "put":
                 hit = store.lookup(root, f) if not args.force else None
-                path = hit or store.put(root, f, loader=args.loader, original_code=args.original_code)
+                path = hit or store.put(root, f, loader=args.loader)
                 print(f"{f}: {'already in the store' if hit else 'rewritten'}: {path}")
             else:  # path
                 hit = store.lookup(root, f)
@@ -296,7 +296,6 @@ def cmd_prewarm(args: argparse.Namespace) -> int:
         force=args.force,
         progress=show,
         loader=args.loader,
-        original_code=args.original_code,
     )
     counts = {s: sum(1 for e in entries if e.status == s) for s in ("rewritten", "cached", "failed", "no build-id", "not found")}
     print(
@@ -348,16 +347,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-o", "--output", type=Path, required=True, help="path of the rewritten copy")
     p.add_argument("--keep-asm", type=Path, metavar="DIR", help="keep the generated assembly and object in DIR")
     p.add_argument(
-        "--original-code",
-        choices=("int3", "keep"),
-        default="int3",
-        help="besides the jumps at indirect targets, overwrite the original code with int3 (default) or keep it"
-        " byte for byte, data inside code included",
-    )
-    p.add_argument(
         "--loader", type=Path, default=LOADER, help=f"interpreter for a rewritten executable (default {LOADER})"
     )
-    p.add_argument("--keep-interp", action="store_true", help="keep the original interpreter (no cross-module checks)")
     p.add_argument(
         "--prewarm",
         action="store_true",
@@ -388,7 +379,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("files", nargs="+", type=Path)
     p.add_argument("--store", type=Path, help="store directory (default: $BINCFI_STORE or ~/.cache/bincfi/store)")
     p.add_argument("--force", action="store_true", help="rewrite even if the store has a copy")
-    p.add_argument("--original-code", choices=("int3", "keep"), default="int3")
     p.add_argument("--loader", type=Path, default=LOADER, help=f"interpreter for copies of executables (default {LOADER})")
     p.set_defaults(func=cmd_store)
 
@@ -429,7 +419,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("programs", nargs="+", type=Path)
     _add_manifest_options(p)
     p.add_argument("--force", action="store_true", help="rewrite modules the store already has")
-    p.add_argument("--original-code", choices=("int3", "keep"), default="int3")
     p.add_argument("--loader", type=Path, default=LOADER, help=f"interpreter for copies of executables (default {LOADER})")
     p.add_argument("--store", type=Path, help="store directory (default: $BINCFI_STORE or ~/.cache/bincfi/store)")
     p.add_argument("-q", "--quiet", action="store_true", help="list only modules that are not in the store")

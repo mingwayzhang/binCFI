@@ -158,11 +158,10 @@ VARIANTS = {
     "nopie-O2": ["-O2", "-fno-pie", "-no-pie"],
 }
 FLAGS = ["-fcf-protection=full", "-fno-stack-protector"]
-MODES = ["int3", "keep"]  # --original-code: CFI is enforced the same way in both
 
 
 @pytest.fixture(scope="module")
-def programs(tmp_path_factory: pytest.TempPathFactory) -> dict[tuple[str, str], tuple[Path, Path]]:
+def programs(tmp_path_factory: pytest.TempPathFactory, cfi_runtime) -> dict[str, tuple[Path, Path]]:
     if shutil.which("gcc") is None:
         pytest.skip("gcc not installed")
     d = tmp_path_factory.mktemp("hijack")
@@ -172,18 +171,16 @@ def programs(tmp_path_factory: pytest.TempPathFactory) -> dict[tuple[str, str], 
     for name, flags in VARIANTS.items():
         exe = d / f"hijack-{name}"
         subprocess.run(["gcc", *flags, *FLAGS, "-o", exe, src], check=True)
-        for mode in MODES:
-            copy = d / f"hijack-{name}.{mode}.cfi"
-            rewrite(exe, copy, original_code=mode)
-            out[name, mode] = (exe, copy)
+        copy = d / f"hijack-{name}.cfi"
+        rewrite(exe, copy, interp=str(cfi_runtime.short_loader))  # started by the kernel
+        out[name] = (exe, copy)
     return out
 
 
-def run(path: Path, arg: str) -> subprocess.CompletedProcess:
-    return subprocess.run([str(path), arg], capture_output=True, timeout=30, check=False)
+def run(path: Path, arg: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run([str(path), arg], capture_output=True, timeout=30, check=False, env=env)
 
 
-@pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("variant", VARIANTS)
 @pytest.mark.parametrize(
     "scenario,branch,original_says",
@@ -194,22 +191,21 @@ def run(path: Path, arg: str) -> subprocess.CompletedProcess:
         ("tail-ra", "tail call", b"second pass\n"),
     ],
 )
-def test_hijack_is_stopped(programs, variant, mode, scenario, branch, original_says):
-    exe, copy = programs[variant, mode]
+def test_hijack_is_stopped(programs, cfi_runtime, variant, scenario, branch, original_says):
+    exe, copy = programs[variant]
     before = run(exe, scenario)
     assert (before.returncode, before.stdout) == (0, original_says), before
-    after = run(copy, scenario)
+    after = run(copy, scenario, env=cfi_runtime.env())
     assert after.returncode == -signal.SIGABRT, after
     assert f"binCFI: CFI violation: {branch} at 0x".encode() in after.stderr
     assert after.stdout == b""
 
 
-@pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("variant", VARIANTS)
-def test_return_into_another_module_is_stopped(programs, cfi_runtime, variant, mode):
+def test_return_into_another_module_is_stopped(programs, cfi_runtime, variant):
     """With ld.so and libc rewritten, a return into libc's _exit (an exported function, not a
     return target) is checked against libc's RET table by the loader's dispatcher."""
-    exe, copy = programs[variant, mode]
+    exe, copy = programs[variant]
     before = run(exe, "ret-libc")
     assert (before.returncode, before.stdout) == (0, b""), before
     after = cfi_runtime.run([copy, "ret-libc"])
@@ -221,7 +217,7 @@ def test_return_into_another_module_is_stopped(programs, cfi_runtime, variant, m
 def test_whole_process_hijacks_are_stopped(programs, cfi_runtime, variant):
     """The original program run under the binCFI loader: it is swapped for its store copy when
     ld.so opens it, and every hijack ends in a violation without any other warning."""
-    exe, _ = programs[variant, "int3"]
+    exe, _ = programs[variant]
     cfi_runtime.put(exe)
     for scenario, branch in [
         ("fp", "icall"),
@@ -240,7 +236,7 @@ def test_tail_call_into_another_module(programs, cfi_runtime, variant):
     """A tail call to an exported-only function of libc, through a pointer from dlsym, is
     checked against libc's CALL table and allowed (under the paper's Figure 2, where an
     indirect jump checks the RET table, it would be a false violation)."""
-    exe, _ = programs[variant, "int3"]
+    exe, _ = programs[variant]
     cfi_runtime.put(exe)
     after = cfi_runtime.run([exe, "tail-libc"])
     assert (after.returncode, after.stdout, after.stderr) == (0, b"tail call ok\n", b""), after

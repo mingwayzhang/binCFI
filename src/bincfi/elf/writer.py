@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: BSD-2-Clause
 """Write a rewritten ELF file by appending to a copy of the original.
 
-Every original byte keeps its file offset and virtual address (only bytes the caller
-patches change), because translated code, the overlay, unwind tables and debug info all
-refer to original addresses. Tools that add a segment by shifting the file (LIEF does, for
-ET_DYN) cannot be used. Instead:
+Every original byte keeps its file offset and virtual address and its value, because
+translated code, unwind tables, debug info and the program's own data refer to original
+addresses. Tools that add a segment by shifting the file (LIEF does, for ET_DYN) cannot be
+used. Instead:
 
   - the new content goes at the end of the file, page aligned, as new PT_LOADs placed
     after the last original PT_LOAD (the loader requires them in address order): an
@@ -12,6 +12,8 @@ ET_DYN) cannot be used. Instead:
     the read-execute code segment;
   - the program header table moves to the start of that segment (the kernel and ld.so
     find it through the PT_LOAD covering e_phoff, and PT_PHDR is updated to match);
+  - the original PT_LOADs lose PF_X: the original code stays readable (data inside code,
+    unwinders reading it) but never runs; only the new segment is executable;
   - a PT_BINCFI header points at the binCFI record inside the segment;
   - the section header table is rewritten at the end of the file with extra sections, so
     objdump, readelf and gdb show the new code;
@@ -105,7 +107,6 @@ def _clear_cet(out: bytearray, phdrs: list[list[int]]) -> bool:
 
 def build(
     original: bytes,
-    patches: list[tuple[int, bytes]],
     seg: NewSegment,
     data: DataSegment | None = None,
     interp: str | None = None,
@@ -131,16 +132,6 @@ def build(
         raise ElfWriteError("data segment must be whole pages between the original image and the code segment")
 
     out = bytearray(original)
-
-    def file_offset(vaddr: int, size: int) -> int:
-        for p in loads:
-            if p[3] <= vaddr and vaddr + size <= p[3] + p[5]:
-                return p[2] + vaddr - p[3]
-        raise ElfWriteError(f"patch at {vaddr:#x} is not backed by file bytes")
-
-    for vaddr, patch in patches:
-        off = file_offset(vaddr, len(patch))
-        out[off : off + len(patch)] = patch
     _clear_cet(out, phdrs)
     if interp is not None:
         pi = next((p for p in phdrs if p[0] == PT_INTERP), None)
@@ -175,6 +166,8 @@ def build(
         if p[0] == PT_PHDR:
             size = new_phnum * PHDR.size
             p = [PT_PHDR, p[1], seg_off, seg.vaddr, seg.vaddr, size, size, 8]
+        elif p[0] == PT_LOAD:
+            p = [p[0], p[1] & ~C.PF_X, *p[2:]]
         new_phdrs.append(p)
         if i == last_load:
             new_phdrs.extend(new_loads)

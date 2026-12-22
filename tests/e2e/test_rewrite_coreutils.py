@@ -2,8 +2,10 @@
 """M2: the system's coreutils, rewritten, behave like the originals.
 
 These are Ubuntu's own -O2, CET-enabled builds, so they exercise code the corpus does not
-(gnulib, hand-tuned paths, large jump tables). Each binary is rewritten once per session.
-The build-from-source `make check` run is scripts/coreutils_check.py.
+(gnulib, hand-tuned paths, large jump tables). Each binary is rewritten once per session and
+started by the kernel, its PT_INTERP naming the binCFI loader, among rewritten libraries
+(deny mode). Children (`split --filter`, `env PROG`) run as they are: exec following is
+tests/syscalls' subject. The build-from-source `make check` run is scripts/coreutils_check.py.
 """
 
 from __future__ import annotations
@@ -30,22 +32,31 @@ def coreutils_binaries() -> list[Path]:
 BINARIES = coreutils_binaries()
 
 
-MODES = ["int3", "keep"]  # --original-code
+@pytest.fixture(scope="session")
+def rewritten(tmp_path_factory: pytest.TempPathFactory, cfi_runtime):
+    outdir = tmp_path_factory.mktemp("coreutils")
+    cache: dict[Path, Path] = {}
+
+    def get(path: Path) -> Path:
+        if path not in cache:
+            cache[path] = outdir / path.name
+            rewrite(path, cache[path], interp=str(cfi_runtime.short_loader))
+            cfi_runtime.put_dependencies(path)
+        return cache[path]
+
+    return get
 
 
 @pytest.fixture(scope="session")
-def rewritten(tmp_path_factory: pytest.TempPathFactory):
-    outdir = tmp_path_factory.mktemp("coreutils")
-    cache: dict[tuple[Path, str], Path] = {}
+def cfi_env(cfi_runtime):
+    from bincfi import deploy
 
-    def get(path: Path, mode: str) -> Path:
-        if (path, mode) not in cache:
-            (outdir / mode).mkdir(exist_ok=True)
-            cache[path, mode] = outdir / mode / path.name
-            rewrite(path, cache[path, mode], original_code=mode)
-        return cache[path, mode]
+    cfi_runtime.put_dependencies(None, deploy.default_manifest())  # NSS for id, ls -l (DEP-1)
 
-    return get
+    def env(**extra: str) -> dict[str, str]:
+        return cfi_runtime.env(BINCFI_UNINSTRUMENTED="deny", BINCFI_FOLLOW_EXEC="warn", **extra)
+
+    return env
 
 
 @pytest.fixture(scope="module")
@@ -67,12 +78,11 @@ def _id(p: Path) -> str:
 
 
 @pytest.mark.skipif(not BINARIES, reason="coreutils not installed (dpkg)")
-@pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("binary", BINARIES, ids=_id)
-def test_version_and_help(binary: Path, mode: str, rewritten) -> None:
-    copy = rewritten(binary, mode)
+def test_version_and_help(binary: Path, rewritten, cfi_env) -> None:
+    copy = rewritten(binary)
     for args in (["--version"], ["--help"]):
-        assert compare_programs([binary, *args], [copy, *args], watched_files=[binary], same_argv0=True) == []
+        assert compare_programs([binary, *args], [copy, *args], env=cfi_env(), watched_files=[binary], same_argv0=True) == []
 
 
 # Real work for the most-used tools: (program, arguments). Run in `workdir`, with a fixed
@@ -119,22 +129,21 @@ WORKLOADS = [
     ("cksum", ["blob"]),
     ("dd", ["if=blob", "of=/dev/stdout", "bs=1000", "count=3", "status=none"]),
     # main calls atexit, which tail-jumps into libc's __cxa_atexit; libc returns to a 3-byte
-    # return site right before the getopt loop's jump-table target: the overlay must fall
-    # through it (docs/cases.md OVL-2).
+    # return site right before the getopt loop's jump-table target (docs/cases.md OVL-2,
+    # before the original code became non-executable).
     ("id", ["root"]),
     ("id", ["-G", "-n", "root"]),
 ]
 
 
 @pytest.mark.skipif(not BINARIES, reason="coreutils not installed (dpkg)")
-@pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("prog,args", WORKLOADS, ids=[f"{p}-{i}" for i, (p, _) in enumerate(WORKLOADS)])
-def test_workload(prog: str, args: list[str], mode: str, rewritten, workdir: Path) -> None:
+def test_workload(prog: str, args: list[str], rewritten, cfi_env, workdir: Path) -> None:
     binary = Path("/usr/bin") / prog
     if binary not in BINARIES:
         pytest.skip(f"{binary} not in coreutils")
-    env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "TZ": "UTC"}
-    copy = rewritten(binary, mode)
+    env = cfi_env(PATH="/usr/bin:/bin", LC_ALL="C", TZ="UTC")
+    copy = rewritten(binary)
     problems = compare_programs(
         [binary, *args], [copy, *args], cwd=workdir, env=env, watched_files=[binary], same_argv0=True
     )

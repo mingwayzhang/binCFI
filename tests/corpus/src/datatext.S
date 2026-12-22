@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
 /* Hand-written assembly with constant data placed inside .text, as OpenSSL and libc do.
- * Exercises the disassembler's handling of data in code (M1) and the overlay's
- * rule of leaving such bytes untouched (M2).
+ * Exercises the disassembler's handling of data in code (M1); the rewritten copy reads
+ * the data at its original addresses (M2; unchanged bytes since header format 6).
  *
  *   long datatext_sum(long n);   returns the sum of the first n (<= 8) table entries
  *   long datatext_pick(long i);  returns table[i & 7], via a jump table stored in .text

@@ -38,13 +38,14 @@ extern char __bincfi_dispatch_ijmp[] HID;
 extern char __bincfi_sys_generic[] HID;   /* rt.s wrapper around rt_syscall */
 extern char __bincfi_rt_start[] HID;      /* ld.so's new entry point (rt.s) */
 extern char __bincfi_rt_orig_entry[] HID; /* ld.so's original entry point, absolute */
+extern char __bincfi_vdso_tramp[] HID;    /* rt.s: NVDSO trampolines, VDSO_STRIDE bytes apart */
 
 enum {
     SYS_write = 1, SYS_close = 3, SYS_fstat = 5, SYS_mmap = 9, SYS_mprotect = 10, SYS_munmap = 11,
     SYS_rt_sigprocmask = 14, SYS_pread64 = 17, SYS_getuid = 102, SYS_exit_group = 231,
     SYS_openat = 257, SYS_dup3 = 292, SYS_getpid = 39, SYS_getcwd = 79, SYS_open = 2, SYS_execve = 59,
     SYS_readlink = 89, SYS_fgetxattr = 193, SYS_readlinkat = 267, SYS_execveat = 322, SYS_pkey_mprotect = 329,
-    SYS_gettid = 186, SYS_tgkill = 234,
+    SYS_gettid = 186, SYS_tgkill = 234, SYS_rt_sigaction = 13,
 };
 enum { PROT_READ = 1, PROT_WRITE = 2, PROT_EXEC = 4 };
 enum { ESRCH = 3, EACCES = 13 };
@@ -54,10 +55,13 @@ enum { AT_PHDR = 3, AT_PHNUM = 5, AT_BASE = 7, AT_ENTRY = 9, AT_SECURE = 23, AT_
 enum { PT_LOAD = 1, PT_NOTE = 4, PT_PHDR = 6, PT_BINCFI = 0x62434649 };
 enum { PAGE = 4096 };
 
-#define FORMAT 4
+#define FORMAT 6
+#define FLAG_STATIC 4 /* header flags: a static program carrying this runtime (rewrite/ldso.py) */
+#define FLAG_FFI 8    /* header flags: libffi, closure entries in ffi[] (rewrite/libffi.py) */
+#define MAP_FFI 0x1000000 /* mmap flags bit libffi's copy sets on its requests (rewrite/libffi.py) */
 #define STATE_MAGIC 0x5254494643424eUL /* "NBCFITR" */
 
-/* The binCFI header of a rewritten module (rewrite/emit.py, format 4). */
+/* The binCFI header of a rewritten module (rewrite/emit.py, format 6). */
 struct hdr {
     char magic[8];
     u32 format, flags;
@@ -68,15 +72,16 @@ struct hdr {
     u32 r_ret, r_plt, r_icall, r_ij;
     u32 link, data_size;
     u32 r_tail, r_jtab, relaxed;
-    u8 reserved[12];
+    u32 ffi[3]; /* FLAG_FFI: libffi's closure entries (rewrite/libffi.py), 0 if unused */
     u8 bid_len;
     u8 bid[31];
 };
 _Static_assert(sizeof(struct hdr) == 128, "binCFI header size");
 
-/* K_ANON: executable memory a program mapped itself (JIT code, libffi closures): not
-   instrumented, treated like an original module. */
-enum { K_FREE, K_REWRITTEN, K_ORIGINAL, K_VDSO, K_ANON };
+/* K_ANON: executable memory a program mapped itself (JIT code): not instrumented, treated
+   like an original module. K_FFI: memory libffi mapped for its closures' trampolines,
+   without PROT_EXEC: a branch there is interpreted (ffi_target), never run. */
+enum { K_FREE, K_REWRITTEN, K_ORIGINAL, K_VDSO, K_ANON, K_FFI };
 /* CLS_IJMP: an indirect jump the analysis could not label (not a tail call, not a jump-table
    dispatch) may reach either class: CALL first, then RET (docs/design.md, "Policy"). Tail
    calls and jump-table dispatches use CLS_CALL. */
@@ -84,23 +89,28 @@ enum { CLS_RET = 0, CLS_CALL = 1, CLS_IJMP = 2 };
 enum { MODE_WARN = 0, MODE_QUIET = 1, MODE_DENY = 2 };
 enum { FOLLOW_ON = 0, FOLLOW_WARN = 1, FOLLOW_OFF = 2 }; /* BINCFI_FOLLOW_EXEC */
 
-/* A GTT entry: absolute [lo, hi), load bias, and the MTTs (module-relative). */
+/* A GTT entry: absolute [lo, hi), load bias, the MTTs and the binCFI header (module-relative). */
 struct mod {
     u64 lo, hi, base;
-    u32 kind, mtt_ret, ret_log2, mtt_call, call_log2, pad;
+    u32 kind, mtt_ret, ret_log2, mtt_call, call_log2, hdr;
 };
 
 #define MAXMODS 512
 #define MAXLOADS 12
 #define MAXFDS 32
 #define MAXPATH 256
+/* The vDSO's functions that rewritten code may call: each through its trampoline in rt.s,
+   which calls the function and translates the return address (rt_vdso_return), so the vDSO
+   never returns into original code. */
+#define NVDSO 16
+#define VDSO_STRIDE 16
 
 struct load { u64 off, vaddr, filesz, memsz; };
 
 /* A file ld.so opened that is an x86-64 ELF module, until ld.so closes it. */
 struct fdent {
     i32 fd, kind, registered, nload;
-    u64 base;
+    u64 base, hdr_vaddr;
     struct load load[MAXLOADS];
     struct hdr hdr; /* K_REWRITTEN */
     char path[MAXPATH];
@@ -110,6 +120,8 @@ struct state {
     u64 magic;
     u32 seq; /* odd while the table is being changed */
     i32 nmods;
+    u64 vdso_fn[NVDSO]; /* at offset 16: rt.s reads it (__bincfi_rt_state+16) */
+    i32 nvdso, pad0;
     i32 mode, secure, nwarned, pad;
     struct mod mods[MAXMODS]; /* sorted by lo, disjoint */
     struct fdent fds[MAXFDS];
@@ -119,12 +131,14 @@ struct state {
     char loader[256]; /* this loader's path, for exec following; empty: not followed */
     char main[256];   /* the program's path when ld.so was run as the program (/proc/self/exe) */
     i32 follow, main_pending, anon_warned, nanon;
+    u64 sig_orig[65], sig_xlat[65]; /* per signal: the handler the program gave, its translation */
 };
 /* struct state is read-only except during an update; the last page of the area stays
    writable and holds the lock that serialises updates (ld.so's own hooks run under its load
    lock, but since M5 any thread's mmap, mprotect and munmap can update the GTT). */
 #define STATE_RO (STATE_SIZE - PAGE)
 _Static_assert(sizeof(struct state) <= STATE_RO, "struct state does not fit in STATE_SIZE");
+_Static_assert(__builtin_offsetof(struct state, vdso_fn) == 16, "rt.s reads vdso_fn at offset 16");
 
 static inline struct state *ST(void) { return (struct state *)__bincfi_rt_state; }
 
@@ -216,6 +230,35 @@ static void say(const char *a, const char *b, const char *c) {
     if (fd < 0) fd = 2;
     sc3(SYS_write, fd, buf, n);
     if (fd != 2) sc1(SYS_close, fd);
+}
+
+/* A CFI violation the runtime finds itself: reported like lookup.s's (on stderr,
+   "binCFI: CFI violation: <kind> <where> to <target>"), then SIGABRT, as abort(3) does. */
+static u64 cat_hex(char *buf, u64 n, u64 cap, u64 v) {
+    static const char digits[] = "0123456789abcdef";
+    char t[19];
+    i32 k = sizeof t;
+    t[--k] = 0;
+    do t[--k] = digits[v & 15]; while (v >>= 4);
+    t[--k] = 'x';
+    t[--k] = '0';
+    return cat(buf, n, cap, t + k);
+}
+
+__attribute__((noreturn)) static void violation(const char *kind, const char *where, u64 target) {
+    char buf[200];
+    u64 n = cat(buf, 0, sizeof buf, "binCFI: CFI violation: ");
+    n = cat(buf, n, sizeof buf, kind);
+    n = cat(buf, n, sizeof buf, where);
+    n = cat(buf, n, sizeof buf, " to ");
+    n = cat_hex(buf, n, sizeof buf, target);
+    n = cat(buf, n, sizeof buf, "\n");
+    sc3(SYS_write, 2, buf, n);
+    u64 dfl[4] = {0, 0, 0, 0}, abrt = 1UL << 5;
+    sc4(SYS_rt_sigaction, 6, dfl, 0, 8);
+    sc4(SYS_rt_sigprocmask, 1 /* SIG_UNBLOCK */, &abrt, 0, 8);
+    sc3(SYS_tgkill, sc0(SYS_getpid), sc0(SYS_gettid), 6);
+    for (;;) sc1(SYS_exit_group, 134);
 }
 
 /* -- updating the state: signals blocked, pages writable, sequence count odd -------------- */
@@ -340,7 +383,7 @@ static int find_mod(struct state *s, u64 a, struct mod *out) {
     }
 }
 
-static void mod_from_hdr(struct mod *m, u64 base, u64 lo, const struct hdr *h) {
+static void mod_from_hdr(struct mod *m, u64 base, u64 lo, const struct hdr *h, u64 hdr_vaddr) {
     m->lo = lo;
     m->hi = base + h->span;
     m->base = base;
@@ -349,7 +392,7 @@ static void mod_from_hdr(struct mod *m, u64 base, u64 lo, const struct hdr *h) {
     m->ret_log2 = h->ret_log2;
     m->mtt_call = h->mtt_call;
     m->call_log2 = h->call_log2;
-    m->pad = 0;
+    m->hdr = (u32)hdr_vaddr;
 }
 
 /* Write the dispatcher addresses into a rewritten module's link page, then seal it. */
@@ -376,15 +419,69 @@ static u64 mtt_lookup(const struct mod *m, u64 target, u32 off, u32 log2) {
     }
 }
 
-/* The cross-module lookup: translated target, or 0 for a violation. */
-HID u64 rt_dispatch(u64 target, i64 cls) {
+/* The trampoline for one of the vDSO's functions, or 0 (not a function entry, or excluded:
+   find_vdso_fns). Nothing in the vDSO is a return target: its functions call nothing. */
+static u64 vdso_tramp(const struct state *s, u64 target) {
+    for (i32 i = 0; i < s->nvdso; i++)
+        if (s->vdso_fn[i] == target) return (u64)__bincfi_vdso_tramp + (u64)i * VDSO_STRIDE;
+    return 0;
+}
+
+/* A call or jump into libffi's memory (K_FFI, [lo, hi)): never run. If `target` holds a
+   closure's trampoline, `[endbr64;] lea -N(%rip),%r10; jmp *M(%rip); nop`, followed by the
+   address of one of the closure entries listed in a rewritten libffi's header, the result
+   is that entry's translation, with %r10 = target (what the lea computes), as running the
+   trampoline would. Anything else is a violation (0). */
+static const u8 FFI_TRAMP_ENDBR[24] = {0xf3, 0x0f, 0x1e, 0xfa, 0x4c, 0x8d, 0x15, 0xf5, 0xff, 0xff, 0xff, 0xff,
+                                       0x25, 0x07, 0x00, 0x00, 0x00, 0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00};
+static const u8 FFI_TRAMP[16] = {0x4c, 0x8d, 0x15, 0xf9, 0xff, 0xff, 0xff, 0xff,
+                                 0x25, 0x03, 0x00, 0x00, 0x00, 0x0f, 0x1f, 0x00};
+
+static int same_bytes(const u8 *a, const u8 *b, u64 n) {
+    while (n--)
+        if (*a++ != *b++) return 0;
+    return 1;
+}
+
+static u64 ffi_target(struct state *s, u64 target, u64 hi, u64 *r10) {
+    const u8 *t = (const u8 *)target;
+    u64 at;
+    if (target + 32 <= hi && same_bytes(t, FFI_TRAMP_ENDBR, 24)) at = 24;
+    else if (target + 24 <= hi && same_bytes(t, FFI_TRAMP, 16)) at = 16;
+    else return 0;
+    u64 entry = rd64(t + at);
+    struct mod m;
+    if (!find_mod(s, entry, &m) || m.kind != K_REWRITTEN || !m.hdr) return 0;
+    const struct hdr *h = (const struct hdr *)(m.base + m.hdr);
+    if (!(h->flags & FLAG_FFI)) return 0;
+    u32 off = (u32)(entry - m.base);
+    if (!off || (off != h->ffi[0] && off != h->ffi[1] && off != h->ffi[2])) return 0;
+    u64 r = mtt_lookup(&m, entry, m.mtt_call, m.call_log2);
+    if (r) *r10 = target;
+    return r;
+}
+
+/* The cross-module lookup: translated target, or 0 for a violation. `r10` points at the
+   caller's saved %r10, which a libffi closure gets (ffi_target). */
+HID u64 rt_dispatch(u64 target, i64 cls, u64 *r10) {
     struct mod m;
     if (!find_mod(ST(), target, &m)) return 0; /* not in any module: heap, stack, unmapped */
     if (m.kind == K_ORIGINAL || m.kind == K_ANON) return target; /* not instrumented; reported when mapped */
-    if (m.kind == K_VDSO) return cls != CLS_RET ? target : 0;
+    if (m.kind == K_VDSO) return cls != CLS_RET ? vdso_tramp(ST(), target) : 0;
+    if (m.kind == K_FFI) return cls != CLS_RET ? ffi_target(ST(), target, m.hi, r10) : 0;
     u64 r = 0;
     if (cls != CLS_RET) r = mtt_lookup(&m, target, m.mtt_call, m.call_log2);
     if (!r && cls != CLS_CALL) r = mtt_lookup(&m, target, m.mtt_ret, m.ret_log2);
+    return r;
+}
+
+/* A vDSO trampoline's return (rt.s): the vDSO function returned to the trampoline, whose
+   caller's return address R is an original address. Its translation, which the trampoline
+   returns to, or a violation. */
+HID u64 rt_vdso_return(u64 ra) {
+    u64 unused;
+    u64 r = rt_dispatch(ra, CLS_RET, &unused);
+    if (!r) violation("ret", " from the vDSO", ra);
     return r;
 }
 
@@ -417,8 +514,10 @@ static int read_elf(i64 fd, struct fdent *e, u8 *bid, i32 *bidlen) {
             l->memsz = memsz;
         } else if (pt == PT_BINCFI && filesz >= sizeof(struct hdr)) {
             if (pread(fd, &e->hdr, sizeof e->hdr, off) == sizeof e->hdr && prefix(e->hdr.magic, "BINCFI") &&
-                e->hdr.format == FORMAT)
+                e->hdr.format == FORMAT) {
                 e->kind = K_REWRITTEN;
+                e->hdr_vaddr = vaddr;
+            }
         } else if (pt == PT_NOTE && filesz <= 2048 && !*bidlen) {
             u8 notes[2048];
             if (pread(fd, notes, filesz, off) != (i64)filesz) continue;
@@ -459,7 +558,7 @@ static i64 store_open(struct state *s, const u8 *bid, i32 bidlen, char *path, st
     }
     name[k] = 0;
     u64 n = cat(path, 0, 640, s->store);
-    n = cat(path, n, 640, "/f4/");
+    n = cat(path, n, 640, "/f6/");
     cat(path, n, 640, name);
     i64 sfd = sc4(SYS_openat, AT_FDCWD, path, O_CLOEXEC, 0);
     if (sfd < 0) return 0;
@@ -505,6 +604,7 @@ static int swap_in(struct state *s, i64 fd, i64 flags, const u8 *bid, i32 bidlen
     e->nload = se.nload;
     memcpy(e->load, se.load, sizeof se.load);
     e->hdr = se.hdr;
+    e->hdr_vaddr = se.hdr_vaddr;
     return 1;
 }
 
@@ -599,13 +699,13 @@ HID i64 rt_mmap(i64 addr, i64 len, i64 prot, i64 flags, i64 fd, i64 off) {
         }
         struct mod m;
         if (e->kind == K_REWRITTEN) {
-            mod_from_hdr(&m, base, base + (lo & ~(u64)(PAGE - 1)), &e->hdr);
+            mod_from_hdr(&m, base, base + (lo & ~(u64)(PAGE - 1)), &e->hdr, e->hdr_vaddr);
         } else {
             m.lo = base + (lo & ~(u64)(PAGE - 1));
             m.hi = base + hi;
             m.base = base;
             m.kind = K_ORIGINAL;
-            m.mtt_ret = m.ret_log2 = m.mtt_call = m.call_log2 = m.pad = 0;
+            m.mtt_ret = m.ret_log2 = m.mtt_call = m.call_log2 = m.hdr = 0;
         }
         add_mod(s, &m);
         e->registered = 1;
@@ -677,7 +777,7 @@ static i64 readlink_main(const struct state *s, char *buf, i64 size) {
 }
 
 /* What an exec target is (exec_class). */
-enum { X_PASS, X_LOADER, X_LDSO, X_STATIC, X_MISS, X_SETID, X_NOTELF };
+enum { X_PASS, X_LOADER, X_LDSO, X_STATIC, X_MISS, X_NOCOPY, X_SETID, X_NOTELF };
 
 static int system_interp(const char *p) {
     return streq(p, "/lib64/ld-linux-x86-64.so.2") || streq(p, "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2") ||
@@ -685,7 +785,9 @@ static int system_interp(const char *p) {
 }
 
 /* Classify the file open as fd for exec following. X_LOADER: a dynamically linked program
-   that uses the system ld.so (original or rewritten), to be run by this loader; X_LDSO: the
+   that uses the system ld.so and has a store copy (or is rewritten), to be run by this
+   loader; X_NOCOPY: one without a store copy, which runs as it is (under this loader it would
+   be an original among rewritten libraries: its first call into one faults); X_LDSO: the
    system ld.so itself (the build this loader was made from); X_STATIC: a static program whose
    store copy is in copy (640 bytes); X_MISS: a static program without one; X_SETID: set-id or
    with file capabilities (running it through the loader would drop its privileges); X_PASS:
@@ -732,10 +834,17 @@ static int exec_class(struct state *s, i64 fd, char *copy) {
             }
         }
     }
-    if (interp) return system_interp(ibuf) ? X_LOADER : X_PASS;
+    if (interp) {
+        if (!system_interp(ibuf)) return X_PASS;
+        if (rewritten) return X_LOADER;
+        struct fdent de;
+        i64 dfd = store_open(s, bid, bidlen, copy, &de);
+        if (dfd > 0) sc1(SYS_close, dfd);
+        return dfd > 0 ? X_LOADER : X_NOCOPY;
+    }
     if (rewritten) return X_PASS;
     const struct hdr *h = (const struct hdr *)__bincfi_header;
-    if (bidlen && bidlen == h->bid_len) {
+    if (!(h->flags & FLAG_STATIC) && bidlen && bidlen == h->bid_len) {
         int same = 1;
         for (i32 i = 0; i < bidlen; i++) same &= bid[i] == h->bid[i];
         if (same) return X_LDSO;
@@ -749,20 +858,18 @@ static int exec_class(struct state *s, i64 fd, char *copy) {
     return X_MISS;
 }
 
-/* A child binCFI cannot protect: by the mode, run it as it is (0) or refuse (-EACCES). */
-static i64 unprotected_child(const struct state *s, const char *path, const char *why) {
-    if (s->mode == MODE_DENY) {
-        say("denied: exec of a program binCFI cannot protect: ", path, why);
-        return -EACCES;
-    }
+/* A child binCFI cannot protect runs as it is, in every mode: exec following is best effort,
+   CFI protects the process itself, and the program may run anything (user decision,
+   2026-12-21). Reported unless quiet. */
+static void unprotected_child(const struct state *s, const char *path, const char *why) {
     if (s->mode != MODE_QUIET) say("WARNING: exec not followed, CFI not enforced: ", path, why);
-    return 0;
 }
 
-/* execve(path, argv, envp), followed: the child runs protected (docs/design.md, M5). Runs in
-   vfork and posix_spawn children, which share the parent's memory: no state is written, and
-   the new argument vector is on the stack (glibc gives a spawn child argc pointers of stack
-   and a 32 KiB margin). If the redirected exec fails, the original one is made. */
+/* execve(path, argv, envp), followed: a child that is ready for CFI (a store copy) runs
+   protected (docs/design.md, M5); any other runs as it is. Runs in vfork and posix_spawn
+   children, which share the parent's memory: no state is written, and the new argument
+   vector is on the stack (glibc gives a spawn child argc pointers of stack and a 32 KiB
+   margin). If the redirected exec fails, the original one is made. */
 static i64 exec_follow(struct state *s, const char *path, char *const *argv, char *const *envp) {
     if (is_self_exe(s, path)) path = s->main;
     if (s->follow == FOLLOW_OFF || !path) return sc3(SYS_execve, path, argv, envp);
@@ -800,15 +907,20 @@ static i64 exec_follow(struct state *s, const char *path, char *const *argv, cha
     sc1(SYS_close, fd);
     const char *what = interp ? interp : path;
     if (cls == X_NOTELF || cls == X_PASS) return sc3(SYS_execve, path, argv, envp);
-    if (cls == X_SETID || cls == X_MISS) {
-        i64 r = unprotected_child(s, what, cls == X_SETID ? " (set-id or capabilities)" : " (static, not in the store)");
-        return r ? r : sc3(SYS_execve, path, argv, envp);
+    /* No loader path (a static program's runtime): dynamically linked children are not
+       followed. */
+    if (!s->loader[0] && (cls == X_LOADER || cls == X_NOCOPY || cls == X_LDSO)) return sc3(SYS_execve, path, argv, envp);
+    if (cls == X_SETID || cls == X_MISS || cls == X_NOCOPY) {
+        unprotected_child(s, what,
+                          cls == X_SETID  ? " (set-id or capabilities)"
+                          : cls == X_MISS ? " (static, not in the store)"
+                                          : " (not in the store)");
+        return sc3(SYS_execve, path, argv, envp);
     }
     if (s->follow == FOLLOW_WARN) {
         if (s->mode != MODE_QUIET) say("WARNING: exec not followed (BINCFI_FOLLOW_EXEC=warn), CFI not enforced: ", what, "");
         return sc3(SYS_execve, path, argv, envp);
     }
-    if (!s->loader[0] && cls != X_STATIC) return sc3(SYS_execve, path, argv, envp);
     i64 argc = 0;
     if (argv)
         while (argv[argc]) argc++;
@@ -851,10 +963,13 @@ static i64 exec_follow(struct state *s, const char *path, char *const *argv, cha
     return sc3(SYS_execve, path, argv, envp);
 }
 
-/* Whether [lo, hi) overlaps a module's own pages (not K_ANON): under the update lock, or ... */
+static int is_anon(u32 kind) { return kind == K_ANON || kind == K_FFI; }
+
+/* Whether [lo, hi) overlaps a module's own pages (not K_ANON or K_FFI): under the update
+   lock, or ... */
 static int overlaps_locked(const struct state *s, u64 lo, u64 hi) {
     for (i32 i = 0; i < s->nmods; i++)
-        if (s->mods[i].kind != K_ANON && s->mods[i].lo < hi && lo < s->mods[i].hi) return 1;
+        if (!is_anon(s->mods[i].kind) && s->mods[i].lo < hi && lo < s->mods[i].hi) return 1;
     return 0;
 }
 
@@ -887,9 +1002,9 @@ static void add_exec_memory(struct state *s, u64 lo, u64 hi) {
     end_update(&u);
 }
 
-/* munmap, with the K_ANON entries in the range removed under the same lock: another thread's
-   mmap can return the range as soon as it is unmapped, and its registration must come after
-   the removal, not before. */
+/* munmap, with the K_ANON and K_FFI entries in the range removed under the same lock: another
+   thread's mmap can return the range as soon as it is unmapped, and its registration must
+   come after the removal, not before. */
 static i64 unmap(struct state *s, u64 lo, u64 len) {
     if (!__atomic_load_n(&s->nanon, __ATOMIC_RELAXED)) return sc2(SYS_munmap, lo, len);
     struct upd u;
@@ -899,7 +1014,7 @@ static i64 unmap(struct state *s, u64 lo, u64 len) {
         u64 hi = lo + len;
         i32 k = 0;
         for (i32 i = 0; i < s->nmods; i++)
-            if (!(s->mods[i].kind == K_ANON && s->mods[i].lo < hi && lo < s->mods[i].hi)) s->mods[k++] = s->mods[i];
+            if (!(is_anon(s->mods[i].kind) && s->mods[i].lo < hi && lo < s->mods[i].hi)) s->mods[k++] = s->mods[i];
         s->nanon -= s->nmods - k;
         s->nmods = k;
     }
@@ -925,17 +1040,85 @@ static i64 exec_memory(struct state *s, i64 nr, i64 a1, i64 a2, i64 a3, i64 a4, 
     return r;
 }
 
+/* rt_sigaction: the kernel enters a handler at the address it is given, so it gets the
+   handler's translation (a CALL-class target, else a violation), and the program gets back
+   the address it gave (oldact). The restorer stays original: the kernel pushes it as the
+   handler's return address, which the handler's rewritten `ret` translates (it is CK, in the
+   RET class). The table is written only for a handler that is an address, so vfork and
+   posix_spawn children resetting handlers to SIG_DFL write nothing. A handler with bit 63
+   set is no user address (SIG_ERR, -1, which vim installs for SIGTSTP; docs/cases.md LDR-6):
+   the kernel accepts it, and a delivery faults as in the original. It is passed through. */
+static i64 sigaction_hook(struct state *s, i64 sig, const u64 *act, u64 *oldact, i64 size) {
+    u64 k[4];
+    const u64 *a = act;
+    u64 orig = 0, xlat = 0;
+    if (act && act[0] > 1 /* not SIG_DFL or SIG_IGN */ && !(act[0] >> 63)) {
+        orig = act[0];
+        u64 r10 = 0;
+        xlat = rt_dispatch(orig, CLS_CALL, &r10);
+        if (!xlat || r10) violation("signal handler", "", orig); /* r10: a libffi closure, which needs it */
+        memcpy(k, act, sizeof k);
+        k[0] = xlat;
+        a = k;
+    }
+    int tracked = sig > 0 && sig <= 64;
+    struct upd u;
+    if (xlat) begin_update(&u);
+    i64 r = sc4(SYS_rt_sigaction, sig, a, oldact, size);
+    if (r == 0 && tracked && oldact && oldact[0] > 1 && oldact[0] == s->sig_xlat[sig]) oldact[0] = s->sig_orig[sig];
+    if (xlat) {
+        if (r == 0 && tracked) {
+            s->sig_orig[sig] = orig;
+            s->sig_xlat[sig] = xlat;
+        }
+        end_update(&u);
+    }
+    return r;
+}
+
+/* rt_sigreturn (rt.s, before the system call, which it makes at the site's stack pointer):
+   the kernel resumes at the frame's RIP. A handler may have set it to an original address
+   (a function, a label): resume at its translation. A translated RIP (the interrupted code)
+   is no key of the tables and stays. */
+HID void rt_sigreturn_fix(u64 *uc) {
+    u64 *rip = uc + 21; /* uc_mcontext (offset 40), gregs[REG_RIP = 16] */
+    struct mod m;
+    if (!find_mod(ST(), *rip, &m) || m.kind != K_REWRITTEN) return;
+    u64 r = mtt_lookup(&m, *rip, m.mtt_call, m.call_log2);
+    if (!r) r = mtt_lookup(&m, *rip, m.mtt_ret, m.ret_log2);
+    if (r) *rip = r;
+}
+
+/* libffi's request for its closures' memory (MAP_FFI and PROT_EXEC): mapped without
+   PROT_EXEC and registered as K_FFI, in every mode. The trampolines libffi writes there are
+   interpreted (ffi_target), never run. Mapped under the update lock, like unmap. */
+static i64 ffi_memory(struct state *s, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5, i64 a6) {
+    struct upd u;
+    begin_update(&u);
+    i64 r = sc6(SYS_mmap, a1, a2, a3 & ~PROT_EXEC, a4, a5, a6);
+    if ((u64)r <= (u64)-4096) {
+        u64 lo = (u64)r, hi = lo + (((u64)a2 + PAGE - 1) & ~(u64)(PAGE - 1));
+        if (!overlaps_locked(s, lo, hi)) {
+            struct mod m = {lo, hi, lo, K_FFI, 0, 0, 0, 0, 0};
+            add_mod(s, &m);
+            s->nanon++;
+        }
+    }
+    end_update(&u);
+    return r;
+}
+
 HID i64 rt_syscall(i64 nr, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5, i64 a6) {
     struct state *s = ST();
     switch (nr) {
+    case SYS_rt_sigaction:
+        return sigaction_hook(s, a1, (const u64 *)a2, (u64 *)a3, a4);
     case SYS_execve:
         return exec_follow(s, (const char *)a1, (char *const *)a2, (char *const *)a3);
     case SYS_execveat:
         if (a1 == AT_FDCWD && a5 == 0) return exec_follow(s, (const char *)a2, (char *const *)a3, (char *const *)a4);
-        if (s->follow == FOLLOW_ON) {
-            i64 r = unprotected_child(s, a2 && *(const char *)a2 ? (const char *)a2 : "(a file descriptor)", " (execveat)");
-            if (r) return r;
-        }
+        if (s->follow == FOLLOW_ON)
+            unprotected_child(s, a2 && *(const char *)a2 ? (const char *)a2 : "(a file descriptor)", " (execveat)");
         break;
     case SYS_readlink:
         if (is_self_exe(s, (const char *)a1)) return readlink_main(s, (char *)a2, a3);
@@ -950,6 +1133,12 @@ HID i64 rt_syscall(i64 nr, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5, i64 a6) {
         if (is_self_exe(s, (const char *)a2)) return sc4(SYS_openat, AT_FDCWD, s->main, a3, a4);
         break;
     case SYS_mmap:
+        if (a4 & MAP_FFI) { /* from libffi's copy (rewrite/libffi.py); never passed on */
+            a4 &= ~(i64)MAP_FFI;
+            if (a3 & PROT_EXEC) return ffi_memory(s, a1, a2, a3, a4, a5, a6);
+        }
+        if (a3 & PROT_EXEC) return exec_memory(s, nr, a1, a2, a3, a4, a5, a6);
+        break;
     case SYS_mprotect:
     case SYS_pkey_mprotect:
         if (a3 & PROT_EXEC) return exec_memory(s, nr, a1, a2, a3, a4, a5, a6);
@@ -989,7 +1178,7 @@ static void register_mapped(struct state *s, u64 base, const u8 *ph, u64 phnum, 
     if (hi == 0) return;
     struct mod m;
     if (kind == K_ORIGINAL && h) {
-        mod_from_hdr(&m, base, base + (lo & ~(u64)(PAGE - 1)), h);
+        mod_from_hdr(&m, base, base + (lo & ~(u64)(PAGE - 1)), h, (u64)h - base);
         add_mod(s, &m);
         fill_link(base + h->link);
         return;
@@ -998,8 +1187,69 @@ static void register_mapped(struct state *s, u64 base, const u8 *ph, u64 phnum, 
     m.hi = base + hi;
     m.base = base;
     m.kind = kind;
-    m.mtt_ret = m.ret_log2 = m.mtt_call = m.call_log2 = m.pad = 0;
+    m.mtt_ret = m.ret_log2 = m.mtt_call = m.call_log2 = m.hdr = 0;
     add_mod(s, &m);
+}
+
+static int contains(const char *s, const char *w) {
+    for (; *s; s++)
+        if (prefix(s, w)) return 1;
+    return 0;
+}
+
+/* Number of symbols in a DT_GNU_HASH table: one past the last chain's end. */
+static u32 gnu_hash_count(const u32 *h) {
+    u32 nbuckets = h[0], symoffset = h[1], bloom = h[2];
+    const u32 *buckets = h + 4 + 2 * bloom, *chain = buckets + nbuckets;
+    u32 last = 0;
+    for (u32 b = 0; b < nbuckets; b++)
+        if (buckets[b] > last) last = buckets[b];
+    if (last < symoffset) return symoffset;
+    while (!(chain[last - symoffset] & 1)) last++;
+    return last + 1;
+}
+
+/* The vDSO's function entries, from its dynamic symbol table (aliases such as `time` and
+   `__vdso_time` share an entry). `__vdso_sgx_enter_enclave` is left out: it takes arguments
+   on the stack, which the trampoline's frame would move. */
+static void find_vdso_fns(struct state *s, u64 base) {
+    const u8 *eh = (const u8 *)base, *ph = (const u8 *)(base + rd64(eh + 32));
+    u64 bias = 0, dyn = 0;
+    int have_bias = 0;
+    for (u32 i = 0; i < rd16(eh + 56); i++) {
+        const u8 *p = ph + i * 56;
+        if (rd32(p) == PT_LOAD && !have_bias) {
+            bias = base + rd64(p + 8) - rd64(p + 16); /* file offset 0 is at base */
+            have_bias = 1;
+        } else if (rd32(p) == 2 /* PT_DYNAMIC */) {
+            dyn = rd64(p + 16);
+        }
+    }
+    if (!have_bias || !dyn) return;
+    u64 symtab = 0, strtab = 0, hash = 0, gnuhash = 0;
+    for (const u64 *d = (const u64 *)(bias + dyn); d[0]; d += 2) {
+        if (d[0] == 6) symtab = bias + d[1];
+        else if (d[0] == 5) strtab = bias + d[1];
+        else if (d[0] == 4) hash = bias + d[1];
+        else if (d[0] == 0x6ffffef5) gnuhash = bias + d[1];
+    }
+    if (!symtab || !strtab) return;
+    u32 nsym = hash ? ((const u32 *)hash)[1] : gnuhash ? gnu_hash_count((const u32 *)gnuhash) : 0;
+    for (u32 i = 1; i < nsym; i++) {
+        const u8 *sym = (const u8 *)(symtab + (u64)i * 24);
+        u64 value = rd64(sym + 8);
+        if ((sym[4] & 15) != 2 /* STT_FUNC */ || !rd16(sym + 6) || !value) continue;
+        if (contains((const char *)(strtab + rd32(sym)), "sgx")) continue;
+        u64 a = bias + value;
+        int dup = 0;
+        for (i32 k = 0; k < s->nvdso; k++) dup |= s->vdso_fn[k] == a;
+        if (dup) continue;
+        if (s->nvdso == NVDSO) {
+            say("WARNING: the vDSO has more functions than binCFI's trampolines; calls to the rest are violations", "", "");
+            return;
+        }
+        s->vdso_fn[s->nvdso++] = a;
+    }
 }
 
 /* The loader is a rewrite of one build of ld.so, and ld.so and libc come from the same glibc
@@ -1054,6 +1304,9 @@ HID void rt_init(u64 *sp) {
     s->main[0] = 0;
     s->follow = FOLLOW_ON;
     s->main_pending = s->anon_warned = s->nanon = 0;
+    s->nvdso = 0;
+    memset(s->sig_orig, 0, sizeof s->sig_orig);
+    memset(s->sig_xlat, 0, sizeof s->sig_xlat);
     if (!secure) {
         const char *f = getenv_(envp, "BINCFI_FOLLOW_EXEC");
         if (f && prefix(f, "warn")) s->follow = FOLLOW_WARN;
@@ -1082,53 +1335,66 @@ HID void rt_init(u64 *sp) {
         }
     }
 
-    /* ld.so itself. */
     u64 self = (u64)__bincfi_base;
     const struct hdr *h = (const struct hdr *)__bincfi_header;
     struct mod m;
-    mod_from_hdr(&m, self, self, h);
-    add_mod(s, &m);
-    fill_link(self + h->link);
+    if (h->flags & FLAG_STATIC) {
+        /* A static program carrying the runtime (docs/cases.md LDR-7): the only module, with
+           the vDSO. Not followed into dynamically linked children: no loader path. */
+        if (phdr && phnum) {
+            register_mapped(s, self, (const u8 *)phdr, phnum, K_ORIGINAL);
+        } else {
+            mod_from_hdr(&m, self, self, h, (u64)h - self);
+            add_mod(s, &m);
+            fill_link(self + h->link);
+        }
+    } else {
+        /* ld.so itself. */
+        mod_from_hdr(&m, self, self, h, (u64)h - self);
+        add_mod(s, &m);
+        fill_link(self + h->link);
 
-    check_current(s, h, secure ? 0 : getenv_(envp, "BINCFI_SYSTEM_LOADER"));
+        check_current(s, h, secure ? 0 : getenv_(envp, "BINCFI_SYSTEM_LOADER"));
 
-    /* The main program, unless ld.so was run as the program (`ld.so prog`). The loader's
-       path, for exec following: the program's PT_INTERP, or the executable itself. */
-    int ldso_is_program = 1;
-    if (phdr && phnum) {
-        const u8 *ph = (const u8 *)phdr;
-        u64 mbase = ~0UL;
-        for (u64 i = 0; i < phnum; i++)
-            if (rd32(ph + i * 56) == PT_PHDR) mbase = phdr - rd64(ph + i * 56 + 16);
-        if (mbase != ~0UL && mbase != self) {
-            ldso_is_program = 0;
+        /* The main program, unless ld.so was run as the program (`ld.so prog`). The loader's
+           path, for exec following: the program's PT_INTERP, or the executable itself. */
+        int ldso_is_program = 1;
+        if (phdr && phnum) {
+            const u8 *ph = (const u8 *)phdr;
+            u64 mbase = ~0UL;
             for (u64 i = 0; i < phnum; i++)
-                if (rd32(ph + i * 56) == 3 /* PT_INTERP */)
-                    cat(s->loader, 0, sizeof s->loader, (const char *)(mbase + rd64(ph + i * 56 + 16)));
-            register_mapped(s, mbase, ph, phnum, K_ORIGINAL);
-            struct mod mm;
-            if (find_mod(s, phdr, &mm) && mm.kind == K_ORIGINAL) {
-                struct fdent fe;
-                cat(fe.path, 0, sizeof fe.path, execfn);
-                report_original(s, &fe);
+                if (rd32(ph + i * 56) == PT_PHDR) mbase = phdr - rd64(ph + i * 56 + 16);
+            if (mbase != ~0UL && mbase != self) {
+                ldso_is_program = 0;
+                for (u64 i = 0; i < phnum; i++)
+                    if (rd32(ph + i * 56) == 3 /* PT_INTERP */)
+                        cat(s->loader, 0, sizeof s->loader, (const char *)(mbase + rd64(ph + i * 56 + 16)));
+                register_mapped(s, mbase, ph, phnum, K_ORIGINAL);
+                struct mod mm;
+                if (find_mod(s, phdr, &mm) && mm.kind == K_ORIGINAL) {
+                    struct fdent fe;
+                    cat(fe.path, 0, sizeof fe.path, execfn);
+                    report_original(s, &fe);
+                }
             }
         }
-    }
 
-    if (ldso_is_program) {
-        char buf[256];
-        i64 len = sc4(SYS_readlinkat, AT_FDCWD, "/proc/self/exe", buf, sizeof buf - 1);
-        if (len > 0 && len < (i64)sizeof buf) {
-            buf[len] = 0;
-            cat(s->loader, 0, sizeof s->loader, buf);
+        if (ldso_is_program) {
+            char buf[256];
+            i64 len = sc4(SYS_readlinkat, AT_FDCWD, "/proc/self/exe", buf, sizeof buf - 1);
+            if (len > 0 && len < (i64)sizeof buf) {
+                buf[len] = 0;
+                cat(s->loader, 0, sizeof s->loader, buf);
+            }
+            s->main_pending = 1;
         }
-        s->main_pending = 1;
     }
 
     /* The vDSO. */
     if (vdso) {
         const u8 *eh = (const u8 *)vdso;
         register_mapped(s, vdso, (const u8 *)(vdso + rd64(eh + 32)), rd16(eh + 56), K_VDSO);
+        find_vdso_fns(s, vdso);
     }
     *update_lock() = 0;
     sc3(SYS_mprotect, __bincfi_rt_state, STATE_RO, PROT_READ);

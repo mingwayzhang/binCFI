@@ -312,7 +312,7 @@ def prewarm(
     not have yet (all of them with `force`), `jobs` at a time in separate processes, largest
     first. Modules with the same build-id are rewritten once. `exclude`: files to leave out
     (a program `bincfi rewrite` has just written a copy of). `rewrite_options` go to
-    `store.put` (`loader`, `original_code`)."""
+    `store.put` (`loader`)."""
     entries: list[PrewarmEntry] = []
     pending: dict[str, list[PrewarmEntry]] = {}
     skip = {os.path.realpath(p) for p in exclude}

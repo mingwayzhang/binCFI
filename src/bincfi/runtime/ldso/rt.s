@@ -24,7 +24,9 @@ __bincfi_rt_start:
 
 # Cross-module dispatchers, called from every rewritten module's lookup routines (through
 # its link page) 128 bytes below their stack pointer. %rax = target in; translated target
-# or 0 out. May clobber %rcx, %rdx and flags; everything else is preserved.
+# or 0 out. May clobber %rcx, %rdx and flags; everything else is preserved, except %r10 for
+# a libffi closure, which gets the trampoline's address (rt.c ffi_target: rt_dispatch writes
+# the saved %r10, at 16(%rbp)).
 .macro BINCFI_DISPATCH name, cls
 	.type	\name, @function
 \name:
@@ -39,6 +41,7 @@ __bincfi_rt_start:
 	and	$-16, %rsp
 	mov	%rax, %rdi
 	mov	$\cls, %esi
+	lea	16(%rbp), %rdx			# the saved %r10
 	call	rt_dispatch
 	mov	%rbp, %rsp
 	pop	%rbp
@@ -53,6 +56,35 @@ __bincfi_rt_start:
 	BINCFI_DISPATCH __bincfi_dispatch_ret, 0
 	BINCFI_DISPATCH __bincfi_dispatch_call, 1
 	BINCFI_DISPATCH __bincfi_dispatch_ijmp, 2
+
+# vDSO trampolines (rt.c vdso_tramp): a call or jump from rewritten code to the vDSO's
+# function i goes to trampoline i instead (16 bytes apart, rt.c NVDSO and VDSO_STRIDE). It
+# calls the function with the arguments untouched, then returns to the caller through the
+# translation of its return address (rt_vdso_return checks it), so the vDSO never returns
+# into original code and its return pairs with the trampoline's call. The functions take
+# their arguments in registers only; %rax and %r11 are free at a function's entry.
+	.balign	16
+__bincfi_vdso_tramp:
+	.irp	i, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+	.balign	16				# each entry is at most 11 bytes
+	mov	$\i, %r11d
+	jmp	.Lbincfi_vdso_common
+	.endr
+.Lbincfi_vdso_common:				# %rsp = 8 mod 16, as at any function's entry
+	lea	__bincfi_rt_state+16(%rip), %rax	# rt.c struct state.vdso_fn
+	sub	$8, %rsp
+	call	*(%rax,%r11,8)
+	add	$8, %rsp			# (%rsp) = the caller's original return address
+	push	%rax				# the result, and %rdx in case it is 128-bit
+	push	%rdx
+	mov	16(%rsp), %rdi
+	sub	$8, %rsp
+	call	rt_vdso_return
+	add	$8, %rsp
+	mov	%rax, 16(%rsp)
+	pop	%rdx
+	pop	%rax
+	ret
 
 # Replacements for ld.so's `syscall` instructions (openat, mmap, munmap, close), called
 # 128 bytes below the site's stack pointer. Same contract as `syscall`: arguments in %rdi,
@@ -91,6 +123,8 @@ __bincfi_rt_start:
 # number in %rax: rt_syscall(nr, a1, a2, a3, a4, a5, a6).
 	.type	__bincfi_sys_generic, @function
 __bincfi_sys_generic:
+	cmp	$15, %eax
+	je	.Lbincfi_sigreturn
 	push	%rdi
 	push	%rsi
 	push	%rdx
@@ -118,4 +152,20 @@ __bincfi_sys_generic:
 	pop	%rsi
 	pop	%rdi
 	ret
+	.balign 16
+
+# rt_sigreturn (15): the kernel reads the signal frame at %rsp, so the system call must be
+# made with the site's %rsp (128 bytes of red zone and the return address above ours). The
+# frame's RIP is translated first (rt.c rt_sigreturn_fix). rt_sigreturn restores every
+# register from the frame and does not return; if the frame is bad, the kernel sends SIGSEGV.
+.Lbincfi_sigreturn:
+	lea	136(%rsp), %rsp			# the site's %rsp: the frame's ucontext
+	mov	%rsp, %rbx
+	mov	%rsp, %rdi
+	and	$-16, %rsp
+	call	rt_sigreturn_fix
+	mov	%rbx, %rsp
+	mov	$15, %eax
+	syscall
+	ud2
 	.balign 16

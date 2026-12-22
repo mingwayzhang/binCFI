@@ -23,7 +23,7 @@ scenarios need: `perl`, `python3`, `binutils`, `gconv` (iconv: gdb, preconv). A 
 
 CI (`.github/workflows/ci.yml`) runs 15 scenarios on every push, 8 of them C++: bash,
 children, git, curl, openssl, objdump, ld, apt-cache, apt-config, troff, grotty, eqn, uconv,
-genrb, sgdisk (141 modules instead of 560). All 34 run weekly (`extended.yml`), with lldb's
+genrb, sgdisk (141 modules instead of 560). All 35 run weekly (`extended.yml`), with lldb's
 Python bindings removed first: the runner image has them, and through the `python3` manifest
 they bring libLLVM and libclang-cpp (94 MB of code), which ran the 16 GB runner out of memory. Store
 copies of executables name `/tmp/bc<uid>-<hash>/ld` as their interpreter, a symlink to the
@@ -43,6 +43,7 @@ step runs the program under test directly.
 | vim | `vim -es`: substitute, global delete, sort, copy, write |
 | git | init, add, commit, mv, log --stat, cat-file, diff, rev-list (fixed dates and identity) |
 | curl | HTTP against a local server, 404 handling |
+| lynx | `-dump` of a local page (headings, entities, nested lists, a table, a form, references) and of a page from the local server; `-source`. Over HTTP lynx runs mailcap tests through `sh` (dash), followed protected |
 | openssl | SHA-2/SHA-3 digests, AES and ChaCha20 encryption, RSA key dump and signature |
 | ssh, ssh-keygen | config resolution, algorithm lists; fingerprint, public key, SSHSIG signature |
 | pdftotext, pdfinfo | a generated PDF |
@@ -65,6 +66,6 @@ The rest of the planned suite (docs/design.md) needs programs that are not insta
 development machine; their scenarios get written once they are:
 
 ```bash
-sudo apt install lynx openssh-server tshark sqlite3      # CLI (M4/M5)
+sudo apt install openssh-server tshark sqlite3           # CLI (M4/M5)
 sudo apt install gimp mpv evince lyx gedit xvfb          # GUI (M7)
 ```

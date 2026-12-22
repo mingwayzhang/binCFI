@@ -61,7 +61,7 @@ jobs:
         # libc6-dbg must match libc6 exactly and may upgrade it: install before the loader.
         run: |
           sudo apt-get update -q -o Acquire::Retries=3
-          sudo apt-get install -y -q $APT_OPTS gcc g++ clang binutils make libc6-dev libc6-dbg
+          sudo apt-get install -y -q $APT_OPTS gcc g++ clang binutils make libc6-dev libc6-dbg libffi-dev
           dpkg-query -W -f='${Package} ${Version}\n' libc6 libc6-dbg coreutils binutils gcc clang
           uname -r
           grep -m1 'model name' /proc/cpuinfo
@@ -117,7 +117,7 @@ jobs:
 
   apps:
     # A subset of the app suite (tests/apps), 8 of its 15 scenarios C++: 141 modules to rewrite
-    # instead of 560. All 34 scenarios run weekly (extended.yml).
+    # instead of 560. All 35 scenarios run weekly (extended.yml).
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:

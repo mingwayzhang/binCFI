@@ -145,7 +145,7 @@ def _points_to_data(dis: Disassembly, insn: Insn, reg: str | None) -> bool:
     is redefined: a pointer to data inside code (a table after a `ret`), not a code pointer.
     Any other use (stored, copied, passed to a call, branched through) counts as a code
     pointer, which is the safe side for CFI. Data pointers must not become targets or roots
-    of reachability, or the overlay would overwrite data the program reads."""
+    of reachability: their bytes would be decoded as code and given translations."""
     if reg is None:
         return False
     deref = False

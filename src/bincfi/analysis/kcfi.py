@@ -10,9 +10,9 @@ of a `mov $hash,%eax` that ends at the function entry), and checks it at each in
     ud2
  1: call *%reg                 ; or jmp *%reg for a tail call
 
-The read goes through a register, so the rewriter cannot tell that those bytes are data: the
-overlay may overwrite them (an island, or int3 when a return address makes the preamble
-reachable), and the rewritten copy then fails its own type checks. binCFI does not support
+The read goes through a register, so the rewriter cannot tell that those bytes are data; the
+data-pointer rule (analysis/targets.py) also reads the load as a data use. Before header
+format 6 the overlay could also overwrite them (docs/cases.md RW-6). binCFI does not support
 kCFI binaries; this module finds the check sites so the rewriter can refuse them.
 """
 

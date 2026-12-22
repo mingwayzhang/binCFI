@@ -45,6 +45,7 @@ SCENARIOS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "vim": ((B + "vim.basic",), ()),
     "git": ((B + "git",), ()),
     "curl": ((B + "curl",), ()),
+    "lynx": ((B + "lynx", B + "dash"), ()),  # dash: mailcap tests run through sh
     "openssl": ((B + "openssl",), ()),
     "ssh": ((B + "ssh",), ()),
     "ssh-keygen": ((B + "ssh-keygen",), ()),

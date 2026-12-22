@@ -37,15 +37,25 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         help="run the app suite (tests/apps): real programs, every module rewritten, deny mode; "
         "the first run after a code change rewrites ~200 modules",
     )
+    parser.addoption(
+        "--pairing",
+        action="store_true",
+        help="run the pairing tracer (tests/pairing): single-steps rewritten programs and checks "
+        "that every ret goes where its call pushed",
+    )
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    if config.getoption("--apps"):
-        return
-    skip = pytest.mark.skip(reason="app suite: run with --apps")
-    for item in items:
-        if "apps" in item.keywords:
-            item.add_marker(skip)
+    for marker, option, reason in (
+        ("apps", "--apps", "app suite: run with --apps"),
+        ("pairing", "--pairing", "pairing tracer: run with --pairing"),
+    ):
+        if config.getoption(option):
+            continue
+        skip = pytest.mark.skip(reason=reason)
+        for item in items:
+            if marker in item.keywords:
+                item.add_marker(skip)
 
 
 def program_id(path: Path) -> str:
@@ -99,17 +109,32 @@ SYSTEM_LIBC = Path("/lib/x86_64-linux-gnu/libc.so.6")
 
 class CfiRuntime:
     """The instrumented ld.so and a store of rewritten modules, for running whole processes
-    under binCFI. `run([prog, args...])` runs `<loader> prog args...` with BINCFI_STORE set."""
+    under binCFI. `run([prog, args...])` runs `<loader> prog args...` with BINCFI_STORE set.
+    `short_loader` is a path to the loader short enough for an in-place PT_INTERP edit (a
+    test stand-in for /lib64/ld-bincfi64.so.2), for copies the kernel starts directly."""
 
-    def __init__(self, loader: Path, store: Path):
+    def __init__(self, loader: Path, store: Path, short_loader: Path):
         self.loader = loader
         self.store = store
+        self.short_loader = short_loader
 
     def put(self, original: str | Path, **rewrite_options) -> Path:
         from bincfi import store
 
         found = store.lookup(self.store, original)
         return found if found is not None else store.put(self.store, original, **rewrite_options)
+
+    def put_dependencies(self, program: str | Path | None, manifest=()) -> None:
+        """Rewritten copies of every library `program` loads, and of the `manifest`'s modules
+        and theirs (`deploy.default_manifest()`: NSS modules, libgcc_s): a copy runs only
+        among rewritten modules (an uninstrumented one faults on its first native entry into
+        rewritten code)."""
+        from bincfi import deploy
+
+        modules = deploy.dependencies(Path(program)) if program is not None else []
+        for name, path in [*modules, *deploy.prewarm_modules([], manifest)]:
+            assert path is not None, f"{program}: {name} not found"
+            self.put(path)
 
     def env(self, **extra: str) -> dict[str, str]:
         import os
@@ -134,9 +159,15 @@ def cfi_runtime(tmp_path_factory: pytest.TempPathFactory) -> CfiRuntime:
 
     if not SYSTEM_LOADER.exists() or not SYSTEM_LIBC.exists():
         pytest.skip("needs the x86-64 glibc loader and libc")
+    import shutil
+    import tempfile
+
     d = tmp_path_factory.mktemp("cfi-runtime")
     loader = d / "ld.so.cfi"
     rewrite(SYSTEM_LOADER, loader)
-    rt = CfiRuntime(loader, d / "store")
+    short = Path(tempfile.mkdtemp(prefix="bc", dir="/tmp"))
+    (short / "ld").symlink_to(loader)
+    rt = CfiRuntime(loader, d / "store", short / "ld")
     rt.put(SYSTEM_LIBC)
-    return rt
+    yield rt
+    shutil.rmtree(short)

@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import dataclasses
+import signal
 import subprocess
 from pathlib import Path
 
@@ -15,20 +17,20 @@ from bincfi.elf import writer
 PAGE = 0x1000
 
 
-def add_inert_segment(src: Path, dst: Path, patches=()) -> bytes:
+def add_inert_segment(src: Path, dst: Path) -> bytes:
     """Rewrite `src` with a new segment that nothing uses."""
     original = src.read_bytes()
     image = ElfImage(original, src)
     vaddr = -(-max(s.vaddr + s.memsz for s in image.load_segments) // PAGE) * PAGE
     content = b"BINCFI\0\0" + bytes(88) + b"\xcc" * 64
     seg = writer.NewSegment(vaddr, 0x400, content, 0, 96, extra_sections=[(".bincfi.map", b"\1\2\3\4")])
-    data = writer.build(original, list(patches), seg)
+    data = writer.build(original, seg)
     writer.write_file(dst, data, src.stat().st_mode & 0o7777)
     return original
 
 
 @pytest.mark.parametrize("program", ["/usr/bin/echo", "/usr/bin/ls"])
-def test_rewritten_file_runs_and_keeps_original_bytes(tmp_path, program):
+def test_rewritten_file_keeps_original_bytes(tmp_path, program):
     src, dst = Path(program), tmp_path / Path(program).name
     original = add_inert_segment(src, dst)
     out = dst.read_bytes()
@@ -40,9 +42,11 @@ def test_rewritten_file_runs_and_keeps_original_bytes(tmp_path, program):
     allowed = set(range(64)) | (set(range(prop.offset, prop.offset + prop.size)) if prop else set())
     changed = {i for i in range(len(original)) if out[i] != original[i]}
     assert changed <= allowed
-    for s in before.load_segments:
+    # The original segments are still there, without PF_X: only the new segment runs.
+    stripped = [dataclasses.replace(s, flags=s.flags & ~C.PF_X) for s in before.load_segments]
+    for s in stripped:
         assert s in after.load_segments
-    new = [s for s in after.load_segments if s not in before.load_segments]
+    new = [s for s in after.load_segments if s not in stripped]
     assert len(new) == 1 and new[0].flags == C.PF_R | C.PF_X
     assert after.load_segments == sorted(after.load_segments, key=lambda s: s.vaddr)
 
@@ -58,9 +62,10 @@ def test_rewritten_file_runs_and_keeps_original_bytes(tmp_path, program):
     assert names[: len(before.sections)] == [s.name for s in before.sections]
     assert ".bincfi.text" in names and ".bincfi.map" in names
 
+    # Nothing in the inert segment replaces the original code, which no longer runs: the
+    # loader's jump to the original entry point faults (a copy fails closed outside binCFI).
     run = subprocess.run([str(dst), "--version"], capture_output=True, check=False)
-    ref = subprocess.run([str(src), "--version"], capture_output=True, check=False)
-    assert (run.returncode, run.stdout) == (ref.returncode, ref.stdout)
+    assert run.returncode == -signal.SIGSEGV and run.stdout == b"", run
 
 
 def test_cet_feature_bits_are_cleared(tmp_path):
@@ -70,23 +75,13 @@ def test_cet_feature_bits_are_cleared(tmp_path):
     dst = tmp_path / "true"
     add_inert_segment(src, dst)
     assert ElfImage.from_path(dst).x86_features & 3 == 0
-    assert subprocess.run([str(dst)]).returncode == 0
-
-
-def test_patches_land_at_their_virtual_address(tmp_path):
-    src = Path("/usr/bin/true")
-    image = ElfImage.from_path(src)
-    text = image.section(".text")
-    dst = tmp_path / "true"
-    add_inert_segment(src, dst, patches=[(text.addr + 16, b"\x90\x90\x90")])
-    assert ElfImage.from_path(dst).read(text.addr + 16, 3) == b"\x90\x90\x90"
 
 
 def test_rejects_segments_below_the_image(tmp_path):
     src = Path("/usr/bin/true")
     seg = writer.NewSegment(0x1000, 0x400, b"x", 0, 1)
     with pytest.raises(writer.ElfWriteError):
-        writer.build(src.read_bytes(), [], seg)
+        writer.build(src.read_bytes(), seg)
 
 
 def test_atomic_write_preserves_mode(tmp_path):

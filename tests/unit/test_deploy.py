@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import os
 import shutil
+import struct
 import subprocess
 from pathlib import Path
 
@@ -12,6 +14,7 @@ import pytest
 from bincfi import deploy, store
 from bincfi.cli import main
 from bincfi.elf import ElfImage
+from tests.conftest import SYSTEM_LIBC
 
 LOADER = Path("/lib64/ld-linux-x86-64.so.2")
 
@@ -48,7 +51,7 @@ def built(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
 
 
 def test_store_path_layout(tmp_path):
-    assert store.path_for(tmp_path, "44900829b3") == tmp_path / "f4" / "44" / "900829b3"
+    assert store.path_for(tmp_path, "44900829b3") == tmp_path / "f6" / "44" / "900829b3"
     with pytest.raises(ValueError):
         store.path_for(tmp_path, "../x")
     with pytest.raises(ValueError):
@@ -112,15 +115,16 @@ def test_ldso_syscall_sites():
 @pytest.mark.skipif(not Path("/lib/x86_64-linux-gnu/libc.so.6").exists(), reason="needs glibc")
 def test_libc_followed_syscall_sites():
     """M5: libc's execve, execveat, readlink(at), openat, mmap, mprotect, pkey_mprotect and
-    munmap sites are hooked, and those whose number is not a constant; read (`xor %eax,%eax`)
-    and the many other constant sites are not."""
+    munmap sites are hooked, and those whose number is not a constant; since the side plan
+    also rt_sigaction and rt_sigreturn (docs/cases.md LDR-6). read (`xor %eax,%eax`) and the
+    many other constant sites are not."""
     from bincfi.analysis.module import analyze
     from bincfi.rewrite import ldso
 
     a = analyze(ElfImage.from_path("/lib/x86_64-linux-gnu/libc.so.6"))
     numbers = ldso.syscall_numbers(a)
     hooked = ldso.followed_syscalls(a)
-    assert {numbers[s] for s in hooked} - {None} == {59, 322, 89, 267, 257, 9, 10, 329, 11}
+    assert {numbers[s] for s in hooked} - {None} == {59, 322, 89, 267, 257, 9, 10, 329, 11, 13, 15}
     assert 0 in numbers.values() and len(hooked) < len(numbers) // 10
 
 
@@ -146,8 +150,6 @@ def test_rewrite_sets_the_bincfi_loader(built, tmp_path, capsys):
     out = tmp_path / "prog.cfi"
     assert main(["rewrite", str(built["prog"]), "-o", str(out), "-q"]) == 0
     assert _interp(out) == "/lib64/ld-bincfi64.so.2"
-    assert main(["rewrite", str(built["prog"]), "-o", str(out), "-q", "--keep-interp"]) == 0
-    assert _interp(out) == _interp(built["prog"])
     assert main(["rewrite", str(built["prog"]), "-o", str(out), "-q", "--loader", "/x/ld"]) == 0
     assert _interp(out) == "/x/ld"
 
@@ -171,7 +173,7 @@ def test_rewrite_does_not_grant_setuid(built, tmp_path, capsys):
     shutil.copy(built["prog"], prog)
     prog.chmod(0o6755)
     out = tmp_path / "prog.cfi"
-    assert main(["rewrite", str(prog), "-o", str(out), "-q", "--keep-interp"]) == 0
+    assert main(["rewrite", str(prog), "-o", str(out), "-q"]) == 0
     assert out.stat().st_mode & 0o7777 == 0o755
     assert "the original is setuid/setgid, the copy is not" in capsys.readouterr().err
 
@@ -195,7 +197,7 @@ def test_store_and_audit_commands(built, tmp_path, capsys):
     assert "libc.so.6" in out and "missing" in out
 
 
-def test_sites_and_override_commands(built, tmp_path, capsys):
+def test_sites_and_override_commands(built, tmp_path, capsys, cfi_runtime):
     from bincfi.rewrite.sites import RewrittenModule
 
     root, prog = tmp_path / "store", built["tail"]
@@ -214,8 +216,13 @@ def test_sites_and_override_commands(built, tmp_path, capsys):
     s = module.site(site)
     assert (s.routine, s.relaxed, module.relaxed_count) == ("ij", True, 1)
     # The copy's interpreter is the binCFI loader (not installed here): start it with the
-    # system loader, which runs it without cross-module checks.
-    assert subprocess.run(["/lib64/ld-linux-x86-64.so.2", copy], capture_output=True, check=False).stdout == b"hi\n"
+    # session's, libc's copy linked into this store.
+    libc = store.lookup(cfi_runtime.store, SYSTEM_LIBC)
+    (root / libc.relative_to(cfi_runtime.store)).parent.mkdir(parents=True, exist_ok=True)
+    os.link(libc, root / libc.relative_to(cfi_runtime.store))
+    env = {**cfi_runtime.env(), "BINCFI_STORE": str(root), "BINCFI_UNINSTRUMENTED": "deny"}
+    r = subprocess.run([cfi_runtime.loader, copy], capture_output=True, check=False, env=env)
+    assert (r.returncode, r.stdout) == (0, b"hi\n"), r
     assert main(["override", "list", str(prog), "--store", str(root)]) == 0
     assert capsys.readouterr().out == f"{site:#x} needs RET targets\n"
 
@@ -235,7 +242,7 @@ def test_sites_and_override_commands(built, tmp_path, capsys):
 
     # bincfi rewrite --relax does the same for a copy outside the store.
     out = tmp_path / "tail.cfi"
-    assert main(["rewrite", str(prog), "-o", str(out), "--keep-interp", "--relax", hex(site), "-q"]) == 0
+    assert main(["rewrite", str(prog), "-o", str(out), "--relax", hex(site), "-q"]) == 0
     assert RewrittenModule.from_path(out).site(site).relaxed
 
 
@@ -338,7 +345,7 @@ def test_rewrite_with_prewarm(prog_with_lib, cfi_runtime, tmp_path, capsys):
     argv = ["rewrite", str(prog), "-o", str(out), "-q", "--store", str(root), "--loader", "/x/ld"]
     assert main(argv) == 0
     err = capsys.readouterr().err
-    assert "so loaded uninstrumented: lib.so (rewrite with --prewarm" in err, err
+    assert ": lib.so; the copy runs only among rewritten modules (rewrite with --prewarm" in err, err
     assert main([*argv, "--prewarm", "--no-default-manifest", "-j", "1"]) == 0
     assert store.lookup(root, prog_with_lib["lib"]) is not None
     assert store.lookup(root, prog) is None
@@ -387,6 +394,66 @@ def test_rewritten_static_program_runs_on_its_own(static_prog, tmp_path):
     assert _interp(out) is None
     r = subprocess.run([out], capture_output=True, check=False)
     assert (r.returncode, r.stdout, r.stderr) == (0, f"{len(str(out))} {out}\n".encode(), b""), r
+
+
+STATIC_RT_SOURCE = r"""
+#define _GNU_SOURCE
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/auxv.h>
+#include <time.h>
+extern char _start[];
+static volatile int hits;
+static void h(int s) { (void)s; hits++; }
+static void *thr(void *p) { return (void *)((long)p + 1); }
+int main(void) {
+    long n = 0;
+    for (int i = 0; i < 1000; i++) {
+        struct timespec ts;
+        n += clock_gettime(CLOCK_MONOTONIC, &ts) == 0;   /* the vDSO */
+        n += time(0) > 0;
+    }
+    struct sigaction sa, old;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = h;
+    sigaction(SIGUSR1, &sa, 0);
+    raise(SIGUSR1);
+    sigaction(SIGUSR1, 0, &old);
+    pthread_t t;
+    void *r;
+    pthread_create(&t, 0, thr, (void *)41);
+    pthread_join(t, &r);
+    printf("%ld %d %d %ld %d\n", n, hits, old.sa_handler == h, (long)r, getauxval(AT_ENTRY) == (unsigned long)_start);
+    return 0;
+}
+"""
+
+
+@pytest.mark.parametrize("link", ["-static", "-static-pie"])
+def test_static_program_carries_the_runtime(link, tmp_path):
+    """docs/cases.md LDR-7: a static program has no loader, so its copy carries the loader's
+    runtime and starts in it: the vDSO through trampolines, signal handlers translated,
+    AT_ENTRY still the original entry point."""
+    from bincfi.elf import constants as C
+    from bincfi.rewrite import ldso
+    from bincfi.rewrite.emit import FLAG_STATIC
+
+    if not Path("/usr/lib/x86_64-linux-gnu/libc.a").exists():
+        pytest.skip("needs libc.a (libc6-dev)")
+    (tmp_path / "st.c").write_text(STATIC_RT_SOURCE)
+    prog, out = tmp_path / "st", tmp_path / "st.cfi"
+    subprocess.run(["gcc", link, "-O2", "-o", prog, tmp_path / "st.c", "-pthread"], check=True)
+    assert ldso.is_static_program(ElfImage.from_path(prog))
+    assert main(["rewrite", str(prog), "-o", str(out), "-q"]) == 0
+    copy = ElfImage.from_path(out)
+    hdr = next(s for s in copy.segments if s.type == C.PT_BINCFI)
+    assert struct.unpack_from("<I", copy.read(hdr.vaddr + 12, 4))[0] & FLAG_STATIC
+    original = ElfImage.from_path(prog)
+    assert copy.entry > max(s.vaddr + s.memsz for s in original.load_segments)  # in the runtime
+    r = subprocess.run([out], capture_output=True, check=False, env=dict(os.environ, BINCFI_UNINSTRUMENTED="deny"))
+    assert (r.returncode, r.stdout, r.stderr) == (0, b"2000 1 1 42 1\n", b""), r
 
 
 def _bincfi(*argv, env=None) -> subprocess.CompletedProcess:
