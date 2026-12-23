@@ -26,9 +26,11 @@ endif
 
 OUT := build/$(CONFIG)
 COMMON := -$(opt) -g -Wall -Wextra -pthread
-CFLAGS := $(COMMON) -std=gnu17
+CFLAGS := $(COMMON) -std=gnu11  # GCC 7 (openSUSE Leap 15.6) has no gnu17
 CXXFLAGS := $(COMMON) -std=c++17
 GTFLAGS := -Wl,--emit-relocs
+# dlopen is in libdl before glibc 2.34; from 2.34 on -ldl links an empty archive
+LDLIBS := -ldl
 
 C_PROGS := fptr switch tailcall setjmp ucontext signals varargs threads_tls dlopen ifunc ctors computed_goto
 CXX_PROGS := virtual exceptions
@@ -45,7 +47,7 @@ $(OUT):
 	mkdir -p $@
 
 $(addprefix $(OUT)/,$(addsuffix .gt,$(C_PROGS))): $(OUT)/%.gt: src/%.c | $(OUT)
-	$(CC) $(CFLAGS) $(PIEFLAGS) $(GTFLAGS) -o $@ $<
+	$(CC) $(CFLAGS) $(PIEFLAGS) $(GTFLAGS) -o $@ $< $(LDLIBS)
 
 $(addprefix $(OUT)/,$(addsuffix .gt,$(CXX_PROGS))): $(OUT)/%.gt: src/%.cpp | $(OUT)
 	$(CXX) $(CXXFLAGS) $(PIEFLAGS) $(GTFLAGS) -o $@ $<

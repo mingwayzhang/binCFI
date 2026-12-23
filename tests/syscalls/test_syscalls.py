@@ -24,7 +24,9 @@ from pathlib import Path
 
 import pytest
 
+from bincfi import deploy
 from bincfi.rewrite.rewriter import rewrite
+from tests.system import LOADER
 
 PARENT = r"""
 #define _GNU_SOURCE
@@ -195,6 +197,9 @@ def progs(tmp_path_factory: pytest.TempPathFactory, cfi_runtime) -> Programs:
     subprocess.run(["gcc", *FLAGS, "-DCACHED", "-o", p.stranger, d / "child.c"], check=True)
     for prog in (p.parent, p.child, p.static_cached, Path("/bin/sh"), Path("/usr/bin/env")):
         cfi_runtime.put(prog)
+    # RHEL's /bin/sh is bash: it links libtinfo and looks the user up (NSS modules).
+    cfi_runtime.put_dependencies(Path("/bin/sh"), deploy.default_manifest())
+    cfi_runtime.put_dependencies(Path("/usr/bin/env"))
     return p
 
 
@@ -328,6 +333,9 @@ def test_ldso_runs_static_program_from_the_store(progs, cfi_runtime):
     """docs/cases.md LDR-4: glibc's loader re-executes a static program by its path; the
     binCFI loader's execve runs its store copy; without one, deny stops when the loader opens
     it and warn runs it as it is."""
+    stock = subprocess.run([str(LOADER), progs.static_cached, "x"], capture_output=True, timeout=30, check=False)
+    if stock.returncode < 0:
+        pytest.skip("this glibc's own ld.so cannot run a static program (2.28 to 2.33 crash; RHEL 8's 2.28 can)")
     r = run(cfi_runtime, progs.static_cached, "x")
     assert (r.returncode, r.stderr) == (0, b""), r
     assert r.stdout.decode().startswith("child protected:"), r

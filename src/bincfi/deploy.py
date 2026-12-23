@@ -188,7 +188,7 @@ def audit(program: Path, root: Path) -> list[AuditEntry]:
 # Where this system keeps libraries that are loaded by name (Ubuntu x86-64, multiarch).
 LIBRARY_DIRS = (Path("/lib/x86_64-linux-gnu"), Path("/usr/lib/x86_64-linux-gnu"), Path("/lib64"), Path("/usr/lib64"))
 NSSWITCH = Path("/etc/nsswitch.conf")
-# NSS services implemented inside libc since glibc 2.34: no module is loaded for them.
+# NSS services implemented inside libc since glibc 2.34: their modules are stubs there.
 BUILTIN_NSS = frozenset({"files", "dns"})
 # Estimated peak memory of one rewrite (python3.12, 776k instructions: 0.8 GB).
 REWRITE_MEMORY = 1536 << 20
@@ -203,7 +203,7 @@ def find_library(name: str, dirs: Iterable[Path] = LIBRARY_DIRS) -> Path | None:
 
 def default_manifest(nsswitch: Path = NSSWITCH, dirs: Iterable[Path] = LIBRARY_DIRS) -> list[Path]:
     """Modules glibc loads with dlopen on this system, which no dependency list shows: the
-    NSS modules /etc/nsswitch.conf names (other than the services built into libc), and
+    NSS modules /etc/nsswitch.conf names (other than stubs of services built into libc), and
     libgcc_s, which libc loads for pthread_cancel, pthread_exit and backtrace."""
     names = {"libgcc_s.so.1"}
     try:
@@ -215,9 +215,23 @@ def default_manifest(nsswitch: Path = NSSWITCH, dirs: Iterable[Path] = LIBRARY_D
         if ":" not in line:
             continue
         sources = re.sub(r"\[[^\]]*\]", " ", line.split(":", 1)[1])  # drop [NOTFOUND=return]
-        names.update(f"libnss_{s}.so.2" for s in sources.split() if s not in BUILTIN_NSS)
+        names.update(f"libnss_{s}.so.2" for s in sources.split())
     dirs = list(dirs)
-    return sorted({p for n in names if (p := find_library(n, dirs)) is not None})
+    return sorted({p for n in names if (p := find_library(n, dirs)) is not None and not _nss_stub(p)})
+
+
+def _nss_stub(path: Path) -> bool:
+    """A files or dns module from glibc 2.34 or later, which has them inside libc: a stub
+    that defines no `_nss_SERVICE_` function, never loaded. Before 2.34 they are real
+    modules that every user lookup loads (docs/cases.md DEP-3)."""
+    service = path.name.removeprefix("libnss_").removesuffix(".so.2")
+    if service not in BUILTIN_NSS:
+        return False
+    try:
+        symbols = ElfImage.from_path(path).dynamic_symbols
+    except Exception:  # unreadable: kept, so that rewriting it reports the problem
+        return False
+    return not any(s.defined and s.name.startswith(f"_nss_{service}_") for s in symbols)
 
 
 def builtin_manifests() -> dict[str, str]:
@@ -280,13 +294,27 @@ class PrewarmEntry:
 
 def prewarm_modules(programs: Iterable[Path], manifest: Iterable[Path] = ()) -> list[tuple[str, Path | None]]:
     """The programs, the modules each needs (`ld.so --list`), the manifest's modules and
-    theirs: (name, path or None if not found), without repeats."""
+    theirs: (name, path or None if not found), without repeats.
+
+    A needed name that the search path does not resolve is satisfied by a module of the set
+    whose soname it is (DEP-4): the loader takes an already loaded object with that soname, so
+    a plugin may need its sibling by soname alone (RHEL 8's python3 hawkey/test/_hawkey_test.so
+    needs `_hawkey.so`, which `import hawkey` has loaded)."""
     out: dict[str, tuple[str, Path | None]] = {}
     for top in [*programs, *manifest]:
         top = Path(top)
         for name, path in [(top.name, top if top.exists() else None), *(dependencies(top) if top.exists() else [])]:
             key = os.path.realpath(path) if path is not None else f"?{name}"
             out.setdefault(key, (name, path))
+    if any(path is None for _, path in out.values()):
+        sonames = set()
+        for _, path in out.values():
+            if path is not None:
+                try:
+                    sonames.add(ElfImage.from_path(path).soname)
+                except Exception:  # not an ELF module of ours: reported later, per module
+                    pass
+        out = {k: v for k, v in out.items() if v[1] is not None or v[0] not in sonames}
     return list(out.values())
 
 

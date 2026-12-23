@@ -29,6 +29,7 @@ Policy names: RET table = RA|EH|CK|CC; CALL table = ES|CK|CC. Sites are labelled
 | LDR | Instrumented loader |
 | SS | Shadow stack (M5c) |
 | DEP | Deployment: modules that a process loads |
+| TC | Toolchains and distributions: binCFI's build steps and tests on other compilers and distributions (M5e) |
 
 Open cases, and residue that was explained but not changed, are listed at the end.
 
@@ -59,7 +60,9 @@ Open cases, and residue that was explained but not changed, are listed at the en
 - **Symptom:** the FDE start used as a disassembly anchor decodes from the wrong byte.
 - **Fix:** signal-frame FDEs anchor at start+1 (`analysis/eh.py`).
 - **Why:** glibc places the FDE one byte early on purpose. Only `S` FDEs do this.
-- **Test:** `test_sweep::test_signal_frame_fde_starts_one_byte_early`.
+- **Test:** `test_sweep::test_signal_frame_fde_starts_one_byte_early`. `scripts/fde_truth.py`
+  applies the same rule to its ground truth (M5e: without it, every libc showed one boundary
+  difference at `__restore_rt`).
 - **Commit:** b2c3291.
 
 ### DIS-3 Bytes after a noreturn call swallow a branch target (`____longjmp_chk`)
@@ -267,6 +270,132 @@ Open cases, and residue that was explained but not changed, are listed at the en
   `scripts/libstdcxx_check.py`.
 - **Commit:** 7ad7708.
 
+### JT-11 A dispatch reached only through another table (libgcc 8 and 10)
+- **Transfer:** jump-table dispatch.
+- **Where:** `execute_stack_op` (the DWARF expression interpreter) in libgcc_s 8 (RHEL 8) and
+  10 (Debian 11): `_Unwind_ForcedUnwind`, so pthread cancellation, evaluates CFA
+  expressions through it. Found by the M5e matrix.
+- **Shape:** the prologue loads three table bases into callee-saved registers. The main
+  opcode switch is found; two smaller ones (binary operators, comparisons) dispatch from
+  blocks that are cases of the main switch, reached only through its table.
+- **Symptom:** the backward walk from those jumps ended at the case block (no predecessor),
+  so the hoisted base was never seen: the jumps stayed `ijmp` with their targets in no table,
+  and `test_cancellation_and_backtrace_load_libgcc_s` stopped with a CFI violation.
+- **Fix:** sites with no table get another pass in which every table found so far is an
+  edge from its jump to its targets (`find_jump_tables`, `Walker.add_table_edges`). Only
+  sites left unresolved are walked again, and what they find only adds CC targets: the
+  site keeps its label (`JumpTable.through_tables`).
+- **Why:** more paths can only make the long-range constant search more conservative (every
+  definition must agree), but such walks also cross calls that do not return, which the
+  walker takes as falling through. In perl's `Perl_yylex` that gave an already resolved
+  switch a second, spurious table, and in glibc 2.28's `__memmove_ssse3` only one of the two
+  loops a block jumps to. So resolved sites are not walked again, and a table found this
+  way never makes a site stricter (`ijmp` checks CALL, then RET). `compare_analysis.py`:
+  libgcc 10 +22 CC, libgcc 8 +17, libc 2.28 +50, libc 2.31 +16, nothing lost, no label
+  changed; Ubuntu 24.04's libc, libstdc++, python3.12 and perl unchanged.
+- **Test:** `test_targets::test_dispatch_reached_only_through_another_table`; the debian11
+  and rocky8 roots (`test_whole_process`).
+- **Commit:** the M5e part 1 commit.
+
+### JT-12 A lookup array read from index 1 ended the table before it (clang 7, non-PIE)
+- **Transfer:** jump-table dispatch, absolute 8-byte entries.
+- **Where:** the corpus `switch` built by clang 7 on Fedora 29, non-PIE `-O2`: `compute()`'s
+  14-case table at 0x402010, and right after it `dense()`'s switch turned into an array of
+  string pointers for cases 1 to 12, read with `mov 0x402078(,%rbp,8),%rdx`.
+- **Shape:** the bound check is made on one copy of the index and the jump uses another,
+  computed again from the same register (`mov %ebx,%eax; and $0x7fffffff,%eax` both times),
+  so the walk finds no bound. An unbounded table ends where code names the next address,
+  and the array's load names 0x402078, 8 bytes before the array: the table's 14th entry.
+- **Symptom:** the table had 13 targets; `test_corpus_against_ground_truth` missed one CC
+  target. The policy was unchanged: in position-dependent code the entry is also a code
+  pointer (CK) found by the data scan, and CK is in both tables. In a PIE build the same
+  stop would have dropped the target.
+- **Fix:** an indexed load's address ends a table only where a resolved table starts
+  (`find_jump_tables`; clang `-O0` loads the entry before the jump: `mov T(,%rax,8),%rcx;
+  jmp *%rcx`). Other references, and indexed jumps and calls, still end it.
+- **Why:** an indexed displacement is where index 0 would be, and an index that starts
+  higher reads nothing there. A first version that dropped all indexed loads let clang
+  18's `-O0` tables run into each other (12 to 38 targets). `compare_analysis.py`: this
+  build +1 CC; the corpus's non-PIE builds (host clang 18 and gcc 13, Rocky 8, Fedora 29),
+  libc, libstdc++, python3.12 and perl unchanged.
+- **Test:** `test_targets::test_biased_lookup_does_not_end_an_unbounded_table`; the
+  fedora29 root.
+- **Commit:** the M5e part 1 commit.
+
+### JT-13 A call that never returns made a reused base register reach the dispatch (perl, GCC 8)
+- **Transfer:** jump-table dispatch.
+- **Where:** RHEL 8's libperl 5.26 (GCC 8), `Perl_yylex` 0x7b29f: `movslq (%r13,%rax,4),%rax;
+  add %r13,%rax; notrack jmp *%rax`. `%r13` gets the table (`lea 0x1ba0f4(%rip),%r13`, 0x76869)
+  once before the lexer's loop, about 19 KB earlier; error paths reuse `%r13` and end in `call
+  Perl_croak_nocontext@plt`, after which GCC placed blocks that lead back to the loop. Found
+  by the app suite in the rocky8 root (perl; poppler's tools had the same shape).
+- **Symptom:** "CFI violation: ijmp at …b29f": the long-range search for the base (`_const_reg`)
+  crossed the fall-through after `call croak` and met the reused register's other values, so
+  the table was not found and its cases were in no table.
+- **Fix:** callees that never return are known from the compiler's own output
+  (`analysis/noreturn.py`): a call that ends an `.eh_frame` range (padding aside) names one,
+  and the jump-table walk does not cross the fall-through after any call to it. Callees are
+  keyed by direct target or GOT slot.
+- **Why:** a compiler ends a function with a call only when the callee cannot return. The
+  evidence needs no list of names and covers a program's own noreturn functions (libperl has
+  25; `Perl_croak_nocontext@plt` ends 36 ranges). Only the walk uses it: reachability and
+  return addresses are unchanged. A range that ended early in hand-written code would mark a
+  returning callee; the effect is limited to the walk's paths.
+- **Analysis change** (JT-13 and JT-14 against neither, 50 modules: host libc, libstdc++,
+  python3.12, libperl 5.38, ld.so, libgcc_s, libffi 8; libc, libstdc++ and libffi of nine
+  roots; corpus): no target lost. libperl 5.26 +1 table (255 targets); RHEL 8's
+  libpython3.6 one site `ijmp` → `jtab`, same targets; everything else unchanged.
+- **Test:** `test_targets::test_noreturn_call_does_not_fall_through_to_a_dispatch`; the
+  rocky8 root's app suite.
+- **Commit:** the M5e part 1 commit.
+
+### JT-14 A table and its cases inside the function, after the jump (libffi 3.1)
+- **Transfer:** jump-table dispatch in hand-written assembly.
+- **Where:** libffi 3.1 (`libffi.so.6`: RHEL 8, Fedora 29 to 35), `ffi_call_unix64` 0x61a0:
+  `lea .Lstore_table(%rip),%r11; movslq (%r11,%r10,4),%r10; add %r11,%r10; jmp *%r10`, the
+  table (15 entries, index `movzbl %cl`, no bound check) right after the jump, then the stores
+  for each return type, reached only through the table. Every ctypes call that returns a
+  value takes it. Found by the app suite in the rocky8 root (python3).
+- **Symptom:** "CFI violation: ijmp at …61a0 to …6208": the disassembly left table and cases as
+  one gap, so no entry was an instruction and the walk's form was dropped.
+- **Fix:** for jumps left without a table, `gap_table_targets` enumerates the walk's forms
+  accepting targets in a gap inside the jump's own `.eh_frame` range (an unbounded table stops
+  at its first entry that is not one); if there are any, `analyze` disassembles again with
+  them as anchors. Only the table stays data.
+- **Why:** the cases are code of the same function, which its unwind range covers; nothing
+  else names them. The second pass runs only for modules with such a jump.
+- **Analysis change:** libffi 3.1 (rocky8, fedora29, fedora35) +1 table, 12 more targets;
+  no other module of JT-13's comparison has such a jump.
+- **Test:** `test_targets::test_table_and_cases_in_a_gap_after_the_jump`; the rocky8 root's
+  app suite.
+- **Commit:** the M5e part 1 commit.
+
+### JT-15 Table base and index kept across a TLS descriptor call
+- **Transfer:** jump table.
+- **Where:** Fedora 45 (GCC 16, TLS descriptors: libpython3.15, libsystemd, libdnf5, libmpfr,
+  libselinux, libstdc++ and more). Found by python3, gdb (embedded Python) and the children
+  scenario in the fedora45 root: a violation at libpython3.15 0x3e6bd8.
+- **Shape:** between the bound check and the dispatch, `lea slot@TLSDESC(%rip),%rax`, another
+  instruction, `call *(%rax)`; the table base in `%rsi` and the index in `%rdx` are used after
+  the call.
+- **Symptom:** every call clobbered the caller-saved registers in the walk, so the base and the
+  index after the call had no definition: the jump stayed unlabelled and its cases were not
+  targets.
+- **Fix:** a call `call *(%rax)` whose `%rax` comes, in the straight-line code before it, from
+  `lea` of a slot with an R_X86_64_TLSDESC relocation writes only `%rax`
+  (`analysis/jumptables.py`, `Walker.tlsdesc`).
+- **Why:** the TLS descriptor convention: the resolver preserves every register but `%rax` and
+  the flags, and binCFI's translation of `call *(%rax)` keeps them too
+  (`test_rewrite_shapes::test_memory_call_keeps_every_register`). The relocation, not the
+  shape, says it is one.
+- **Analysis change** (with against without, 15 Fedora 45 modules with TLS descriptors plus
+  host libc, libstdc++, python3.12 and libperl): no target lost. libpython3.15 +1 table (29
+  targets), libdnf5 +2 tables (22); the rest unchanged (modules without TLSDESC slots are
+  unchanged by construction).
+- **Test:** `test_targets::test_table_base_kept_across_a_tls_descriptor_call` (fails with an
+  ordinary indirect call); the fedora45 root's app suite.
+- **Commit:** the M5e part 1 commit.
+
 ## Targets
 
 ### TGT-1 Pointer to data inside code (corpus `datatext`)
@@ -378,6 +507,40 @@ Open cases, and residue that was explained but not changed, are listed at the en
 - **Test:** `test_deploy::test_rewritten_static_program_runs_on_its_own`;
   `scripts/libstdcxx_check.py --launch both`.
 - **Commit:** the direct-execution commit (2026-12-19).
+
+### TGT-8 A padding nop after a code pointer read as a dereference (glibc 2.35 static)
+- **Transfer:** indirect jump through the IFUNC PLT (`.iplt`) of a static program to the
+  implementation its resolver chose.
+- **Where:** glibc 2.35's static `strncmp_ifunc` (Ubuntu 22.04, GCC 11): any static program
+  that calls `strncmp`/`strstr`. Found by the M5e matrix. The same shape is in glibc 2.39's
+  static `__stpcpy_ifunc` and `strcpy_ifunc` (Ubuntu 24.04): latent there, it hits only a
+  CPU on which the resolver picks the AVX2 variant (`compare_analysis`: +2 CK, nothing lost).
+- **Shape:** `lea __strncmp_avx2(%rip),%rax; and $0x4,%ch; je 1f`, then alignment padding
+  `cs nopw 0x0(%rax,%rax,1)` falling through to the next block.
+- **Symptom:** `_points_to_data` took the nop's memory operand for a load through %rax, so
+  the address was a pointer to data inside code (TGT-1), not CK. "CFI violation: plt" at
+  the first call.
+- **Fix:** multi-byte nops are skipped when looking for uses (`analysis/targets.py`).
+- **Why:** a nop never accesses its memory operand. Skipping it only moves the search to the
+  next real use, so any use other than a load still means a code pointer.
+- **Test:** `test_targets::test_code_pointer_followed_by_padding_nop`;
+  `tests/syscalls::test_static_children` in the ubuntu22.04 root (`scripts/roots.py`).
+- **Commit:** the M5e part 1 commit.
+
+### TGT-9 The lazy TLS descriptor stub (glibc before 2.35)
+- **Transfer:** the indirect call through a TLS descriptor (`call *(%rax)`, `-mtls-dialect=gnu2`).
+- **Where:** any module with TLS descriptors and lazy binding, under glibc 2.28 to 2.34.
+  Found by the M5e matrix (Debian 11: `test_tls_descriptors`).
+- **Shape:** until a descriptor is first used, ld.so puts the module's own DT_TLSDESC_PLT stub
+  in it (`push GOT+8; jmp *DT_TLSDESC_GOT`, into `_dl_tlsdesc_resolve_rela`). glibc 2.35
+  removed lazy TLS descriptors, so on later versions the stub is never entered.
+- **Symptom:** "CFI violation: icall at ... to ..." with the stub in the module's `.plt`.
+- **Fix:** DT_TLSDESC_PLT is a loader-entered code pointer (CK), with DT_INIT and DT_FINI
+  (`analysis/module.py` `entry_points`).
+- **Why:** the dynamic section hands the address to ld.so, which stores it where the program
+  calls it: a code-pointer constant, like DT_INIT.
+- **Test:** `test_targets::test_tlsdesc_plt_stub_is_a_code_pointer`; the debian11 root.
+- **Commit:** the M5e part 1 commit.
 
 ## Labelling of indirect jumps
 
@@ -582,6 +745,20 @@ Open cases, and residue that was explained but not changed, are listed at the en
 - **Test:** `test_whole_process::test_jump_into_another_module_goes_to_the_translation`;
   the pairing tracer counts these exits as "jumps".
 - **Commit:** the M5b commit (2026-12-20).
+
+### RW-9 A library without code
+- **Transfer:** none.
+- **Where:** openSUSE Leap 15.6's `libicudata.so.suse65.1`, linked without start files: two
+  segments, read-only data and `.dynamic`, nothing executable. Every ICU program loads it.
+- **Symptom:** the rewrite failed (`min()` of no code ranges, writing the header's original
+  code range), so prewarm failed for every program that loads ICU, and deny mode would
+  refuse the original.
+- **Fix:** the header records an empty range (`rewrite/emit.py`, `_header`); the loader does
+  not read it. The copy gets the runtime segment like any module, with empty tables.
+- **Why:** a module without code has no transfers to check, but deny mode needs its copy.
+- **Test:** `test_whole_process::test_library_without_code` (a `-nostdlib` library with
+  data only, read by a program run whole-process in deny mode).
+- **Commit:** the M5e part 1 commit.
 
 ## Overlay
 
@@ -805,6 +982,152 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   and directly; a forged trampoline is a violation); `test_libffi.py`.
 - **Commit:** the no-executable-original-code commit (2026-12-21).
 
+### LDR-9 Holes between the segments of an image the kernel mapped (glibc 2.35 ld.so)
+- **Transfer:** a call into executable memory the program mapped itself (M5 executable
+  memory), and `mprotect` adding `PROT_EXEC`.
+- **Where:** the loader copy of glibc 2.35 (Ubuntu 22.04): its read-only segment ends at
+  0x37000 and its RW segment starts at 0x38620, so one page between them belongs to no
+  segment. Any image the kernel maps itself can have such holes: the loader, a program it
+  starts directly, a static program. Found by the M5e matrix (`tests/syscalls::
+  test_executable_memory` in the ubuntu22.04 root).
+- **Shape:** the kernel maps PT_LOAD segments one by one and leaves the holes between them
+  unmapped. glibc's loader reserves the holes of the libraries it maps (PROT_NONE), but
+  nothing reserved the images the kernel mapped. `mmap(NULL, …)` can then return a page
+  inside a module's range.
+- **Symptom:** `exec_memory` took the new page for the module's own pages (it overlaps the
+  module), so it was not registered as K_ANON, and the first call into it was "CFI
+  violation: icall … to 0x…000". In deny mode `mprotect(PROT_EXEC)` on such a page was let
+  through for the same reason (no checked transfer could reach it, but executable memory
+  binCFI didn't make should not exist there).
+- **Fix:** rt_init reserves the holes of the loader, of the main program and of a static
+  program (`reserve_holes` in rt.c, from their program headers; a copy's own headers are in
+  its appended segment), with PROT_NONE `MAP_FIXED_NOREPLACE` mappings, as glibc does. A
+  hole the kernel already put something in (the vDSO can land in a static program's) is
+  split until each part is free or taken.
+- **Why:** with the holes reserved, no later mapping lands inside a module's range, so the
+  overlap rule of `exec_memory` holds. Reservations cost no memory (`MAP_NORESERVE`).
+- **Test:** `test_deploy::test_kernel_mapped_image_holes_are_reserved` (a static-pie
+  linked with a hole; no unmapped page inside its span while it runs); the ubuntu22.04
+  root's `test_executable_memory`.
+- **Commit:** the M5e part 1 commit.
+
+### LDR-10 The program header table found from the ELF header (RHEL, Fedora, old kernels)
+- **Transfer:** none: ld.so's start-up, and the kernel's AT_PHDR.
+- **Where:** the loader copy on Rocky 9 and 10, Amazon Linux 2023
+  and Fedora 45: every process crashed in ld.so before the program ran. Found by the M5e
+  matrix. Old kernels have the same trouble with executables.
+- **Shape:** glibc's `dl_main` takes its own program header table as `__ehdr_start +
+  e_phoff`, a file offset used as a memory offset, and scans it for PT_GNU_RELRO; kernels
+  before 5.18 (RHEL 8's 4.18) compute AT_PHDR as the first PT_LOAD's vaddr - offset plus
+  e_phoff. Both hold only if the table's segment has the first PT_LOAD's vaddr - offset. A
+  copy's table moves into its appended segment, which was placed at the next page after the
+  end of the file: RHEL and Fedora keep ld.so's `.symtab`, so its file (0xe6000 bytes on
+  Rocky 9) is far longer than its image (0x3b000), and RHEL 8's binaries (2 MiB
+  max-page-size) have RW segments 0x200000 above their file offset.
+- **Symptom:** `__ehdr_start + e_phoff` pointed past the mapping: SIGSEGV in ld.so in every
+  process (Rocky 9). On an old kernel a directly started copy would get a wrong AT_PHDR.
+- **Fix:** the new segments keep the first PT_LOAD's vaddr - offset: `emit.plan_layout`
+  places them above the end of the file as well as above the image, and `elf/writer.py`
+  writes each at file offset vaddr - delta, zero padded; `write_file` leaves zero pages as
+  holes, so the padding takes no disk space.
+- **Why:** the ELF header plus e_phoff is then the table's address in memory, for every
+  reader that assumes so. Libraries never needed it (glibc finds their table through the
+  PT_LOAD covering e_phoff), but one rule for all copies is simpler. The gap the larger
+  vaddr leaves is reserved like any other hole (LDR-9, LDR-11).
+- **Test:** `test_deploy::test_program_headers_are_found_from_the_elf_header` (a segment
+  gap; a file longer than its image); the M5e roots (Rocky, Fedora, AL2023) whole-process.
+- **Commit:** the M5e part 1 commit.
+
+### LDR-11 The vDSO in a hole of an image the kernel mapped
+- **Transfer:** a call to a vDSO function (`clock_gettime`) from a static-pie, or from any
+  image the kernel maps itself (the loader, a program it starts).
+- **Where:** a glibc static-pie whose copy has a gap below its new segments (LDR-10); found
+  by `test_deploy::test_static_program_carries_the_runtime[-static-pie]` after LDR-10.
+- **Shape:** the kernel maps the vDSO after the image, top down: depending on ASLR it lands
+  in a gap of the image (about one run in three for a 1 MiB gap), before rt_init can reserve
+  the holes (LDR-9). The vDSO is then inside the module's span: the module's lookup routines
+  took it for one of the module's own addresses, and its registration removed the module's
+  entry from the runtime's table (entries are disjoint).
+- **Symptom:** "CFI violation: icall ... to" the vDSO function.
+- **Fix:** rt_init registers the vDSO first and `add_mod` splits an image's entry around it
+  (rt.c); a lookup routine that misses its own tables for a target inside its span asks the
+  dispatcher before reporting (`BINCFI_INSIDE` in lookup.s). The dispatcher finds the vDSO,
+  or the module itself and misses again: still a violation.
+- **Why:** the vDSO is the only mapping that can be in such a hole: the kernel maps it
+  during exec, everything else comes after rt_init has reserved the holes, and glibc
+  reserves the holes of the libraries it maps. The extra dispatcher call is on the miss
+  path only.
+- **Test:** `test_deploy::test_vdso_in_a_hole_of_a_static_program` (runs until the vDSO has
+  landed inside the image twice).
+- **Commit:** the M5e part 1 commit.
+
+### LDR-12 libffi 3.5: static trampolines
+- **Transfer:** a call to a libffi closure (ctypes callbacks).
+- **Where:** libffi 3.5 (`libffi.so.8.2.0`: Ubuntu 26.04, Fedora 45), built with static
+  trampolines. Found by the M5e matrix (`test_libffi::test_system_libffi_is_recognised`).
+- **Shape:** besides the template of LDR-8, `ffi_prep_closure_loc` can set up a static
+  trampoline: libffi maps a code page of its own file executable (`mmap(PROT_READ|PROT_EXEC,
+  MAP_PRIVATE|MAP_FIXED, fd)`) next to a data page holding (closure, entry); the trampoline
+  pushes 16 bytes and jumps to an `_alt` entry, `mov 8(%rsp),%r10; add $16,%rsp; jmp
+  ffi_closure_unix64`. libffi uses them whenever that mapping works.
+- **Symptom:** `ffi_prep_closure_loc` takes six code addresses (three `_alt` entries), more
+  than the header's three: libffi was not recognised, and ctypes callbacks failed in deny
+  mode. Recognised as it was, libffi would have mapped its trampoline page through
+  `ffi_memory` (non-executable, K_FFI), and every closure call would have met bytes that
+  are not the template: a violation.
+- **Fix:** rt.c refuses an executable file mapping requested by libffi (`MAP_FFI` without
+  `MAP_ANONYMOUS`: -EACCES); libffi then marks static trampolines unsupported and uses the
+  template in anonymous memory. `rewrite/libffi.py` leaves the `_alt` entries out (an
+  entry that starts with `[endbr64;] mov 8(%rsp),%r10`).
+- **Why:** the dispatcher can set `%r10` but cannot push, so a static trampoline cannot be
+  interpreted; the template path is libffi's own fallback. A dual mapping of a temporary
+  file (libffi's other fallback) is not needed: the anonymous request succeeds.
+- **Test:** `test_libffi::test_static_trampoline_entries_are_not_listed` (assembled libffi
+  3.5 shape); `test_whole_process::test_libffi_closures` in the ubuntu26.04 and fedora45
+  roots.
+- **Commit:** the M5e part 1 commit.
+
+### LDR-13 `ld.so --argv0` before glibc 2.33
+- **Transfer:** exec following (`rt_exec`): a child with a store copy runs as `LOADER --argv0
+  ARGV0 PROGRAM ARGS`.
+- **Where:** glibc 2.28 to 2.32 (RHEL 8, Debian 11, Ubuntu 20.04). Found by the M5e matrix.
+- **Shape:** ld.so learned `--argv0` in 2.33. Before that, it takes `--argv0` for the program.
+- **Symptom:** every followed child failed: "--argv0: error while loading shared libraries"
+  (exit 127).
+- **Fix:** the runtime implements the option itself, on every version. `rt_init` takes
+  `--argv0 A` off the argument vector (argc and argv[0] move up two slots, and ld.so starts on
+  the stack pointer `rt_init` returns), and `rt_openat` writes A into the program's argv[0]
+  slot when ld.so opens the program, as glibc 2.33's `_dl_argv[0] = argv0` does.
+- **Why:** at that open ld.so has copied the name, and it has not yet dropped its own
+  arguments (`_dl_skip_args` before 2.36, `_dl_start_args_adjust`, which copies the slots,
+  from 2.36). One path for all versions, no version check.
+- **Test:** `test_syscalls::test_child_keeps_its_argv0` and the exec-following tests;
+  `test_rewrite_corpus` (which runs `--argv0` itself); the debian11, ubuntu20.04 and rocky8 roots.
+- **Commit:** the M5e part 1 commit.
+
+### LDR-14 libffi closures before libffi 3.3 (RHEL 8)
+- **Transfer:** a call to a libffi closure (ctypes callbacks).
+- **Where:** libffi 3.1 (`libffi.so.6`, RHEL 8). 3.3 (Debian 11, Ubuntu 20.04, Leap 15.6) has the
+  template form of LDR-8. Found by the M5e matrix.
+- **Shape:** `ffi_prep_closure_loc` writes the trampoline with stores: `movabs
+  $ffi_closure_unix64,%r11; movabs $closure,%r10; clc|stc; jmp *%r11`. The carry flag tells
+  `ffi_closure_unix64` (`jb`) whether to save the SSE argument registers.
+- **Symptom:** libffi was not recognised: its closures were executable memory deny mode
+  refused.
+- **Fix:** `rewrite/libffi.py` recognises the stores (the halfwords 0xbb49, 0xba49, 0x49f8,
+  0xe3ff in `ffi_prep_closure_loc`) and the exported `ffi_closure_unix64`. The copy carries
+  two stubs, `stc; jmp ENTRY'` and `clc; jmp ENTRY'`, whose offsets the header lists after the
+  entry (flag FLAG_FFI_CARRY). The dispatcher (`ffi_target`) checks the 24 bytes, that the
+  entry is the listed one, sets %r10 from the trampoline and returns the stub for its
+  `clc` or `stc`.
+- **Why:** the lookup routines do not keep the flags of an indirect call, so the carry flag
+  is set after them, in the copy's own code. `%r11` is not set: `ffi_closure_unix64` does not
+  read it.
+- **Test:** `test_libffi::test_libffi_before_3_3_gets_carry_stubs`;
+  `test_whole_process::test_libffi_closures` (a closure with a double argument, and a forged
+  entry) in the rocky8 root.
+- **Commit:** the M5e part 1 commit.
+
 ## Shadow stack
 
 ### SS-1 A stack switch whose `ret` is under the next FDE (glibc `setcontext`)
@@ -898,8 +1221,146 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
 - **Test:** `tests/apps` (`--apps`), deny mode.
 - **Commit:** 7ad7708.
 
+### DEP-3 NSS `files` and `dns` are modules before glibc 2.34
+- **Where:** glibc 2.28 to 2.33 (RHEL 8, Debian 11, Ubuntu 20.04): every user or host lookup
+  (bash's start-up on RHEL) loads `libnss_files.so.2`. Found by the M5e matrix.
+- **Symptom:** "denied: not instrumented: /lib64/libnss_files.so.2": the default manifest left
+  out `files` and `dns`, assumed built into libc (they are from 2.34).
+- **Fix:** `deploy.default_manifest` lists them unless the module is a stub: glibc 2.34 and
+  later still ship both files, without any `_nss_files_` or `_nss_dns_` function (`_nss_stub`).
+- **Why:** the file's own symbols say whether it is the service, on every version, with no
+  version table.
+- **Test:** `test_deploy::test_default_manifest_reads_nsswitch` (a stub and a real module);
+  the rocky8 root (`test_syscalls`).
+- **Commit:** the M5e part 1 commit.
+
+### DEP-4 A plugin that needs its sibling by soname alone
+- **Where:** RHEL 8's python3: `site-packages/hawkey/test/_hawkey_test.so` has `NEEDED
+  _hawkey.so`, no path and no RUNPATH; `_hawkey.so` (soname `_hawkey.so`) is in the parent
+  directory. Found by the app suite in the rocky8 root (the `python3` manifest now covers
+  `/usr/lib64/python3*/site-packages`).
+- **Symptom:** "prewarm failed: _hawkey.so: not found": the loader's trace mode, run on the
+  plugin alone, cannot resolve the name.
+- **Fix:** `deploy.prewarm_modules` takes a needed name that the search path does not resolve
+  as satisfied when a module of the same prewarm set has it as its soname.
+- **Why:** that is how the loader resolves it at run time: a needed name matches an already
+  loaded object's soname before any search (`import hawkey` has loaded `_hawkey.so`). A name
+  that nothing in the set provides is still reported.
+- **Test:** `test_deploy::test_prewarm_modules_needed_by_soname_of_a_sibling`; the rocky8
+  root's app suite.
+- **Commit:** the M5e part 1 commit.
+
+## Toolchains and distributions (M5e)
+
+### TC-1 GCC 7 does not know `-fcf-protection`
+- **Where:** openSUSE Leap 15.6 (GCC 7.5 with glibc 2.38): rt.c, which binCFI compiles with
+  the system's gcc when it rewrites ld.so or a static program (`rewrite/ldso.py`).
+- **Symptom:** "compiling rt.c failed: unrecognized command line option
+  -fcf-protection=none": no loader copy, nothing ran whole-process.
+- **Fix:** the option is passed only if gcc accepts it (`_cflags`, probed once).
+- **Why:** GCC 7 predates CET and emits no CET code, so there is nothing to turn off.
+- **Test:** the leap15.6 root (`scripts/roots.py pytest leap15.6`).
+- **Commit:** the M5e part 1 commit.
+
+### TC-2 GCC 16 calls `memcpy` through the GOT
+- **Where:** Fedora 45 (GCC 16.2): `rt_openat`'s 800-byte struct copy in rt.c.
+- **Shape:** GCC implements a large struct copy with a call to `memcpy`, even under
+  `-ffreestanding -fno-builtin`. With `-fno-plt` GCC 16 emits `call *memcpy@GOTPCREL(%rip)`,
+  without the hidden visibility of the `memcpy` rt.c defines itself.
+- **Symptom:** "rt.c must not need relocations or writable data: call *memcpy@GOTPCREL(%rip)".
+- **Fix:** a call or jump through the GOT to a function that rt.c's assembly defines is
+  rewritten into a direct one (`_GOT_CALL` in `rewrite/ldso.py`); any other GOT reference is
+  still refused.
+- **Why:** the target is in the same assembly, so the direct call is what the hidden
+  definition means; it covers every function GCC may call implicitly (memset, memmove).
+- **Test:** the fedora45 root.
+- **Commit:** the M5e part 1 commit.
+
+### TC-3 RHEL's annobin notes in the corpus ground truth
+- **Where:** the RHEL family and Fedora: gcc runs the annobin plugin, which writes
+  `.gnu.build.attributes` notes whose relocations point at code range ends.
+- **Symptom:** `test_corpus_against_ground_truth` reported them as code references the
+  analysis missed (121 failures per root).
+- **Fix:** `tests/groundtruth.py` skips relocations that apply to sections not loaded.
+- **Why:** a section not loaded never supplies a run-time pointer.
+- **Test:** the corpus ground-truth tests in the rocky8/9/10, al2023 and fedora45 roots.
+- **Commit:** the M5e part 1 commit.
+
+### TC-4 GCC 7 (openSUSE Leap 15.6)
+- **Where:** the tests and the corpus, built with Leap's system compiler, GCC 7.5.
+- **Symptom:** `-fcf-protection`, `-static-pie` and `-std=gnu17` are unknown to GCC 7 (all
+  from GCC 8), and it ignores `__attribute__((noipa))`, so the shadow-stack attack program
+  inlined `where()` and returned to the wrong place in the original. Without
+  `-fcf-protection` there is no `endbr64`, so the hijack tests' "4 bytes into the function"
+  (`add`, `landing`, the plugin's `plugin_fn`) fell inside an instruction or past the `ret`,
+  and the original crashed instead of running the body.
+- **Fix:** `tests/system.py` `gcc_builds` probes flags (`CF_PROTECTION`, skips for
+  `-static-pie`); the corpus uses `-std=gnu11`; `where()` has an empty `asm volatile` with a
+  memory clobber instead of `noipa`, which keeps GCC 15 from testing `other` before the call.
+  The hijack victims are entered through a few lines of assembly that start with the
+  `endbr64` bytes and then run (or jump to) the body, whatever the compiler.
+- **Test:** the leap15.6 root.
+- **Commit:** the M5e part 1 commit.
+
+### TC-5 SUSE's assembler and a bare `call` to a global symbol
+- **Where:** binutils 2.45 on openSUSE Leap 15.6, in the shapes of `tests/unit/test_sweep.py`
+  and `tests/unit/test_targets.py`.
+- **Shape:** for `call sym` to a global symbol it emits R_X86_64_PC32 where upstream emits
+  R_X86_64_PLT32 (SUSE keeps the old relocation), and `ld -shared` refuses PC32 against a
+  preemptible symbol.
+- **Fix:** the shapes say `call die@PLT` and `call helper@PLT`, the bytes upstream gives a
+  bare call.
+- **Test:** `test_sweep::test_reachable_branch_into_an_instruction_wins`,
+  `test_targets::test_dispatch_reached_only_through_another_table` and
+  `test_targets::test_noreturn_call_does_not_fall_through_to_a_dispatch` in the leap15.6 root.
+- **Commit:** the M5e part 1 commit.
+
 ## Open cases and explained residue
 
+- **glibc 2.28 to 2.35's `__memmove_ssse3` and `__memcpy_ssse3` (RHEL 8 and 9, Debian 11, Ubuntu 20.04 and 22.04).** Each `L(shl_N)` block is
+  entered through `shl_table` with %r9 = its own address and ends with `jmp *%r9` to one of
+  its two loops (`L(shl_N)+0x28`, or 7 bytes before after `lea -7(%r9),%r9`). Those loops are
+  in no table: JT-11 finds the first (the table's entries plus 0x28), not the second, whose
+  offset is no instruction for every entry. A copy that runs the second loop stops with a
+  violation. glibc picks these variants only on CPUs without AVX (before 2011) or with AVX
+  turned off by tunables; glibc 2.36 rewrote them without `shl_table`. The 120 `jmp *%r9`
+  sites are most of the unlabelled jumps `scan_system.py` reports for these libcs and for
+  static programs linked against them (`ldconfig`): builds with CET mark them `notrack`, so
+  they are `ijmp`; a build without CET (Debian 11) labels them `tail`, since the
+  frame is gone. Both labels accept the first loop and neither the second.
+- **A function placed right after a call to a noreturn function is a return target.** In
+  glibc 2.41 (Debian 13) and 2.44 (Fedora 45), built without CET padding, `_Fork` ends with
+  `call __stack_chk_fail` and `_exit` starts at that call's return address, so `_exit` is in
+  libc's RET table (RA), as the policy says every call's continuation is. A hijacked return
+  into `_exit` passes there (found by the M5e matrix: `test_hijack`'s ret-libc scenario,
+  which now picks a victim outside the RET table). Dropping RA for calls to functions known
+  not to return would close it; it is a policy refinement, not done.
+- **glibc before 2.35: `_dl_tlsdesc_resolve_hold` passes itself as `lea . -
+  _dl_tlsdesc_resolve_hold(%rip),%rsi`.** That is the instruction's offset in the function used
+  as a displacement, not the function's address: a value inside the function that glibc only
+  compares (the `caller` of `_dl_tlsdesc_resolve_hold_fixup`) and never calls. In Debian 11's
+  ld.so 2.31 it falls inside an instruction (0x184d1), so it is a misaligned candidate in no
+  table; in other builds it can land on an instruction start and adds one CK target there.
+  Static programs linked against these glibcs carry the same code (Debian 11's static-pie
+  `ldconfig`, 0xae3b1). glibc 2.35 removed the lazy TLS descriptor code.
+  `test_targets::test_ldso_resolver_jumps_are_plt_class` accepts exactly this shape.
+- **M5c: after a C++ exception through a libgcc built without CET, the frames above the
+  landing frame are table-checked.** Debian 11's libgcc 10 installs the landing pad with
+  `mov %rcx,%rsp; ret` (with CET: `pop %rcx; jmp *%rcx`, an unlabelled jump that drops exactly
+  the entries below the new %rsp). That `ret` is in a function that moves %rsp, so it is
+  checked leniently (`__bincfi_ret_sw`): the mismatching entry is dropped and an empty one
+  hides the rest, so the frames still live above the landing frame fall back to the RET table
+  until they return. M5d's P9 pops exactly the unwound frames for both exit forms.
+  `test_shadow_stack::test_overwritten_return_address[throw-*]` expects the table there.
+- **Misaligned candidates that are not code pointers** (M5e sweep, `scan_system.py` on 29
+  roots). In non-PIE executables, absolute immediates are code-pointer candidates, and integer
+  constants whose value falls inside a large text range count too: flag masks in GCC's
+  `cc1`/`lto1` (`test $0x1000000`, `or $0x800000`, text from 0x400000 to 0x1800000; 85 to 183
+  per module), a UTF-16 literal in python3.12 (`movl $0x6e005c`). In PIE modules, a `lea` of a
+  biased data address can land in code: ld.bfd 2.45 (Fedora 45) loads a loop sentinel
+  0x3500 bytes below an array (`lea 0x3dc75(%rip),%rbx` → 0x1776e0, inside a `call`). None
+  is an instruction boundary, so none enters a table. One that lands on a boundary would
+  add a CK target: an over-approximation, never a missing target.
 - **crtstuff GOT jumps, 2 per gcc-linked module.** `deregister_tm_clones` and
   `register_tm_clones` contain `jmp *%rax`, through a weak GOT entry that is null in
   practice. They have no FDE, so they stay `ijmp`. This is why `scan_system.py` shows 2

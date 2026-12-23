@@ -9,21 +9,23 @@ still tracks the frame."""
 
 from __future__ import annotations
 
+import functools
 import shutil
 import signal
 import subprocess
 from pathlib import Path
 
 import pytest
+from tests.system import system_lib, system_prog
 
 from tests.conftest import SYSTEM_LOADER
 
 SOURCE = Path(__file__).with_name("shadow_stack.cc")
 LIBS = [
-    Path("/lib/x86_64-linux-gnu/libm.so.6"),
-    Path("/lib/x86_64-linux-gnu/libgcc_s.so.1"),
-    Path("/lib/x86_64-linux-gnu/libstdc++.so.6"),
-    Path("/usr/bin/true"),  # posix_spawn's child, followed
+    system_lib("libm.so.6"),
+    system_lib("libgcc_s.so.1"),
+    system_lib("libstdc++.so.6"),
+    system_prog("true"),  # posix_spawn's child (/bin/true), followed
 ]
 VIOLATION = b"CFI violation: ret (return address changed; shadow stack)"
 OTHER_SITE = b"reached the other return site\n"
@@ -40,6 +42,22 @@ MODES = {
 TRACKED_AFTER = ["longjmp", "siglongjmp", "throw", "time", "threads", "processes", "deep"]
 
 pytestmark = pytest.mark.skipif(shutil.which("g++") is None, reason="needs g++")
+
+
+@functools.cache
+def eh_return_by_ret() -> bool:
+    """Whether libgcc's unwinder installs the landing pad with `ret` (built without CET: Debian
+    11's libgcc 10) rather than `pop %rcx; jmp *%rcx`. The `ret` is in a function that moves
+    %rsp, so M5c checks it leniently: the entries of the frames live above the landing frame
+    are hidden, and those frames are table-checked afterwards (docs/cases.md, explained
+    residue; M5d's P9 handles both forms)."""
+    from bincfi.disasm import Flow, disassemble
+    from bincfi.elf import ElfImage
+
+    image = ElfImage.from_path(system_lib("libgcc_s.so.1"))
+    f = next(s for s in image.dynamic_symbols if s.name == "_Unwind_RaiseException" and s.defined)
+    code = disassemble(image, anchors=[f.value]).between(f.value, f.value + f.size)
+    return not any(i.flow is Flow.JMP and i.indirect for i in code)
 
 
 class Runner:
@@ -100,7 +118,7 @@ def test_overwritten_return_address(ss, section, mode):
     # the table.
     assert ss.original(section, "attack").stdout.endswith(OTHER_SITE)
     r = ss.run(mode, section, "attack")
-    if mode == "table" or (mode == "small_ring" and section == "deep"):
+    if mode == "table" or (mode == "small_ring" and section == "deep") or (section == "throw" and eh_return_by_ret()):
         assert r.returncode == 3 and r.stdout.endswith(OTHER_SITE), r
     else:
         assert r.returncode == -signal.SIGABRT and VIOLATION in r.stderr, r
@@ -118,7 +136,7 @@ def test_stack_pivot(ss, mode):
 
 
 def test_production_loader_ignores_the_debug_options(ss):
-    r = ss.run("shadow", "throw", "attack", BINCFI_DEBUG_RET="table", BINCFI_DEBUG_RING="16")
+    r = ss.run("shadow", "longjmp", "attack", BINCFI_DEBUG_RET="table", BINCFI_DEBUG_RING="16")
     assert r.returncode == -signal.SIGABRT and VIOLATION in r.stderr and b"debug options" not in r.stderr, r
 
 

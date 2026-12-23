@@ -236,7 +236,7 @@ static long s_processes() {
     for (int i = 0; i < 10; i++) {
         pid_t p;
         char *argv[] = {(char *)"true", nullptr};
-        if (posix_spawn(&p, "/usr/bin/true", nullptr, nullptr, argv, environ) == 0) {
+        if (posix_spawn(&p, "/bin/true", nullptr, nullptr, argv, environ) == 0) {
             int st;
             waitpid(p, &st, 0);
             c += 100 + WEXITSTATUS(st);
@@ -265,7 +265,13 @@ static const struct {
 };
 
 static void *other;  // a return address: a valid return target
-NOINLINE static void *where() { return __builtin_return_address(0); }
+// The empty asm with a memory clobber: GCC 15 found where() free of side effects and tested
+// `other` in landing() before the call, so a return to `other` would not reach the message
+// (Ubuntu 26.04). Not `noipa`, which GCC 7 ignores (openSUSE Leap 15.6), inlining where().
+NOINLINE static void *where() {
+    __asm__ volatile("" ::: "memory");
+    return __builtin_return_address(0);
+}
 NOINLINE static void landing() {
     void *x = where();  // `other` is this call's return address
     if (other) {

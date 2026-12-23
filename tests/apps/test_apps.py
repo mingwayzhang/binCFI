@@ -26,7 +26,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.apps.conftest import SCENARIOS, selected
+from tests.apps.conftest import NM_PLUGIN, SCENARIOS, SYSTEM_PATH, installed, selected
 
 pytestmark = pytest.mark.apps
 
@@ -83,7 +83,7 @@ printf 'b\na\nc\na\n' | sort | uniq -c | sort -rn | head -2
 ./check.sh
 ./child.sh x y
 perl -e 'system("sh", "-c", "echo from perl; ./check.sh") == 0 or die'
-python3 -I -c 'import subprocess; print(subprocess.run(["tr", "a-z", "A-Z"], input=b"py\n", capture_output=True).stdout.decode(), end="")'
+python3 -I -c 'import subprocess; print(subprocess.run(["tr", "a-z", "A-Z"], input=b"py\n", stdout=subprocess.PIPE).stdout.decode(), end="")'
 python3 -I -c 'import subprocess; subprocess.run(["./check.sh"], check=True)'
 env LC_ALL=C sh -c 'echo via env; ./check.sh'
 echo "$(cat child.sh | wc -l) lines"
@@ -321,6 +321,11 @@ def keys(tmp_path_factory) -> dict[str, bytes]:
     if shutil.which("ssh-keygen"):
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "tests", "-f", d / "id"], check=True)
         out["id"], out["id.pub"] = (d / "id").read_bytes(), (d / "id.pub").read_bytes()
+        # SSHSIG (-Y sign) is OpenSSH 8.1 and later (RHEL 8 has 8.0).
+        (d / "probe").write_bytes(b"x")
+        if subprocess.run(["ssh-keygen", "-Y", "sign", "-f", d / "id", "-n", "file", d / "probe"],
+                          capture_output=True).returncode == 0:
+            out["sshsig"] = b"yes"
     return out
 
 
@@ -360,23 +365,27 @@ def http_url(tmp_path_factory):
     server.shutdown()
 
 
+PROG = {name: progs[0] for name, (progs, _) in SCENARIOS.items()}
+
+
 def scenarios(keys: dict[str, bytes], http_url: str, made: dict[str, bytes]) -> list[Scenario]:
-    elf = CORPUS_PROGRAM.read_bytes() if CORPUS_PROGRAM.exists() else Path("/usr/bin/true").read_bytes()
+    elf = CORPUS_PROGRAM.read_bytes() if CORPUS_PROGRAM.exists() else Path(installed("true")).read_bytes()
     pdf = minimal_pdf([f"line {i} of the binCFI app suite" for i in range(30)])
     return [
-        Scenario("bash", "/usr/bin/bash", [["-c", BASH_SCRIPT]], outputs=["out.txt"]),
-        Scenario("children", "/usr/bin/bash", [["-c", CHILDREN_SCRIPT]], files={"child.sh": CHILD_SH.encode(), "check.sh": CHECK_SH.encode()},
+        Scenario("bash", PROG["bash"], [["-c", BASH_SCRIPT]], outputs=["out.txt"]),
+        Scenario("children", PROG["children"], [["-c", CHILDREN_SCRIPT]], files={"child.sh": CHILD_SH.encode(), "check.sh": CHECK_SH.encode()},
                  modes={"child.sh": 0o755, "check.sh": 0o755}),
-        Scenario("perl", "/usr/bin/perl", [["script.pl"]], files={"script.pl": PERL_SCRIPT.encode()},
+        Scenario("perl", PROG["perl"], [["script.pl"]], files={"script.pl": PERL_SCRIPT.encode()},
                  outputs=["out.txt"]),
-        Scenario("python3", "/usr/bin/python3.12", [["-I", "script.py"]], files={"script.py": PYTHON_SCRIPT.encode()},
+        Scenario("python3", PROG["python3"], [["-I", "script.py"]], files={"script.py": PYTHON_SCRIPT.encode()},
                  outputs=["out.json"]),
-        Scenario("vim", "/usr/bin/vim.basic",
+        Scenario("vim", PROG["vim"],
                  [["-es", "-u", "NONE", "-i", "NONE", "-N", "-c", "%s/foo/FOO/g", "-c", "g/^#/d", "-c", "sort u",
                    "-c", "2,4t$", "-c", "w out.txt", "-c", "q!", "in.txt"]],
                  files={"in.txt": VIM_INPUT}, outputs=["out.txt"]),
-        Scenario("git", "/usr/bin/git", [
-            ["init", "-q", "-b", "main", "repo"],
+        Scenario("git", PROG["git"], [
+            # not `init -b`: git < 2.28 (Ubuntu 20.04) has no -b; older gits ignore this key
+            ["-c", "init.defaultBranch=main", "init", "-q", "repo"],
             ["-C", "repo", "add", "a.txt", "b.txt"],
             ["-C", "repo", "commit", "-q", "-m", "first commit"],
             ["-C", "repo", "mv", "b.txt", "c.txt"],
@@ -386,19 +395,19 @@ def scenarios(keys: dict[str, bytes], http_url: str, made: dict[str, bytes]) -> 
             ["-C", "repo", "diff", "HEAD~1", "--stat"],
             ["-C", "repo", "rev-list", "--count", "HEAD"],
         ], files={"repo/a.txt": TEXT, "repo/b.txt": b"second\n"}, env=GIT_ENV),
-        Scenario("curl", "/usr/bin/curl", [
+        Scenario("curl", PROG["curl"], [
             ["-s", "-o", "page.txt", "-w", "%{http_code} %{size_download}\n", f"{http_url}/page.txt"],
             ["-s", f"{http_url}/index.html"],
             ["-s", "-o", "/dev/null", "-w", "%{http_code}\n", f"{http_url}/missing"],
         ], outputs=["page.txt"]),
         # <base href> keeps the references list the same in every scratch directory. Pages
         # fetched over HTTP make lynx run mailcap tests through sh (dash), followed protected.
-        Scenario("lynx", "/usr/bin/lynx", [
+        Scenario("lynx", PROG["lynx"], [
             ["-dump", "-width=80", "page.html"],
             ["-source", "page.html"],
             ["-dump", "-width=60", f"{http_url}/index.html"],
         ], files={"page.html": LYNX_PAGE}),
-        Scenario("openssl", "/usr/bin/openssl", [
+        Scenario("openssl", PROG["openssl"], [
             ["dgst", "-sha256", "data.txt"],
             ["dgst", "-sha512", "data.txt"],
             ["dgst", "-sha3-256", "data.txt"],
@@ -409,58 +418,58 @@ def scenarios(keys: dict[str, bytes], http_url: str, made: dict[str, bytes]) -> 
             ["dgst", "-sha256", "-sign", "key.pem", "-out", "sig.bin", "data.txt"],
             ["base64", "-in", "sig.bin"],
         ], files={"data.txt": TEXT, "key.pem": keys.get("key.pem", b"")}, outputs=["sig.bin", "data.enc"]),
-        Scenario("ssh", "/usr/bin/ssh", [["-G", "example.com"], ["-Q", "cipher"], ["-Q", "kex"]]),
-        Scenario("ssh-keygen", "/usr/bin/ssh-keygen", [
+        Scenario("ssh", PROG["ssh"], [["-G", "example.com"], ["-Q", "cipher"], ["-Q", "kex"]]),
+        Scenario("ssh-keygen", PROG["ssh-keygen"], [
             ["-l", "-f", "id.pub"],
             ["-y", "-f", "id"],
-            ["-Y", "sign", "-f", "id", "-n", "file", "data.txt"],
+            *([["-Y", "sign", "-f", "id", "-n", "file", "data.txt"]] if keys.get("sshsig") else []),
         ], files={"id": keys.get("id", b""), "id.pub": keys.get("id.pub", b""), "data.txt": TEXT},
-            outputs=["data.txt.sig"], modes={"id": 0o600}),
-        Scenario("pdftotext", "/usr/bin/pdftotext", [["-layout", "in.pdf", "out.txt"]],
+            outputs=["data.txt.sig"] if keys.get("sshsig") else [], modes={"id": 0o600}),
+        Scenario("pdftotext", PROG["pdftotext"], [["-layout", "in.pdf", "out.txt"]],
                  files={"in.pdf": minimal_pdf([f"line {i} of the binCFI app suite" for i in range(30)])},
                  outputs=["out.txt"]),
-        Scenario("pdfinfo", "/usr/bin/pdfinfo", [["in.pdf"]], files={"in.pdf": minimal_pdf(["one", "two"])}),
-        Scenario("objdump", "/usr/bin/objdump", [["-d", "-r", "-w", "prog"], ["-x", "prog"]], files={"prog": elf}),
-        Scenario("readelf", "/usr/bin/readelf", [["-aW", "prog"], ["--debug-dump=frames", "prog"]],
+        Scenario("pdfinfo", PROG["pdfinfo"], [["in.pdf"]], files={"in.pdf": minimal_pdf(["one", "two"])}),
+        Scenario("objdump", PROG["objdump"], [["-d", "-r", "-w", "prog"], ["-x", "prog"]], files={"prog": elf}),
+        Scenario("readelf", PROG["readelf"], [["-aW", "prog"], ["--debug-dump=frames", "prog"]],
                  files={"prog": elf}),
         # --plugin: BFD otherwise loads every plugin it finds, including LLVMgold, whose
         # libLLVM is too large to rewrite yet (src/bincfi/manifests/binutils.txt).
-        Scenario("nm", "/usr/bin/nm", [["--plugin", "/usr/lib/x86_64-linux-gnu/bfd-plugins/libdep.so", "-D",
+        Scenario("nm", PROG["nm"], [["--plugin", NM_PLUGIN, "-D",
                                          "--defined-only", "prog"]], files={"prog": elf}),
-        Scenario("as", "/usr/bin/x86_64-linux-gnu-as", [["-o", "x.o", "x.s"]], files={"x.s": AS_SOURCE},
+        Scenario("as", PROG["as"], [["-o", "x.o", "x.s"]], files={"x.s": AS_SOURCE},
                  outputs=["x.o"]),
-        Scenario("ld", "/usr/bin/x86_64-linux-gnu-ld.bfd", [["-o", "x", "x.o"]],
+        Scenario("ld", PROG["ld"], [["-o", "x", "x.o"]],
                  files={"x.o": _assembled(AS_SOURCE)}, outputs=["x"]),
         # C++ programs
-        Scenario("gdb", "/usr/bin/gdb", [["-nx", "-nh", "-batch", *(a for c in GDB_COMMANDS for a in ("-ex", c))]],
+        Scenario("gdb", PROG["gdb"], [["-nx", "-nh", "-batch", *(a for c in GDB_COMMANDS for a in ("-ex", c))]],
                  files={"prog": made.get("prog", b"")}, env={"DEBUGINFOD_URLS": ""}),
-        Scenario("apt-cache", "/usr/bin/apt-cache",
+        Scenario("apt-cache", PROG["apt-cache"],
                  [["policy", "coreutils"], ["show", "coreutils"], ["depends", "coreutils"], ["stats"]]),
-        Scenario("apt-config", "/usr/bin/apt-config", [["dump"]]),
-        Scenario("troff", "/usr/bin/troff", [["-Tutf8", "-mandoc", "page.1"], ["-Tps", "-mandoc", "page.1"]],
+        Scenario("apt-config", PROG["apt-config"], [["dump"]]),
+        Scenario("troff", PROG["troff"], [["-Tutf8", "-mandoc", "page.1"], ["-Tps", "-mandoc", "page.1"]],
                  files={"page.1": MAN_SOURCE}),
-        Scenario("grotty", "/usr/bin/grotty", [["page.troff"], ["-c", "page.troff"]],
+        Scenario("grotty", PROG["grotty"], [["page.troff"], ["-c", "page.troff"]],
                  files={"page.troff": made.get("page.troff", b"")}),
-        Scenario("tbl", "/usr/bin/tbl", [["page.1"]], files={"page.1": MAN_SOURCE}),
-        Scenario("eqn", "/usr/bin/eqn", [["-Tutf8", "page.1"], ["-Tps", "page.1"]], files={"page.1": MAN_SOURCE}),
-        Scenario("pic", "/usr/bin/pic", [["in.pic"]], files={"in.pic": PIC_SOURCE}),
-        Scenario("preconv", "/usr/bin/preconv", [["page.1"], ["-e", "latin1", "page.1"]], files={"page.1": MAN_SOURCE}),
-        Scenario("uconv", "/usr/bin/uconv", [
+        Scenario("tbl", PROG["tbl"], [["page.1"]], files={"page.1": MAN_SOURCE}),
+        Scenario("eqn", PROG["eqn"], [["-Tutf8", "page.1"], ["-Tps", "page.1"]], files={"page.1": MAN_SOURCE}),
+        Scenario("pic", PROG["pic"], [["in.pic"]], files={"in.pic": PIC_SOURCE}),
+        Scenario("preconv", PROG["preconv"], [["page.1"], ["-e", "latin1", "page.1"]], files={"page.1": MAN_SOURCE}),
+        Scenario("uconv", PROG["uconv"], [
             ["-f", "utf-8", "-t", "utf-16le", "-o", "out16.txt", "in.txt"],
             ["-f", "utf-8", "-t", "utf-8", "-x", "Any-Latin; Latin-ASCII", "in.txt"],
             ["-f", "utf-8", "-t", "iso-8859-1", "--callback", "substitute", "in.txt"],
         ], files={"in.txt": UCONV_INPUT}, outputs=["out16.txt"]),
-        Scenario("genrb", "/usr/bin/genrb", [["-q", "-d", ".", "root.txt"]], files={"root.txt": ICU_BUNDLE},
+        Scenario("genrb", PROG["genrb"], [["-q", "-d", ".", "root.txt"]], files={"root.txt": ICU_BUNDLE},
                  outputs=["root.res"]),
-        Scenario("derb", "/usr/bin/derb", [["-c", "root.res"]], files={"root.res": made.get("root.res", b"")}),
-        Scenario("sgdisk", "/usr/sbin/sgdisk", [SGDISK_CREATE, ["-p", "disk.img"], ["-i", "2", "disk.img"]],
+        Scenario("derb", PROG["derb"], [["-c", "root.res"]], files={"root.res": made.get("root.res", b"")}),
+        Scenario("sgdisk", PROG["sgdisk"], [SGDISK_CREATE, ["-p", "disk.img"], ["-i", "2", "disk.img"]],
                  files={"disk.img": bytes(4 << 20)}, outputs=["disk.img"]),
-        Scenario("pdftoppm", "/usr/bin/pdftoppm", [["-png", "-r", "40", "in.pdf", "page"]], files={"in.pdf": pdf},
+        Scenario("pdftoppm", PROG["pdftoppm"], [["-png", "-r", "40", "in.pdf", "page"]], files={"in.pdf": pdf},
                  outputs=["page-1.png"]),
-        Scenario("pdftocairo", "/usr/bin/pdftocairo", [["-svg", "in.pdf", "out.svg"]], files={"in.pdf": pdf},
+        Scenario("pdftocairo", PROG["pdftocairo"], [["-svg", "in.pdf", "out.svg"]], files={"in.pdf": pdf},
                  outputs=["out.svg"]),
-        Scenario("pdffonts", "/usr/bin/pdffonts", [["in.pdf"]], files={"in.pdf": pdf}),
-        Scenario("pdftohtml", "/usr/bin/pdftohtml", [["-stdout", "-i", "-noframes", "in.pdf"]], files={"in.pdf": pdf}),
+        Scenario("pdffonts", PROG["pdffonts"], [["in.pdf"]], files={"in.pdf": pdf}),
+        Scenario("pdftohtml", PROG["pdftohtml"], [["-stdout", "-i", "-noframes", "in.pdf"]], files={"in.pdf": pdf}),
     ]
 
 
@@ -484,7 +493,7 @@ def _run(sc: Scenario, workdir: Path, home: Path, launch, env_extra: dict[str, s
         (workdir / name).write_bytes(data)
         (workdir / name).chmod(sc.modes.get(name, 0o644))
     env = {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "PATH": SYSTEM_PATH,
         "HOME": str(home),
         "USER": os.environ.get("USER", "tests"),
         "LANG": "C.UTF-8",

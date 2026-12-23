@@ -7,13 +7,14 @@ import os
 from pathlib import Path
 
 import pytest
+from tests.system import resolver_jumps, system_lib
 
 from bincfi.analysis.eh import EhInfo
 from bincfi.disasm import Flow, disassemble
 from bincfi.elf import ElfImage
 from bincfi.elf.constants import R_X86_64_IRELATIVE, R_X86_64_RELATIVE
 
-LIBC = Path("/lib/x86_64-linux-gnu/libc.so.6")
+LIBC = system_lib("libc.so.6")
 LDSO = Path(os.path.realpath("/lib64/ld-linux-x86-64.so.2"))
 
 
@@ -123,7 +124,7 @@ def test_reachable_branch_into_an_instruction_wins(assemble):
         + """
     test %eax, %eax
     jne 1f
-    call die
+    call die@PLT  # SUSE's as gives a bare call R_X86_64_PC32, refused in a shared object (TC-5)
     .byte 0x05, 0x05, 0x05
 1:  mov %r10, %rdi
     ret
@@ -223,7 +224,10 @@ def test_system_modules(which, request):
     assert sum(g.end - g.start for g in dis.gaps) < 16  # glibc has almost no data in code
     insns = dis.insns
     assert all(a.end <= b.addr for a, b in zip(insns, insns[1:]))  # sorted, no overlap
-    assert any(i.mnemonic == ".byte" for i in insns)  # lock-prefix skips were found
+    # glibc up to 2.40 skips `lock` prefixes when single-threaded (docs/cases.md DIS-1); the
+    # disassembly must find them where the bytes show them
+    skips = sum(img.read(r.start, r.end - r.start).count(b"\x74\x01\xf0") for r in img.code_ranges)  # je .+1; lock
+    assert any(i.mnemonic == ".byte" for i in insns) or not skips
 
 
 def test_libc_exports_and_landing_pads_are_boundaries(libc_sweep):
@@ -236,4 +240,4 @@ def test_libc_exports_and_landing_pads_are_boundaries(libc_sweep):
 def test_ldso_resolver_jumps(ldso_sweep):
     _, _, dis = ldso_sweep
     r11 = [i for i in dis if i.flow is Flow.JMP and i.indirect and i.reg_ops == ("r11",)]
-    assert len(r11) == 6  # _dl_runtime_resolve_{fxsave,xsave,xsavec} and _dl_runtime_profile_*
+    assert len(r11) == resolver_jumps(LDSO) >= 4

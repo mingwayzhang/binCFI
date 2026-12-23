@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import pytest
+from tests.system import system_prog
 
 from bincfi import __version__
 from bincfi.cli import main
@@ -23,7 +24,7 @@ def test_analyze_summary_and_json(tmp_path, capsys: pytest.CaptureFixture[str]) 
     import json
 
     out = tmp_path / "ls.json"
-    assert main(["analyze", "/usr/bin/ls", "-o", str(out)]) == 0
+    assert main(["analyze", str(system_prog("ls")), "-o", str(out)]) == 0
     text = capsys.readouterr().out
     assert "pie" in text and "jump tables" in text
     data = json.loads(out.read_text())

@@ -59,6 +59,9 @@ def unwind_symbols(path: str) -> tuple[list[_Sym], tuple[int, int]]:
             for e in elf.get_dwarf_info(follow_links=False).EH_CFI_entries():
                 if type(e).__name__ == "FDE":
                     start, size = e.header["initial_location"], e.header["address_range"]
+                    if b"S" in (e.cie.header.get("augmentation") or b""):
+                        # DIS-2: a signal-frame FDE starts one byte before its code.
+                        start, size = start + 1, size - 1
                     syms.append(_sym(f"fde@{start:x}", start, size))
         dynsym = elf.get_section_by_name(".dynsym")
         for s in dynsym.iter_symbols() if dynsym else ():

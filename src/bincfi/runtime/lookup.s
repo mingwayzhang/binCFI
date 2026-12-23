@@ -114,9 +114,27 @@
 66:
 .endm
 
+# %rax = a target inside this module's span (module-relative) that is in none of its tables.
+# The span includes the holes between segments, and the kernel can put the vDSO in a hole of
+# an image it maps itself before the loader reserves the holes (docs/cases.md LDR-11): the
+# dispatcher in `slot` decides, finding this module (a miss again: `bad`) or the vDSO. Leaves
+# the translation in %rax; without a binCFI loader, `bad`.
+.macro BINCFI_INSIDE slot, bad
+	lea	__bincfi_base(%rip), %rcx
+	add	%rcx, %rax
+	mov	\slot(%rip), %rcx
+	test	%rcx, %rcx
+	jz	\bad
+	lea	-128(%rsp), %rsp
+	call	*%rcx
+	lea	128(%rsp), %rsp
+	test	%rax, %rax
+	jz	\bad
+.endm
+
 # %rax = absolute target. Leaves the absolute translated target in %rax, or jumps to
 # `other` (target outside this module, %rax unchanged) or `bad` (target inside this module
-# but not in the table). Clobbers %rcx, %rdx and flags.
+# but not in the table, %rax module-relative). Clobbers %rcx, %rdx and flags.
 .macro BINCFI_LOOKUP table, shift, mask, other, bad
 	lea	__bincfi_base(%rip), %rcx
 	sub	%rcx, %rax
@@ -148,7 +166,7 @@
 	mov	%rcx, -16(%rsp)
 	mov	%rdx, -24(%rsp)
 	mov	8(%rsp), %rax
-	BINCFI_LOOKUP \table, \shift, \mask, .Lbother\@, .Lbbad\@
+	BINCFI_LOOKUP \table, \shift, \mask, .Lbother\@, .Lbinside\@
 .Lbfound\@:
 	mov	%rax, 8(%rsp)
 	mov	-8(%rsp), %rax
@@ -157,6 +175,9 @@
 	ret
 .Lbother\@:
 	BINCFI_OTHER \slot, .Lbbad\@
+	jmp	.Lbfound\@
+.Lbinside\@:
+	BINCFI_INSIDE \slot, .Lbbad\@
 	jmp	.Lbfound\@
 .Lbbad\@:
 	lea	\kind(%rip), %rdi
@@ -289,7 +310,7 @@ __bincfi_ss_push:
 .if \both
 	BINCFI_LOOKUP __bincfi_mtt_call, __bincfi_call_shift, __bincfi_call_mask, .Ljother\@, .Ljret\@
 .else
-	BINCFI_LOOKUP __bincfi_mtt_call, __bincfi_call_shift, __bincfi_call_mask, .Ljother\@, .Ljbad\@
+	BINCFI_LOOKUP __bincfi_mtt_call, __bincfi_call_shift, __bincfi_call_mask, .Ljother\@, .Ljinside\@
 .endif
 .Ljfound\@:					# %rax = translation: go there
 	mov	%rax, 8(%rsp)
@@ -325,11 +346,14 @@ __bincfi_ss_push:
 .if \both
 .Ljret\@:					# not a CALL-class target: a return split into
 	mov	8(%rsp), %rax			# pop and jmp, longjmp, a context switch
-	BINCFI_LOOKUP __bincfi_mtt_ret, __bincfi_ret_shift, __bincfi_ret_mask, .Ljbad\@, .Ljbad\@
+	BINCFI_LOOKUP __bincfi_mtt_ret, __bincfi_ret_shift, __bincfi_ret_mask, .Ljbad\@, .Ljinside\@
 	jmp	.Ljfound\@
 .endif
 .Ljother\@:					# another module: the dispatcher's translation
 	BINCFI_OTHER \slot, .Ljbad\@
+	jmp	.Ljfound\@
+.Ljinside\@:					# in a hole of this module's span (the vDSO)?
+	BINCFI_INSIDE \slot, .Ljbad\@
 	jmp	.Ljfound\@
 .Ljbad\@:
 	lea	\kind(%rip), %rdi

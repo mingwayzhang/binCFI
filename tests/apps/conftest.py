@@ -29,51 +29,84 @@ SRC = Path(__file__).resolve().parents[2] / "src" / "bincfi"
 CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "bincfi" / "test-apps"
 SYSTEM_LOADER = Path("/lib64/ld-linux-x86-64.so.2")
 
-B = "/usr/bin/"
+# The scenarios' PATH: the system's directories only (inside a distribution root the test
+# environment's own bin directory comes first, and its python3 is in no store).
+SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+def installed(*names: str) -> str:
+    """The first of `names` that exists: an absolute path, or a program name looked up in
+    the system's bin and sbin directories (Debian 11 keeps bash and grep in /bin, RHEL
+    sgdisk in /usr/sbin). Otherwise the first candidate, and its scenario skips."""
+    cands = [n if n.startswith("/") else d + n for n in names
+             for d in (("",) if n.startswith("/") else ("/usr/bin/", "/bin/", "/usr/sbin/", "/sbin/"))]
+    return next((c for c in cands if os.path.exists(c)), cands[0])
+
+
+def _python() -> str:
+    """The system's python3 (python3.12 on Ubuntu 24.04, python3.6 on RHEL 8, ...)."""
+    p = os.path.realpath("/usr/bin/python3")
+    return p if os.path.exists(p) else "/usr/bin/python3.12"
+
+
+PYTHON = _python()
+# A BFD plugin for nm's --plugin: libdep (binutils >= 2.36), else gcc's LTO plugin.
+NM_PLUGIN = next(
+    (p for g in ("/usr/lib/x86_64-linux-gnu/bfd-plugins/libdep.so", "/usr/lib64/bfd-plugins/libdep.so",
+                 "/usr/lib/gcc/x86_64-linux-gnu/*/liblto_plugin.so", "/usr/libexec/gcc/x86_64-*-linux/*/liblto_plugin.so",
+                 "/usr/lib64/gcc/x86_64-suse-linux/*/liblto_plugin.so")
+     for p in sorted(glob.glob(g))),
+    "/usr/lib/x86_64-linux-gnu/bfd-plugins/libdep.so",
+)
+
 # Per scenario: the programs it runs protected (the ones not installed are skipped,
 # tests/apps/README.md) and the modules they load with dlopen: a built-in manifest name
-# (src/bincfi/manifests) or a glob. test_apps.py checks that each scenario's program is listed.
+# (src/bincfi/manifests) or a glob. The first program is the one the scenario runs
+# (test_apps.py). Paths are resolved for the system the suite runs on (installed()).
 SCENARIOS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
-    "bash": ((B + "bash",), ()),
+    "bash": ((installed("bash"),), ()),
     # M5: children followed through exec; python3's subprocess needs lib-dynload modules
     # (not the whole python3 manifest: on GitHub's runners its dist-packages glob reaches
     # lldb, i.e. libLLVM and libclang-cpp).
-    "children": (tuple(B + p for p in ("bash", "dash", "sort", "uniq", "head", "grep", "tr", "env", "wc", "cat",
-                                       "perl", "python3.12")), ("/usr/lib/python3.12/lib-dynload/*.so",)),
-    "perl": ((B + "perl",), ("perl",)),
-    "python3": ((B + "python3.12",), ("python3",)),
-    "vim": ((B + "vim.basic",), ()),
-    "git": ((B + "git",), ()),
-    "curl": ((B + "curl",), ()),
-    "lynx": ((B + "lynx", B + "dash"), ()),  # dash: mailcap tests run through sh
-    "openssl": ((B + "openssl",), ()),
-    "ssh": ((B + "ssh",), ()),
-    "ssh-keygen": ((B + "ssh-keygen",), ()),
-    "pdftotext": ((B + "pdftotext",), ()),
-    "pdfinfo": ((B + "pdfinfo",), ()),
-    "objdump": ((B + "objdump",), ("binutils",)),
-    "readelf": ((B + "readelf",), ("binutils",)),
-    "nm": ((B + "nm",), ("binutils",)),
-    "as": ((B + "x86_64-linux-gnu-as",), ("binutils",)),
-    "ld": ((B + "x86_64-linux-gnu-ld.bfd",), ("binutils",)),
+    "children": (tuple(installed(p) for p in ("bash", "dash", "sort", "uniq", "head", "grep", "tr", "env", "wc", "cat",
+                                              "perl")) + (PYTHON,),
+                 (f"/usr/lib*/{os.path.basename(PYTHON)}/lib-dynload/*.so",)),
+    "perl": ((installed("perl"),), ("perl",)),
+    "python3": ((PYTHON,), ("python3",)),
+    "vim": ((installed("vim.basic", "vim"),), ()),
+    "git": ((installed("git"),), ()),
+    "curl": ((installed("curl"),), ()),
+    "lynx": ((installed("lynx"), installed("dash")), ()),  # dash: mailcap tests run through sh
+    "openssl": ((installed("openssl"),), ()),
+    "ssh": ((installed("ssh"),), ()),
+    "ssh-keygen": ((installed("ssh-keygen"),), ()),
+    "pdftotext": ((installed("pdftotext"),), ()),
+    "pdfinfo": ((installed("pdfinfo"),), ()),
+    "objdump": ((installed("objdump"),), ("binutils",)),
+    "readelf": ((installed("readelf"),), ("binutils",)),
+    "nm": ((installed("nm"),), ("binutils",)),
+    "as": ((installed("x86_64-linux-gnu-as", "as"),), ("binutils",)),
+    "ld": ((installed("x86_64-linux-gnu-ld.bfd", "ld.bfd"),), ("binutils",)),
     # C++ programs (libstdc++ under real workloads: STL, exceptions, iostreams, locales)
-    "gdb": ((B + "gdb",), ("gconv",)),  # gconv: iconv
-    "apt-cache": ((B + "apt-cache",), ()),
-    "apt-config": ((B + "apt-config",), ()),
-    "troff": ((B + "troff",), ()),
-    "grotty": ((B + "grotty",), ()),
-    "tbl": ((B + "tbl",), ()),
-    "eqn": ((B + "eqn",), ()),
-    "pic": ((B + "pic",), ()),
-    "preconv": ((B + "preconv",), ("gconv",)),
-    "uconv": ((B + "uconv",), ()),
-    "genrb": ((B + "genrb",), ()),
-    "derb": ((B + "derb",), ()),
-    "sgdisk": (("/usr/sbin/sgdisk",), ()),
-    "pdftoppm": ((B + "pdftoppm",), ()),
-    "pdftocairo": ((B + "pdftocairo",), ()),
-    "pdffonts": ((B + "pdffonts",), ()),
-    "pdftohtml": ((B + "pdftohtml",), ()),
+    # gconv: iconv; libdebuginfod: elfutils 0.178's libdw loads it with dlopen (Fedora 30);
+    # lib-dynload: the embedded Python's extension modules, where Fedora keeps _heapq & co.
+    "gdb": ((installed("gdb"),), ("gconv", "/usr/lib64/libdebuginfod-*.so", "/usr/lib*/python3*/lib-dynload/*.so")),
+    "apt-cache": ((installed("apt-cache"),), ()),
+    "apt-config": ((installed("apt-config"),), ()),
+    "troff": ((installed("troff"),), ()),
+    "grotty": ((installed("grotty"),), ()),
+    "tbl": ((installed("tbl"),), ()),
+    "eqn": ((installed("eqn"),), ()),
+    "pic": ((installed("pic"),), ()),
+    "preconv": ((installed("preconv"),), ("gconv",)),
+    "uconv": ((installed("uconv"),), ()),
+    "genrb": ((installed("genrb"),), ()),
+    "derb": ((installed("derb"),), ()),
+    "sgdisk": ((installed("sgdisk"),), ()),
+    "pdftoppm": ((installed("pdftoppm"),), ()),
+    "pdftocairo": ((installed("pdftocairo"),), ()),
+    "pdffonts": ((installed("pdffonts"),), ()),
+    "pdftohtml": ((installed("pdftohtml"),), ()),
 }
 
 

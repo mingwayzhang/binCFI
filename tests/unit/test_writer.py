@@ -9,6 +9,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from tests.system import system_prog
 
 from bincfi.elf import ElfImage
 from bincfi.elf import constants as C
@@ -29,9 +30,9 @@ def add_inert_segment(src: Path, dst: Path) -> bytes:
     return original
 
 
-@pytest.mark.parametrize("program", ["/usr/bin/echo", "/usr/bin/ls"])
+@pytest.mark.parametrize("program", ["echo", "ls"])
 def test_rewritten_file_keeps_original_bytes(tmp_path, program):
-    src, dst = Path(program), tmp_path / Path(program).name
+    src, dst = system_prog(program), tmp_path / program
     original = add_inert_segment(src, dst)
     out = dst.read_bytes()
     before = ElfImage(original, src)
@@ -69,7 +70,7 @@ def test_rewritten_file_keeps_original_bytes(tmp_path, program):
 
 
 def test_cet_feature_bits_are_cleared(tmp_path):
-    src = Path("/usr/bin/true")
+    src = system_prog("true")
     if not ElfImage.from_path(src).x86_features & 3:
         pytest.skip("system binaries are not built with IBT/SHSTK")
     dst = tmp_path / "true"
@@ -78,7 +79,7 @@ def test_cet_feature_bits_are_cleared(tmp_path):
 
 
 def test_rejects_segments_below_the_image(tmp_path):
-    src = Path("/usr/bin/true")
+    src = system_prog("true")
     seg = writer.NewSegment(0x1000, 0x400, b"x", 0, 1)
     with pytest.raises(writer.ElfWriteError):
         writer.build(src.read_bytes(), seg)

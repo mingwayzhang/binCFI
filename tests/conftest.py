@@ -6,6 +6,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from tests.system import GLIBC_COMPANIONS, system_lib
 
 CORPUS_DIR = Path(__file__).parent / "corpus"
 CORPUS_BUILD = CORPUS_DIR / "build"
@@ -87,7 +88,7 @@ def assemble(tmp_path_factory: pytest.TempPathFactory):
     workdir = tmp_path_factory.mktemp("asm")
     counter = iter(range(1_000_000))
 
-    def build(source: str, kind: str = "shared") -> Path:
+    def build(source: str, kind: str = "shared", ldflags: tuple[str, ...] = ()) -> Path:
         n = next(counter)
         src, obj, out = workdir / f"t{n}.s", workdir / f"t{n}.o", workdir / f"t{n}.elf"
         src.write_text(source)
@@ -97,14 +98,14 @@ def assemble(tmp_path_factory: pytest.TempPathFactory):
             "exec": ["-static", "-e", "_start"],
             "static-pie": ["-pie", "--no-dynamic-linker", "-e", "_start"],
         }[kind]
-        subprocess.run(["ld", *flags, "--eh-frame-hdr", "-z", "noexecstack", "-o", out, obj], check=True)
+        subprocess.run(["ld", *flags, *ldflags, "--eh-frame-hdr", "-z", "noexecstack", "-o", out, obj], check=True)
         return out
 
     return build
 
 
 SYSTEM_LOADER = Path("/lib64/ld-linux-x86-64.so.2")
-SYSTEM_LIBC = Path("/lib/x86_64-linux-gnu/libc.so.6")
+SYSTEM_LIBC = system_lib("libc.so.6")
 
 
 class CfiRuntime:
@@ -169,5 +170,7 @@ def cfi_runtime(tmp_path_factory: pytest.TempPathFactory) -> CfiRuntime:
     (short / "ld").symlink_to(loader)
     rt = CfiRuntime(loader, d / "store", short / "ld")
     rt.put(SYSTEM_LIBC)
+    for companion in GLIBC_COMPANIONS:
+        rt.put(companion)
     yield rt
     shutil.rmtree(short)

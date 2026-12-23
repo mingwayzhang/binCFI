@@ -1,3 +1,7 @@
-# Python's extension modules, loaded with dlopen on import (Ubuntu 24.04 layout).
+# Python's extension modules, loaded with dlopen on import.
+# Debian, Ubuntu
 /usr/lib/python3*/lib-dynload/*.so
 /usr/lib/python3/dist-packages/**/*.so
+# RHEL, Fedora, Amazon Linux, openSUSE
+/usr/lib64/python3*/lib-dynload/*.so
+/usr/lib64/python3*/site-packages/**/*.so

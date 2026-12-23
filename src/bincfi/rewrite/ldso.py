@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import functools
 import importlib.resources
+import os
 import re
 import shutil
 import subprocess
@@ -58,7 +59,6 @@ CFLAGS = [
     "-fno-stack-protector",
     "-fno-asynchronous-unwind-tables",
     "-fno-exceptions",
-    "-fcf-protection=none",
     "-fno-jump-tables",
     "-mgeneral-regs-only",
     "-Wall",
@@ -73,6 +73,20 @@ _FORBIDDEN = re.compile(r"\.(comm|lcomm|local)\b|@GOTPCREL|@GOTOFF|@TPOFF|@GOT\b
 
 class RuntimeBuildError(Exception):
     pass
+
+
+@functools.lru_cache(maxsize=4)
+def _cflags(gcc: str) -> list[str]:
+    """CFLAGS plus `-fcf-protection=none` where gcc knows the option: GCC 7 (openSUSE Leap 15)
+    predates CET and rejects it, and emits no CET code anyway."""
+    r = subprocess.run([gcc, "-fcf-protection=none", "-E", "-x", "c", "-o", os.devnull, os.devnull], capture_output=True)
+    return [*CFLAGS, "-fcf-protection=none"] if r.returncode == 0 else list(CFLAGS)
+
+
+# A call through the GOT to a function rt.c defines itself: with -fno-plt, GCC 16 calls the
+# `memcpy` it emits for a struct copy as `call *memcpy@GOTPCREL(%rip)`, without the hidden
+# visibility of rt.c's own memcpy (Fedora 45). It becomes a direct call.
+_GOT_CALL = re.compile(r"\b(call|jmp)\s+\*([A-Za-z_][\w.]*)@GOTPCREL\(%rip\)")
 
 
 def is_ldso(image: ElfImage) -> bool:
@@ -96,13 +110,16 @@ def runtime_source(state_size: int = STATE_PAGES * PAGE) -> str:
         src = Path(tmp) / "rt.c"
         out = Path(tmp) / "rt.s"
         src.write_text(pkg.joinpath("rt.c").read_text())
-        r = subprocess.run([gcc, *CFLAGS, f"-DSTATE_SIZE={state_size}", "-S", "-o", out, src], capture_output=True, text=True)
+        r = subprocess.run([gcc, *_cflags(gcc), f"-DSTATE_SIZE={state_size}", "-S", "-o", out, src], capture_output=True, text=True)
         if r.returncode != 0:
             raise RuntimeBuildError(f"compiling rt.c failed:\n{r.stderr}")
+        text = out.read_text().splitlines()
+        defined = {m.group(1) for line in text if (m := re.match(r"([A-Za-z_][\w.]*):", line))}
         lines = []
-        for line in out.read_text().splitlines():
+        for line in text:
             if _DROP.match(line):
                 continue
+            line = _GOT_CALL.sub(lambda m: f"{m.group(1)}\t{m.group(2)}" if m.group(2) in defined else m.group(0), line)
             if _FORBIDDEN.search(line):
                 raise RuntimeBuildError(f"rt.c must not need relocations or writable data: {line.strip()}")
             line = line.replace("@PLT", "")

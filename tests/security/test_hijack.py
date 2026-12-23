@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 
 from bincfi.rewrite.rewriter import rewrite
+from tests.system import CF_PROTECTION, DL_LIBS, system_lib
 
 SOURCE = r"""
 #define _GNU_SOURCE
@@ -101,18 +102,40 @@ __attribute__((used)) void second_pass(void) {
 
 static volatile int offset = 4; /* not a constant: the compiler cannot fold f+4 */
 
-__attribute__((noinline)) int add(int a, int b) { return a + b; }
+__attribute__((used, noreturn)) static void landing_body(void) {
+    say("landed\n");
+    _exit(0);
+}
+
+/* The victims start with a 4-byte endbr64 whatever the compiler (GCC 7 emits none: docs/cases.md
+ * TC-4), so f+4 is the first instruction of the body. */
+__asm__(
+    "    .text\n"
+    "    .globl add\n"
+    "    .type add, @function\n"
+    "add:\n"
+    "    .cfi_startproc\n"
+    "    .byte 0xf3, 0x0f, 0x1e, 0xfa\n"  /* endbr64 */
+    "    lea (%rdi,%rsi), %eax\n"
+    "    ret\n"
+    "    .cfi_endproc\n"
+    "    .size add, .-add\n"
+    "    .globl landing\n"
+    "    .type landing, @function\n"
+    "landing:\n"
+    "    .cfi_startproc\n"
+    "    .byte 0xf3, 0x0f, 0x1e, 0xfa\n"
+    "    jmp landing_body\n"
+    "    .cfi_endproc\n"
+    "    .size landing, .-landing\n");
+int add(int a, int b);
+void landing(void);
 
 /* A function pointer corrupted to point past add's endbr64, into its body. */
 static int fp_into_body(void) {
     int (*fp)(int, int) = (int (*)(int, int))((char *)add + offset);
     say(fp(2, 3) == 5 ? "body ran\n" : "wrong\n");
     return 0;
-}
-
-__attribute__((noinline)) void landing(void) {
-    say("landed\n");
-    _exit(0);
 }
 
 /* A return address overwritten with an address inside landing(), past its endbr64. */
@@ -122,11 +145,12 @@ static int ret_into_body(void) {
     return 1;
 }
 
-/* A return into another module: libc's _exit, which is not a return target there. Looked
- * up at run time: `&_exit` in a non-PIE program is the program's own canonical PLT entry, a
- * code-pointer constant there. */
-static int ret_into_libc(void) {
-    smash(dlsym(RTLD_DEFAULT, "_exit"));
+/* A return into another module: a libc function that ends the process and is not a return
+ * target there (`name`, chosen by the test: _exit, or exit where _exit follows a call to a
+ * noreturn function). Looked up at run time: `&_exit` in a non-PIE program is the program's
+ * own canonical PLT entry, a code-pointer constant there. */
+static int ret_into_libc(const char *name) {
+    smash(dlsym(RTLD_DEFAULT, name));
     return 1;
 }
 
@@ -144,7 +168,7 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "fp")) return fp_into_body();
     if (!strcmp(argv[1], "ret")) return ret_into_body();
     if (!strcmp(argv[1], "icall-ra")) { icall_return_address(); return 1; }
-    if (!strcmp(argv[1], "ret-libc")) return ret_into_libc();
+    if (!strcmp(argv[1], "ret-libc")) return argc > 2 ? ret_into_libc(argv[2]) : 2;
     if (!strcmp(argv[1], "tail-ra")) { tail_return_address(); return 1; }
     if (!strcmp(argv[1], "tail-libc")) return tail_into_libc();
     return 2;
@@ -157,7 +181,7 @@ VARIANTS = {
     "nopie-O0": ["-O0", "-fno-pie", "-no-pie"],
     "nopie-O2": ["-O2", "-fno-pie", "-no-pie"],
 }
-FLAGS = ["-fcf-protection=full", "-fno-stack-protector"]
+FLAGS = [*CF_PROTECTION, "-fno-stack-protector"]
 
 
 @pytest.fixture(scope="module")
@@ -170,15 +194,31 @@ def programs(tmp_path_factory: pytest.TempPathFactory, cfi_runtime) -> dict[str,
     out = {}
     for name, flags in VARIANTS.items():
         exe = d / f"hijack-{name}"
-        subprocess.run(["gcc", *flags, *FLAGS, "-o", exe, src], check=True)
+        subprocess.run(["gcc", *flags, *FLAGS, "-o", exe, src, *DL_LIBS], check=True)
         copy = d / f"hijack-{name}.cfi"
         rewrite(exe, copy, interp=str(cfi_runtime.short_loader))  # started by the kernel
         out[name] = (exe, copy)
     return out
 
 
-def run(path: Path, arg: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
-    return subprocess.run([str(path), arg], capture_output=True, timeout=30, check=False, env=env)
+def run(path: Path, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run([str(path), *args], capture_output=True, timeout=30, check=False, env=env)
+
+
+@pytest.fixture(scope="module")
+def ret_victim() -> str:
+    """A libc function that ends the process and is not in libc's RET table. `_exit` is in it
+    where the function before it ends with a call to a noreturn function (Debian 13's and
+    Fedora 45's `_Fork` with `call __stack_chk_fail`): that call's return address is `_exit`
+    (docs/cases.md, "Open cases and explained residue")."""
+    from bincfi.analysis.module import analyze
+    from bincfi.analysis.targets import TargetClass as T
+    from bincfi.elf import ElfImage
+
+    a = analyze(ElfImage.from_path(system_lib("libc.so.6")))
+    names = {s.name: s.value for s in a.image.dynamic_symbols if s.defined}
+    ret = T.RA | T.EH | T.CK | T.CC
+    return next(n for n in ("_exit", "exit", "quick_exit") if n in names and not a.targets.classes.get(names[n], 0) & ret)
 
 
 @pytest.mark.parametrize("variant", VARIANTS)
@@ -202,19 +242,19 @@ def test_hijack_is_stopped(programs, cfi_runtime, variant, scenario, branch, ori
 
 
 @pytest.mark.parametrize("variant", VARIANTS)
-def test_return_into_another_module_is_stopped(programs, cfi_runtime, variant):
+def test_return_into_another_module_is_stopped(programs, cfi_runtime, variant, ret_victim):
     """With ld.so and libc rewritten, a return into libc's _exit (an exported function, not a
     return target) is checked against libc's RET table by the loader's dispatcher."""
     exe, copy = programs[variant]
-    before = run(exe, "ret-libc")
+    before = run(exe, "ret-libc", ret_victim)
     assert (before.returncode, before.stdout) == (0, b""), before
-    after = cfi_runtime.run([copy, "ret-libc"])
+    after = cfi_runtime.run([copy, "ret-libc", ret_victim])
     assert after.returncode == -signal.SIGABRT, after
     assert b"binCFI: CFI violation: ret at 0x" in after.stderr, after.stderr
 
 
 @pytest.mark.parametrize("variant", VARIANTS)
-def test_whole_process_hijacks_are_stopped(programs, cfi_runtime, variant):
+def test_whole_process_hijacks_are_stopped(programs, cfi_runtime, variant, ret_victim):
     """The original program run under the binCFI loader: it is swapped for its store copy when
     ld.so opens it, and every hijack ends in a violation without any other warning."""
     exe, _ = programs[variant]
@@ -226,7 +266,7 @@ def test_whole_process_hijacks_are_stopped(programs, cfi_runtime, variant):
         ("ret-libc", "ret"),
         ("tail-ra", "tail call"),
     ]:
-        after = cfi_runtime.run([exe, scenario])
+        after = cfi_runtime.run([exe, scenario, *([ret_victim] if scenario == "ret-libc" else [])])
         assert after.returncode == -signal.SIGABRT, (scenario, after)
         assert after.stderr.startswith(f"binCFI: CFI violation: {branch} at 0x".encode()), (scenario, after.stderr)
 
