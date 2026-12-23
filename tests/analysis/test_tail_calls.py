@@ -14,13 +14,14 @@ import os
 from pathlib import Path
 
 import pytest
+from tests.system import system_lib
 
 from bincfi.analysis.module import analyze
 from bincfi.analysis.targets import BranchKind
 from bincfi.elf import ElfImage
 from tests.groundtruth import debug_file_for, function_ranges, tail_call_returns
 
-LIBC = Path("/lib/x86_64-linux-gnu/libc.so.6")
+LIBC = system_lib("libc.so.6")
 LDSO = Path(os.path.realpath("/lib64/ld-linux-x86-64.so.2"))
 JUMPS = (BranchKind.IJ, BranchKind.TAIL, BranchKind.JTAB)
 RETURN_LIKE = ("__longjmp", "__longjmp_cancel", "____longjmp_chk", "__setcontext", "__swapcontext", "__vfork")

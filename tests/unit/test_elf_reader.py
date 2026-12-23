@@ -9,12 +9,13 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from tests.system import system_lib, system_prog
 
 from bincfi.elf import ElfImage, UnsupportedBinary
 from bincfi.elf import constants as C
 
-LS = Path("/usr/bin/ls")
-LIBC = Path("/lib/x86_64-linux-gnu/libc.so.6")
+LS = system_prog("ls")
+LIBC = system_lib("libc.so.6")
 LDSO = Path(os.path.realpath("/lib64/ld-linux-x86-64.so.2"))
 SYSTEM_BINARIES = [LS, LIBC, LDSO]
 
@@ -52,11 +53,16 @@ def test_build_id_matches_readelf(system_image: ElfImage) -> None:
 def test_relocation_count_matches_readelf(system_image: ElfImage) -> None:
     out = readelf("-r", str(system_image.path))
     expected = 0
-    for header, count in re.findall(r"Relocation section '([^']+)' at offset \S+ contains (\d+) entr", out):
+    relr = 0
+    for header, count, located in re.findall(
+        r"Relocation section '([^']+)' at offset \S+ contains (\d+) entr\w+(?: which relocate (\d+) locations)?", out
+    ):
         if header.startswith(".relr"):
+            relr += int(located or 0)  # binutils >= 2.44 gives the count in the header
             continue
         expected += int(count)
-    expected += sum(int(n) for n in re.findall(r"^\s*(\d+) offsets", out, re.M))
+    # binutils < 2.44 lists RELR entries as "N offsets" lines instead
+    expected += relr or sum(int(n) for n in re.findall(r"^\s*(\d+) offsets", out, re.M))
     assert len(system_image.relocations) == expected
 
 
@@ -64,18 +70,23 @@ def test_relr_relocations_point_into_the_module() -> None:
     _require(LIBC)
     libc = ElfImage.from_path(LIBC)
     relr = [r for r in libc.relocations if r.table == "RELR"]
-    assert relr, "Ubuntu 24.04 libc uses DT_RELR"
+    if not relr:
+        pytest.skip("this libc is not linked with DT_RELR (Ubuntu's is from glibc 2.36 on)")
     assert all(r.type == C.R_X86_64_RELATIVE for r in relr)
     assert all(libc.is_mapped(r.addend) for r in relr)
 
 
 def test_needed_and_flags() -> None:
+    """Checked against readelf: distributions differ in hardening (Debian and SUSE do not link
+    ls with BIND_NOW; Ubuntu 26.04's ls is the Rust coreutils, without CET marks)."""
     _require(LS)
     ls = ElfImage.from_path(LS)
     assert "libc.so.6" in ls.needed
-    assert ls.bind_now
-    assert ls.x86_features & C.GNU_PROPERTY_X86_FEATURE_1_IBT
-    assert ls.x86_features & C.GNU_PROPERTY_X86_FEATURE_1_SHSTK
+    dyn = readelf("-d", str(LS))
+    assert ls.bind_now == bool(re.search(r"\(BIND_NOW\)|Flags:.*\bNOW\b|FLAGS_1\).*\bNOW\b", dyn))
+    notes = readelf("-n", str(LS))
+    assert bool(ls.x86_features & C.GNU_PROPERTY_X86_FEATURE_1_IBT) == bool(re.search(r"x86 feature: .*IBT", notes))
+    assert bool(ls.x86_features & C.GNU_PROPERTY_X86_FEATURE_1_SHSTK) == bool(re.search(r"x86 feature: .*SHSTK", notes))
 
 
 def test_code_ranges(system_image: ElfImage) -> None:
@@ -114,7 +125,7 @@ def test_exported_functions_include_libc_api() -> None:
     _require(LIBC)
     libc = ElfImage.from_path(LIBC)
     names = {s.name for s in libc.exported_functions}
-    assert {"printf", "qsort", "system", "dlopen"} <= names
+    assert {"printf", "qsort", "system"} <= names  # and dlopen from glibc 2.34 on (before: libdl)
     assert all(libc.in_code(s.value) for s in libc.exported_functions if s.type == "STT_FUNC")
 
 

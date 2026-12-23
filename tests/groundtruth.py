@@ -176,6 +176,8 @@ def corpus_truth(gt_path: Path) -> Truth:
             continue
         symtab = elf.get_section(sec["sh_link"])
         applies_to = elf.get_section(sec["sh_info"])
+        if not applies_to["sh_flags"] & C.SHF_ALLOC:
+            continue  # never loaded, so never a run-time pointer (RHEL's annobin notes: TC-3)
         in_text = bool(applies_to["sh_flags"] & C.SHF_EXECINSTR)
         for r in sec.iter_relocations():
             sym = symtab.get_symbol(r["r_info_sym"])

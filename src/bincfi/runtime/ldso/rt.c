@@ -52,8 +52,8 @@ enum {
 enum { ARCH_SET_GS = 0x1001 };
 enum { MAP_PRIVATE = 2, MAP_ANONYMOUS = 0x20, MAP_NORESERVE = 0x4000, MAP_FIXED_NOREPLACE = 0x100000 };
 enum { SYS_getrandom = 318 };
-enum { PROT_READ = 1, PROT_WRITE = 2, PROT_EXEC = 4 };
-enum { ESRCH = 3, EACCES = 13 };
+enum { PROT_NONE = 0, PROT_READ = 1, PROT_WRITE = 2, PROT_EXEC = 4 };
+enum { ESRCH = 3, EACCES = 13, EEXIST = 17 };
 enum { O_RDONLY = 0, O_WRONLY = 1, O_CREAT = 0x40, O_APPEND = 0x400, O_CLOEXEC = 0x80000 };
 enum { AT_FDCWD = -100 };
 enum { AT_PHDR = 3, AT_PHNUM = 5, AT_BASE = 7, AT_ENTRY = 9, AT_SECURE = 23, AT_EXECFN = 31, AT_SYSINFO_EHDR = 33 };
@@ -65,6 +65,7 @@ enum { PAGE = 4096 };
 #define FLAG_FFI 8    /* header flags: libffi, closure entries in ffi[] (rewrite/libffi.py) */
 #define FLAG_GS 16    /* header flags: the module writes %gs (the shadow stack goes off when it loads) */
 #define FLAG_DEBUG 32 /* header flags: this runtime honours BINCFI_DEBUG_RET and BINCFI_DEBUG_RING */
+#define FLAG_FFI_CARRY 64 /* libffi before 3.3: ffi[0] takes CF; ffi[1], ffi[2]: stc, clc stubs to it */
 #define MAP_FFI 0x1000000 /* mmap flags bit libffi's copy sets on its requests (rewrite/libffi.py) */
 #define STATE_MAGIC 0x5254494643424eUL /* "NBCFITR" */
 
@@ -144,6 +145,9 @@ struct state {
     i32 pad1;
     u64 ring_bytes;  /* a ring's size for the main thread and clone() threads */
     u64 debug_ring;  /* BINCFI_DEBUG_RING (debug loaders only): every ring's size; 0: not set */
+    u64 vdso_lo, vdso_hi; /* the vDSO's pages (add_mod splits an image's entry around them) */
+    const char **argv0_slot; /* `ld.so --argv0 A PROG`: the program's argv[0] slot, set to */
+    const char *argv0;       /* argv0 when the program is opened (rt_openat; LDR-13) */
 };
 /* struct state is read-only except during an update; the last page of the area stays
    writable and holds the lock that serialises updates (ld.so's own hooks run under its load
@@ -331,6 +335,17 @@ static void remove_range(struct state *s, u64 lo, u64 hi) {
 }
 
 static void add_mod(struct state *s, const struct mod *m) {
+    /* The kernel can put the vDSO in a hole of an image it maps itself (a static-pie, this
+       loader) before rt_init reserves the holes: the image's entry is split around it
+       (docs/cases.md LDR-11). rt_init registers the vDSO first. */
+    if (m->kind != K_VDSO && s->vdso_hi && m->lo < s->vdso_lo && s->vdso_hi < m->hi) {
+        struct mod a = *m, b = *m;
+        a.hi = s->vdso_lo;
+        b.lo = s->vdso_hi;
+        add_mod(s, &a);
+        add_mod(s, &b);
+        return;
+    }
     remove_range(s, m->lo, m->hi); /* a stale entry for the same addresses */
     if (s->nmods >= MAXMODS) {
         say("too many modules; not tracked: ", "", "");
@@ -564,7 +579,10 @@ static u64 vdso_tramp(const struct state *s, u64 target) {
    closure's trampoline, `[endbr64;] lea -N(%rip),%r10; jmp *M(%rip); nop`, followed by the
    address of one of the closure entries listed in a rewritten libffi's header, the result
    is that entry's translation, with %r10 = target (what the lea computes), as running the
-   trampoline would. Anything else is a violation (0). */
+   trampoline would. Before libffi 3.3 the trampoline is `movabs $ENTRY,%r11; movabs
+   $CLOSURE,%r10; clc|stc; jmp *%r11`, ENTRY the listed one: the result is the stub that
+   clears or sets CF and jumps to ENTRY's translation, with %r10 = CLOSURE (docs/cases.md
+   LDR-14; %r11, scratch, is not set). Anything else is a violation (0). */
 static const u8 FFI_TRAMP_ENDBR[24] = {0xf3, 0x0f, 0x1e, 0xfa, 0x4c, 0x8d, 0x15, 0xf5, 0xff, 0xff, 0xff, 0xff,
                                        0x25, 0x07, 0x00, 0x00, 0x00, 0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00};
 static const u8 FFI_TRAMP[16] = {0x4c, 0x8d, 0x15, 0xf9, 0xff, 0xff, 0xff, 0xff,
@@ -578,15 +596,23 @@ static int same_bytes(const u8 *a, const u8 *b, u64 n) {
 
 static u64 ffi_target(struct state *s, u64 target, u64 hi, u64 *r10) {
     const u8 *t = (const u8 *)target;
-    u64 at;
+    u64 at, carry = 0;
     if (target + 32 <= hi && same_bytes(t, FFI_TRAMP_ENDBR, 24)) at = 24;
     else if (target + 24 <= hi && same_bytes(t, FFI_TRAMP, 16)) at = 16;
+    else if (target + 24 <= hi && t[0] == 0x49 && t[1] == 0xbb && t[10] == 0x49 && t[11] == 0xba &&
+             (t[20] == 0xf8 || t[20] == 0xf9) && t[21] == 0x49 && t[22] == 0xff && t[23] == 0xe3)
+        at = 2, carry = 1;
     else return 0;
     u64 entry = rd64(t + at);
     struct mod m;
     if (!find_mod(s, entry, &m) || m.kind != K_REWRITTEN || !m.hdr) return 0;
     const struct hdr *h = (const struct hdr *)(m.base + m.hdr);
-    if (!(h->flags & FLAG_FFI)) return 0;
+    if (!(h->flags & FLAG_FFI) || carry != !!(h->flags & FLAG_FFI_CARRY)) return 0;
+    if (carry) {
+        if (entry - m.base != h->ffi[0]) return 0;
+        *r10 = rd64(t + 12);
+        return m.base + (t[20] == 0xf9 ? h->ffi[1] : h->ffi[2]);
+    }
     u32 off = (u32)(entry - m.base);
     if (!off || (off != h->ffi[0] && off != h->ffi[1] && off != h->ffi[2])) return 0;
     u64 r = mtt_lookup(&m, entry, m.mtt_call, m.call_log2);
@@ -766,6 +792,11 @@ HID i64 rt_openat(i64 dirfd, i64 path, i64 flags, i64 mode) {
             cat(s->main, 0, sizeof s->main, buf);
         }
         s->main_pending = 0;
+        /* --argv0, as glibc 2.33 and later do it (`_dl_argv[0] = argv0` once the program
+           is loaded); ld.so has copied the name it opens. Before ld.so drops its own
+           arguments (_dl_skip_args, or _dl_start_args_adjust from 2.36). LDR-13. */
+        if (s->argv0_slot) *s->argv0_slot = s->argv0;
+        s->argv0_slot = 0;
         end_update(&u);
     }
     if (e.kind == K_ORIGINAL) swap_in(s, fd, flags, bid, bidlen, &e);
@@ -1259,6 +1290,11 @@ HID i64 rt_syscall(i64 nr, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5, i64 a6) {
     case SYS_mmap:
         if (a4 & MAP_FFI) { /* from libffi's copy (rewrite/libffi.py); never passed on */
             a4 &= ~(i64)MAP_FFI;
+            /* A file mapped executable: libffi's static trampolines (3.4 built with them, 3.5),
+               a code page of libffi's own file whose trampolines hand the closure over on the
+               stack. Refused, so libffi falls back to the template the dispatcher interprets
+               (docs/cases.md LDR-12). */
+            if ((a3 & PROT_EXEC) && !(a4 & MAP_ANONYMOUS)) return -EACCES;
             if (a3 & PROT_EXEC) return ffi_memory(s, a1, a2, a3, a4, a5, a6);
         }
         if (a3 & PROT_EXEC) return exec_memory(s, nr, a1, a2, a3, a4, a5, a6);
@@ -1295,6 +1331,47 @@ static const char *getenv_(char **envp, const char *name) {
 }
 
 /* Register a module the kernel mapped, from its program headers in memory. */
+/* PROT_NONE over the unmapped pages of [lo, hi): the kernel may already have put something
+   in a hole (the vDSO lands in a static program's), so a range that is partly taken is
+   split until each part is free or one taken page. */
+static void reserve_range(u64 lo, u64 hi) {
+    i64 r = sc6(SYS_mmap, lo, hi - lo, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+    if (r != -EEXIST || hi - lo <= PAGE) return;
+    u64 mid = lo + ((hi - lo) / 2 & ~(u64)(PAGE - 1));
+    reserve_range(lo, mid);
+    reserve_range(mid, hi);
+}
+
+/* The kernel maps the images it loads itself (this loader, a program it starts, a static
+   program) segment by segment and leaves the page-aligned holes between PT_LOAD segments
+   unmapped, where glibc's loader reserves them PROT_NONE in the libraries it maps. A later
+   mmap could land in such a hole, inside a module's range: exec_memory would take it for the
+   module's own pages (docs/cases.md LDR-9). Reserve the holes the way glibc does. */
+static void reserve_holes(u64 base, const u8 *ph, u64 phnum) {
+    u64 lo[16], hi[16];
+    u32 n = 0;
+    for (u64 i = 0; i < phnum && n < 16; i++) {
+        const u8 *p = ph + i * 56;
+        if (rd32(p) != PT_LOAD) continue;
+        u64 a = (base + rd64(p + 16)) & ~(u64)(PAGE - 1);
+        u64 b = (base + rd64(p + 16) + rd64(p + 40) + PAGE - 1) & ~(u64)(PAGE - 1);
+        u32 k = n++;
+        for (; k > 0 && lo[k - 1] > a; k--) lo[k] = lo[k - 1], hi[k] = hi[k - 1];
+        lo[k] = a, hi[k] = b;
+    }
+    u64 end = n ? hi[0] : 0;
+    for (u32 k = 1; k < n; k++) {
+        if (lo[k] > end) reserve_range(end, lo[k]);
+        if (hi[k] > end) end = hi[k];
+    }
+}
+
+/* A copy's own program header table: at the start of its code segment, after the data
+   segment (rewrite/emit.py, plan_layout), not at base + e_phoff (the file offset). */
+static const u8 *own_phdrs(u64 base, const struct hdr *h) {
+    return (const u8 *)(base + h->segment + h->data_size);
+}
+
 static void register_mapped(struct state *s, u64 base, const u8 *ph, u64 phnum, u32 kind) {
     u64 lo = ~0UL, hi = 0;
     const struct hdr *h = 0;
@@ -1323,6 +1400,7 @@ static void register_mapped(struct state *s, u64 base, const u8 *ph, u64 phnum, 
     m.hi = base + hi;
     m.base = base;
     m.kind = kind;
+    if (kind == K_VDSO) s->vdso_lo = m.lo, s->vdso_hi = m.hi;
     m.mtt_ret = m.ret_log2 = m.mtt_call = m.call_log2 = m.hdr = m.linked = m.pad = 0;
     add_mod(s, &m);
 }
@@ -1413,7 +1491,9 @@ static void check_current(struct state *s, const struct hdr *h, const char *othe
     say("WARNING: the binCFI loader is stale (made from another build than ", sys, "): run `sudo bincfi install-loader`");
 }
 
-HID void rt_init(u64 *sp) {
+/* Returns the stack pointer ld.so starts with: sp, or above a `--argv0 A` that rt_init took
+   off the argument vector (LDR-13). */
+HID u64 *rt_init(u64 *sp) {
     struct state *s = ST();
     i64 argc = (i64)sp[0];
     char **envp = (char **)(sp + 1 + argc + 1);
@@ -1441,6 +1521,9 @@ HID void rt_init(u64 *sp) {
     s->follow = FOLLOW_ON;
     s->main_pending = s->anon_warned = s->nanon = 0;
     s->nvdso = 0;
+    s->vdso_lo = s->vdso_hi = 0;
+    s->argv0_slot = 0;
+    s->argv0 = 0;
     memset(s->sig_orig, 0, sizeof s->sig_orig);
     memset(s->sig_xlat, 0, sizeof s->sig_xlat);
     if (!secure) {
@@ -1499,10 +1582,17 @@ HID void rt_init(u64 *sp) {
     sc4(SYS_prlimit64, 0, 3 /* RLIMIT_STACK */, 0, lim);
     s->ring_bytes = ring_size(s, lim[0]);
     if (s->ss_mode) ring_install(s, s->ring_bytes);
+    /* The vDSO, first: an image registered after it is split around it (add_mod). */
+    if (vdso) {
+        const u8 *eh = (const u8 *)vdso;
+        register_mapped(s, vdso, (const u8 *)(vdso + rd64(eh + 32)), rd16(eh + 56), K_VDSO);
+        find_vdso_fns(s, vdso);
+    }
     if (h->flags & FLAG_STATIC) {
         /* A static program carrying the runtime (docs/cases.md LDR-7): the only module, with
            the vDSO. Not followed into dynamically linked children: no loader path. */
         if (phdr && phnum) {
+            reserve_holes(self, (const u8 *)phdr, phnum);
             register_mapped(s, self, (const u8 *)phdr, phnum, K_ORIGINAL);
         } else {
             mod_from_hdr(&m, self, self, h, (u64)h - self);
@@ -1510,7 +1600,8 @@ HID void rt_init(u64 *sp) {
             fill_link(s, self + h->link);
         }
     } else {
-        /* ld.so itself. */
+        /* ld.so itself (ET_DYN: self is its ELF header). */
+        reserve_holes(self, own_phdrs(self, h), *(const u16 *)(self + 56));
         mod_from_hdr(&m, self, self, h, (u64)h - self);
         add_mod(s, &m);
         fill_link(s, self + h->link);
@@ -1530,6 +1621,7 @@ HID void rt_init(u64 *sp) {
                 for (u64 i = 0; i < phnum; i++)
                     if (rd32(ph + i * 56) == 3 /* PT_INTERP */)
                         cat(s->loader, 0, sizeof s->loader, (const char *)(mbase + rd64(ph + i * 56 + 16)));
+                reserve_holes(mbase, ph, phnum);
                 register_mapped(s, mbase, ph, phnum, K_ORIGINAL);
                 struct mod mm;
                 if (find_mod(s, phdr, &mm) && mm.kind == K_ORIGINAL) {
@@ -1548,15 +1640,21 @@ HID void rt_init(u64 *sp) {
                 cat(s->loader, 0, sizeof s->loader, buf);
             }
             s->main_pending = 1;
+            /* `ld.so --argv0 A PROG ARGS` (exec following, rt_exec): ld.so before 2.33 takes
+               --argv0 for the program. Take it off: argc and argv[0] move up two slots,
+               and the program's argv[0] slot (PROG's) gets A once PROG is open. */
+            const char **argv = (const char **)(sp + 1);
+            if (argc >= 4 && streq(argv[1], "--argv0")) {
+                s->argv0 = argv[2];
+                s->argv0_slot = &argv[3];
+                sp[3] = sp[1];
+                sp[2] = (u64)(argc - 2);
+                sp += 2;
+            }
         }
     }
 
-    /* The vDSO. */
-    if (vdso) {
-        const u8 *eh = (const u8 *)vdso;
-        register_mapped(s, vdso, (const u8 *)(vdso + rd64(eh + 32)), rd16(eh + 56), K_VDSO);
-        find_vdso_fns(s, vdso);
-    }
     *update_lock() = 0;
     sc3(SYS_mprotect, __bincfi_rt_state, STATE_RO, PROT_READ);
+    return sp;
 }

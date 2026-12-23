@@ -155,6 +155,8 @@ def _points_to_data(dis: Disassembly, insn: Insn, reg: str | None) -> bool:
         if k >= len(dis.insns) or dis.insns[k].addr != dis.insns[k - 1].end:
             break
         nxt = dis.insns[k]
+        if nxt.mnemonic == "nop":
+            continue  # a multi-byte nop's memory operand is never accessed (docs/cases.md TGT-8)
         m = nxt.mem
         in_mem = m is not None and reg in (reg64(m.base), reg64(m.index))
         redefined = _dest(nxt) == reg
@@ -361,7 +363,7 @@ def label_jumps(
     analysis could not read). Measured against libc6-dbg's DW_AT_call_tail_call records on
     glibc 2.39: every tail call through a pointer in ld.so (13) and libc (86) is found, and
     no other jump is taken for one."""
-    indexed = {jt.site for jt in tables if jt.form.indexed}
+    indexed = {jt.site for jt in tables if jt.form.indexed and not jt.through_tables}
     switches: dict[int, bool] = {}
     evidence: dict[int, JumpEvidence] = {}
     for addr, kind in list(branches.items()):

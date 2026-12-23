@@ -22,8 +22,10 @@ from __future__ import annotations
 import bisect
 from dataclasses import dataclass, field, replace
 
+from bincfi.analysis.noreturn import callee_key
 from bincfi.disasm import Disassembly, Flow, Insn
 from bincfi.elf import ElfImage
+from bincfi.elf import constants as C
 
 MASK = (1 << 64) - 1
 MAX_PATH = 50  # instructions per backward path (the paper's window)
@@ -266,12 +268,53 @@ class Walker:
     # _M_visit: one tail caller checks %dl < 9, the others call it with any of 21 values).
     # Cold parts are entered by jumps only, so the walk still crosses into the hot part.
     entries: frozenset[int] = frozenset()
+    # Callees that never return (noreturn.noreturn_callees): a call to one does not fall
+    # through, so a path back does not cross it (JT-13: perl's lexer reuses its table base
+    # register on paths that end in `call croak`, and the fall-through made those reach the
+    # dispatch).
+    noreturn: frozenset[int] = frozenset()
     preds: dict[int, list[int]] = field(default_factory=dict)
+    # TLS descriptor calls, `lea slot(%rip),%rax; call *(%rax)` with an R_X86_64_TLSDESC
+    # slot: the resolver preserves every register but %rax, and compilers keep values live
+    # across the call (JT-15: Python 3.15 built by GCC 16 keeps a table base and index).
+    tlsdesc: frozenset[int] = field(default=frozenset(), init=False)
 
     def __post_init__(self) -> None:
-        for k, insn in enumerate(self.dis.insns):
+        insns = self.dis.insns
+        for k, insn in enumerate(insns):
             if insn.target is not None and insn.flow in (Flow.JMP, Flow.JCC):
                 self.preds.setdefault(insn.target, []).append(k)
+        slots = {r.offset for r in self.image.relocations if r.type == C.R_X86_64_TLSDESC}
+        calls = set()
+        for k, insn in enumerate(insns if slots else ()):
+            if insn.flow is Flow.CALL and insn.mem is not None and (insn.mem.base, insn.mem.index, insn.mem.disp) == ("rax", None, 0):
+                if self._tlsdesc_lea(k, slots):
+                    calls.add(insn.addr)
+        self.tlsdesc = frozenset(calls)
+
+    def _tlsdesc_lea(self, k: int, slots: set[int]) -> bool:
+        """The %rax that `call *(%rax)` at `k` uses comes from `lea slot(%rip),%rax`, a TLS
+        descriptor, in the straight-line code before it (the compiler may schedule other
+        instructions in between: GCC 16)."""
+        insns = self.dis.insns
+        for j in range(k - 1, max(k - 9, -1), -1):
+            prev, nxt = insns[j], insns[j + 1]
+            if prev.addr + prev.size != nxt.addr or nxt.addr in self.preds or prev.flow is not Flow.NONE:
+                return False
+            if _dest(prev) == "rax" or "rax" in _implicit_writes(prev):
+                return prev.mnemonic == "lea" and prev.rip_ref in slots
+        return False
+
+    def _writes(self, insn: Insn) -> set[str]:
+        return {"rax"} if insn.addr in self.tlsdesc else _implicit_writes(insn)
+
+    def add_table_edges(self, site: int, targets: list[int]) -> None:
+        """A resolved table's jump is a predecessor of each of its targets: a case block
+        reached only through the table has no other way back to its function's start
+        (docs/cases.md JT-11)."""
+        k = bisect.bisect_left(self.dis._addrs, site)
+        for t in set(targets):
+            self.preds.setdefault(t, []).append(k)
 
     def _predecessors(self, pos: int) -> list[int]:
         insns = self.dis.insns
@@ -281,7 +324,9 @@ class Walker:
         out = list(self.preds.get(here.addr, ()))
         if pos > 0:
             prev = insns[pos - 1]
-            if prev.end == here.addr and prev.flow not in (Flow.JMP, Flow.RET, Flow.HALT):
+            if prev.end == here.addr and prev.flow not in (Flow.JMP, Flow.RET, Flow.HALT) and not (
+                prev.flow is Flow.CALL and self.noreturn and callee_key(prev) in self.noreturn
+            ):
                 out.append(pos - 1)
         return out
 
@@ -357,7 +402,7 @@ class Walker:
         expr, unknowns, aliases, sext = st.expr, st.unknowns, st.aliases, st.sext
         bound, candidates = st.bound, st.candidates
         live = expr.all_vars()
-        for r in _implicit_writes(insn):
+        for r in self._writes(insn):
             aliases -= {r}
             sext -= {r}
             candidates = frozenset(c for c in candidates if c[0] != r)
@@ -456,7 +501,7 @@ class Walker:
                 seen.add(p)
                 steps += 1
                 insn = self.dis.insns[p]
-                if reg in _implicit_writes(insn):
+                if reg in self._writes(insn):
                     return None
                 if _dest(insn) == reg:
                     if insn.mnemonic == "lea" and insn.rip_ref is not None:
@@ -556,24 +601,39 @@ class JumpTable:
     site: int  # the indirect jump
     form: Form
     targets: list[int]
+    # Found only with other tables' jumps as edges (JT-11): its targets are CC, but the
+    # site keeps its label, as the walk may have crossed calls that do not return.
+    through_tables: bool = False
 
 
-def referenced_addresses(image: ElfImage, dis: Disassembly) -> list[int]:
-    """Data addresses that code refers to: where one table ends, the next object begins."""
+def referenced_addresses(image: ElfImage, dis: Disassembly, indexed_loads: bool = True) -> list[int]:
+    """Data addresses that code refers to: where one table ends, the next object begins.
+
+    An indexed load's displacement is only where index 0 would be. With an index that starts
+    higher, nothing begins there: clang 7's lookup table for cases 1 to 12 is read with
+    `mov 0x402078(,%rbp,8)`, 8 bytes before the array and on the last entry of the jump table
+    before it (docs/cases.md JT-12). With `indexed_loads` False those are left out; jumps and
+    calls through a table keep theirs."""
     out = set()
     for insn in dis:
         if insn.rip_ref is not None:
             out.add(insn.rip_ref)
         elif insn.mem is not None and insn.mem.base is None and insn.mem.disp > 0:
-            out.add(insn.mem.disp & MASK)
+            if indexed_loads or insn.mem.index is None or insn.flow in (Flow.JMP, Flow.CALL):
+                out.add(insn.mem.disp & MASK)
     return sorted(out)
 
 
 def enumerate_form(
-    image: ElfImage, dis: Disassembly, form: Form, refs: list[int], in_gap_ok: bool = False
+    image: ElfImage, dis: Disassembly, form: Form, refs: list[int], gap_range: tuple[int, int] | None = None
 ) -> list[int]:
+    """The form's targets. With `gap_range`, a target may also lie in a gap inside that
+    range, code not decoded yet (JT-14)."""
+
     def ok(t: int) -> bool:
-        return image.in_code(t) and dis.is_boundary(t)
+        return image.in_code(t) and (
+            dis.is_boundary(t) or (gap_range is not None and gap_range[0] <= t < gap_range[1] and dis.in_gap(t))
+        )
 
     if not form.indexed:
         if form.table is None:
@@ -624,20 +684,73 @@ def _read(image: ElfImage, addr: int, size: int, signed: bool) -> int | None:
 
 
 def find_jump_tables(
-    image: ElfImage, dis: Disassembly, sites: list[Insn], entries: frozenset[int] = frozenset()
+    image: ElfImage, dis: Disassembly, sites: list[Insn], entries: frozenset[int] = frozenset(),
+    noreturn: frozenset[int] = frozenset(),
 ) -> list[JumpTable]:
-    walker = Walker(image, dis, entries)
-    refs = referenced_addresses(image, dis)
+    walker = Walker(image, dis, entries, noreturn)
+    # Where an unbounded table ends: the next address code names, but an indexed load's only
+    # where a resolved table starts there (clang -O0 loads the entry first: `mov
+    # T(,%rax,8),%rcx; jmp *%rcx`), not a lookup array read from index 1 (JT-12).
+    refs = set(referenced_addresses(image, dis, indexed_loads=False))
+    loads = set(referenced_addresses(image, dis)) - refs
     # A table lies in a section. A load through a pointer register whose origin the walk
     # cannot see (`mov 0x18(%rbx),%rax` with %rbx a FILE *) otherwise looks like a table at
     # 0x18 indexed by %rbx, inside the ELF header (glibc's __overflow: libc's e_entry).
     sections = [(s.addr, s.end) for s in image.sections if s.allocated and s.size]
-    out = []
+    out: list[JumpTable] = []
+    pending = list(sites)
+    # Sites with no table get another pass with the tables found so far as edges (JT-11).
+    # Only those, and only their targets count: a walk through more paths also crosses
+    # calls that do not return (taken as falling through), so what it finds may be partial.
+    later = False
+    starts: set[int] = set()  # tables resolved so far
+    while pending:
+        left, new = [], []
+        resolved = []
+        for jmp in pending:
+            forms = [f for f in walker.resolve(jmp) if not (sections and f.table is not None and not any(lo <= f.table < hi for lo, hi in sections))]
+            resolved.append((jmp, forms))
+            starts |= {f.table for f in forms if f.table is not None}
+        stops = sorted(refs | (loads & starts))
+        for jmp, forms in resolved:
+            found = []
+            for form in forms:
+                targets = enumerate_form(image, dis, form, stops)
+                if targets:
+                    found.append(JumpTable(jmp.addr, form, targets, through_tables=later))
+            new += found
+            if not found:
+                left.append(jmp)
+        if not new:
+            break
+        out += new
+        for table in new:
+            walker.add_table_edges(table.site, table.targets)
+        pending, later = left, True
+    return sorted(out, key=lambda table: table.site)
+
+
+def gap_table_targets(
+    image: ElfImage, dis: Disassembly, sites: list[Insn], frames: list[tuple[int, int]],
+    entries: frozenset[int] = frozenset(), noreturn: frozenset[int] = frozenset(),
+) -> set[int]:
+    """JT-14: targets of tables whose cases lie in a gap of their own function. Hand-written
+    code may put a table right after its jump and reach the cases only through it (libffi
+    3.1's ffi_call_unix64: `lea .Lstore_table(%rip),%r11; movslq (%r11,%r10,4),%r10; add
+    %r11,%r10; jmp *%r10`, the table, then the stores), so the disassembly leaves table and
+    cases as one gap and no target is an instruction. `sites` are jumps left without a table;
+    `frames` the sorted (start, end) of the .eh_frame ranges. A target counts only inside
+    the range that holds the jump, and an unbounded table stops at its first entry that is
+    not such a target. The caller disassembles again with these as anchors."""
+    walker = Walker(image, dis, entries, noreturn)
+    starts = [lo for lo, _ in frames]
+    refs = sorted(referenced_addresses(image, dis, indexed_loads=False))
+    out: set[int] = set()
     for jmp in sites:
+        k = bisect.bisect_right(starts, jmp.addr) - 1
+        if k < 0 or not frames[k][0] <= jmp.addr < frames[k][1]:
+            continue
         for form in walker.resolve(jmp):
-            if sections and form.table is not None and not any(lo <= form.table < hi for lo, hi in sections):
-                continue
-            targets = enumerate_form(image, dis, form, refs)
-            if targets:
-                out.append(JumpTable(jmp.addr, form, targets))
+            targets = enumerate_form(image, dis, form, refs, gap_range=frames[k])
+            out |= {t for t in targets if dis.in_gap(t)}
     return out

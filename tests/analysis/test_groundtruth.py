@@ -11,9 +11,11 @@ import os
 from pathlib import Path
 
 import pytest
+from tests.system import system_lib
 
 from bincfi.analysis.module import Analysis, analyze
 from bincfi.analysis.targets import TargetClass
+from bincfi.disasm import Flow
 from bincfi.elf import ElfImage
 from tests.conftest import CORPUS_BUILD, program_id
 from tests.groundtruth import Truth, corpus_truth, debug_truth
@@ -64,20 +66,35 @@ def test_corpus_against_ground_truth(module: Path) -> None:
     check(truth, analyze(ElfImage.from_path(module)), relocations=True)
 
 
+CRT = {"_start", "deregister_tm_clones", "register_tm_clones", "__do_global_dtors_aux", "frame_dummy", "_init", "_fini"}
+
+
+def _in_program(truth: Truth, addr: int) -> bool:
+    """In one of the program's own functions, not the C runtime's start-up code or the PLT."""
+    return any(start <= addr < end and name not in CRT for name, start, end in truth.functions)
+
+
 def test_corpus_truth_has_jump_tables() -> None:
     """The ground truth itself must see the tables, or the CC check above proves nothing."""
     switches = [m for m in corpus_modules() if m.name == "switch"]
     if not switches:
         pytest.skip("corpus not built")
+    dispatching = 0
     for m in switches:
-        assert len(corpus_truth(m.with_name("switch.gt")).table_targets) >= 10, m  # clang -O2 merges identical cases
+        truth = corpus_truth(m.with_name("switch.gt"))
+        # GCC 15 and later lower this switch to compares at -O0 (Ubuntu 26.04, Fedora 45).
+        if not any(i.indirect and i.flow is Flow.JMP and _in_program(truth, i.addr) for i in truth.insns):
+            continue
+        dispatching += 1
+        assert len(truth.table_targets) >= 10, m  # clang -O2 merges identical cases
+    assert dispatching, "no build of switch dispatches through a table"
     for m in corpus_modules():
         if m.name == "datatext":
             truth = corpus_truth(m.with_name("datatext.gt"))
             assert len(truth.data) == 2 and len(truth.table_targets) == 8, m
 
 
-@pytest.mark.parametrize("path", ["/lib/x86_64-linux-gnu/libc.so.6", "/lib64/ld-linux-x86-64.so.2"])
+@pytest.mark.parametrize("path", [str(system_lib("libc.so.6")), "/lib64/ld-linux-x86-64.so.2"])
 def test_system_library_against_debug_symbols(path: str) -> None:
     image = ElfImage.from_path(os.path.realpath(path))
     truth = debug_truth(image)

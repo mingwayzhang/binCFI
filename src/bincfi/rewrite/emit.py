@@ -50,7 +50,9 @@ offsets relative to the module's load base:
                                               bit 4: writes %gs (the shadow stack is
                                                      turned off when it is loaded);
                                               bit 5: debug options (the runtime honours
-                                                     BINCFI_DEBUG_RET, BINCFI_DEBUG_RING))
+                                                     BINCFI_DEBUG_RET, BINCFI_DEBUG_RING);
+                                              bit 6: libffi before 3.3: ffi[1] and ffi[2]
+                                                     are stubs setting and clearing CF)
    16  u32 mtt_ret, log2      24  u32 mtt_call, log2
    32  u32 code_lo, code_hi   (original executable range)
    40  u32 segment, span      (start of the binCFI area, i.e. the data segment; end of the image)
@@ -95,6 +97,7 @@ FLAG_STATIC = 4  # a static program carrying the loader's runtime (rewrite/ldso.
 FLAG_FFI = 8  # libffi: closure entries listed at offset 84 (rewrite/libffi.py)
 FLAG_GS = 16  # writes %gs: loading it turns the shadow stack off (M5c)
 FLAG_DEBUG = 32  # the runtime in this module honours the debug variables (bincfi rewrite --debug-options)
+FLAG_FFI_CARRY = 64  # libffi before 3.3: ffi[0] takes CF, ffi[1]/ffi[2] are stc/clc stubs to it
 CLONE_FAMILY = frozenset({56, 58, 435})  # clone, vfork, clone3: inline at their sites (lookup.s BINCFI_CLONE)
 # A call stub pushes on the shadow stack by calling the shared __bincfi_ss_push (27-byte
 # stubs; an inline push was dropped for its code size: docs/design.md, M5c performance).
@@ -140,6 +143,15 @@ class Layout:
 def plan_layout(analysis: Analysis, data_pages: int = 1, extra_phdrs: int = 3) -> Layout:
     image = analysis.image
     end = max(s.vaddr + s.memsz for s in image.load_segments)
+    # The writer places each new segment at file offset vaddr - delta, delta being the first
+    # PT_LOAD's vaddr - offset, so that e_phoff also locates the moved program header table
+    # from the ELF header in memory (elf/writer.py; docs/cases.md LDR-10). The segments must
+    # then start above the end of the file as well: a file longer than its image (RHEL and
+    # Fedora keep ld.so's .symtab) moves them up.
+    first = image.load_segments[0]
+    delta = first.vaddr - first.offset
+    if delta % PAGE == 0:
+        end = max(end, len(image.data) + delta)
     data = align_up(end, PAGE)
     segment = data + data_pages * PAGE
     phnum = len(image.segments) + extra_phdrs
@@ -477,16 +489,18 @@ class Emitter:
         if empty:
             out.append(f"\t.zero {8 * empty}")
 
-    def _ffi_entries(self) -> list[int]:
+    def _ffi_entries(self) -> list[str]:
+        if self.ffi is not None and self.ffi.carry:
+            return [f"{self.ffi.entries[0]:#x}", ".Lbincfi_ffi_stc-__bincfi_base", ".Lbincfi_ffi_clc-__bincfi_base"]
         entries = list(self.ffi.entries) if self.ffi is not None else []
-        return entries + [0] * (MAX_FFI_ENTRIES - len(entries))
+        return [f"{e:#x}" for e in entries + [0] * (MAX_FFI_ENTRIES - len(entries))]
 
     def _flags(self) -> int:
         flags = FLAG_PIC if self.pic else 0
         if self.ldso is not None and self.ldso.static:
             flags |= FLAG_STATIC
         if self.ffi is not None:
-            flags |= FLAG_FFI
+            flags |= FLAG_FFI | (FLAG_FFI_CARRY if self.ffi.carry else 0)
         if self.gs_writes:
             flags |= FLAG_GS
         if self.debug_options:
@@ -495,8 +509,9 @@ class Emitter:
 
     def _header(self, ret_table: HashTable, call_table: HashTable) -> None:
         image = self.image
-        lo = min(r.start for r in image.code_ranges)
-        hi = max(r.end for r in image.code_ranges)
+        # A module may have no code at all (openSUSE's libicudata: data only): an empty range
+        lo = min((r.start for r in image.code_ranges), default=0)
+        hi = max((r.end for r in image.code_ranges), default=0)
         bid = bytes.fromhex(image.build_id or "")[:31]
         rel = "-__bincfi_base"
         self.out += [
@@ -510,7 +525,7 @@ class Emitter:
             f"\t.long __bincfi_ret{rel}, __bincfi_plt{rel}, __bincfi_icall{rel}, __bincfi_ij{rel}",
             f"\t.long {self.layout.data:#x}, {self.layout.data_size:#x}",
             f"\t.long __bincfi_tail{rel}, __bincfi_jtab{rel}, {len(self.relax)}",
-            "\t.long " + ", ".join(f"{e:#x}" for e in self._ffi_entries()),
+            "\t.long " + ", ".join(self._ffi_entries()),
             "\t.org __bincfi_header+96",
             f"\t.byte {len(bid)}" + "".join(f", {b:#04x}" for b in bid),
             f"\t.org __bincfi_header+{HEADER_SIZE}",
@@ -550,6 +565,11 @@ class Emitter:
                 self.ldso.source,
             ]
         out.append(".Lbincfi_bad_direct:\n\tud2")
+        if self.ffi is not None and self.ffi.carry:
+            # libffi before 3.3: the closure entry with the carry flag its trampoline sets
+            # (rewrite/libffi.py; rt.c ffi_target)
+            entry = _label(self.ffi.entries[0])
+            out += [f".Lbincfi_ffi_stc:\n\tstc\n\tjmp {entry}", f".Lbincfi_ffi_clc:\n\tclc\n\tjmp {entry}"]
         self._translation()
         self._table("__bincfi_mtt_ret", ret_table)
         self._table("__bincfi_mtt_call", call_table)

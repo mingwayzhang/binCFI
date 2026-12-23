@@ -24,14 +24,19 @@
 4. Runs each test in fresh directories holding the data files it names (and its .in
    file on stdin for the interactive *_xin tests, which the DejaGnu harness skips): as the
    original program, and protected with BINCFI_UNINSTRUMENTED=deny, launched as `--launch`
-   says: `loader` runs `ld.so.cfi T` as `bincfi run` does (a static T runs as its store copy:
-   glibc's loader would re-execute the original), `direct` runs the test's store
+   says: `loader` runs `ld.so.cfi T` as `bincfi run` does (a static T is re-executed by the
+   loader's execve as its store copy, where glibc's loader can do that: 2.33 and RHEL 8), `direct` runs the test's store
    copy itself with argv[0] T (the kernel starts the loader from its PT_INTERP, a short
    /tmp symlink standing in for /lib64/ld-bincfi64.so.2), `both` does both. With
    --libs-only the program stays original, the mode is quiet and only `loader` applies. Compares exit status,
    stdout and stderr, with addresses masked (debug-mode diagnostics print them); a test whose
    results differ runs twice more on both sides, and only a difference that repeats is
-   reported. Most tests that fail in both runs are meant to: the debug-mode and *_neg tests
+   reported. Two kinds of repeated difference are not binCFI's doing and are counted
+   apart: the original crashed at a bad transfer and the protected program stopped there
+   too (a fault, or a CFI violation report: `crash-both`), and a loader launch that
+   behaves as the original started the same way, `ld.so T` (`as ld.so T`: /proc/self/exe
+   and the initial stack are the loader's, and before glibc 2.33 ld.so cannot run a
+   static program). Most tests that fail in both runs are meant to: the debug-mode and *_neg tests
    abort on purpose.
 
 Exit status 0 when every test behaves the same in both runs.
@@ -46,6 +51,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -83,6 +89,27 @@ KNOWN = {
     # The same for the backtrace a debug-mode failure prints (_GLIBCXX_DEBUG_BACKTRACE).
     "23_containers/vector/debug/assign4_backtrace_neg.cc": "/proc/self/exe is the loader under bincfi run",
 }
+# Differences in any launch that are not binCFI's doing.
+KNOWN_ANY = {
+    # A thread cancelled while it waits in pthread_cond_wait gets the cancellation as a
+    # signal, and binCFI cannot yet unwind past a signal frame (docs/usage.md, limitations):
+    # the thread ends without unwinding its C++ frames. With GCC < 12, whose
+    # condition_variable::wait is noexcept, the original calls std::terminate there.
+    "30_threads/condition_variable/members/103382.cc": "unwinding past a signal frame",
+    # GCC < 12's regex scanner leaves _M_token unset for a '\0' outside ECMAScript
+    # (regex_scanner.tcc, __glibcxx_assert(false) without assertions): the result depends
+    # on stack contents.
+    "28_regex/basic_regex/84110.cc": "uninitialized read in GCC < 12's regex scanner",
+    # Older libstdc++'s unordered_set self-move assignment (GCC 7 on Leap, GCC 10 on Fedora
+    # 32) frees its buckets and uses them: whether malloc notices before the debug-mode check
+    # aborts depends on the stack layout, which the environment's size and the executed
+    # file's path (a store copy's) change.
+    "23_containers/unordered_set/cons/self_move.cc": "use after free in an older self-move",
+    # Timing ratios: on Debian 11 (GCC 10) the original is at 88x of a 100x bound between a
+    # wait through libstdc++ and clock_gettime, which binCFI slows, and an inline one.
+    "30_threads/future/members/poll.cc": "timing ratio",
+}
+FAULTS = (-signal.SIGSEGV, -signal.SIGILL, -signal.SIGBUS)
 ADDRESS = re.compile(rb"0x[0-9a-f]{6,}")
 
 
@@ -268,7 +295,36 @@ def collect(suite: Path, pattern: str | None) -> list[Test]:
 
 # -- building ----------------------------------------------------------------------------
 
-BASE_FLAGS = ["-g", "-O2", "-fmessage-length=0", '-DLOCALEDIR="."', "-fdiagnostics-plain-output"]
+BASE_FLAGS = ["-g", "-O2", "-fmessage-length=0", '-DLOCALEDIR="."']
+PLAIN_OUTPUT: list[str] = ["-fdiagnostics-plain-output"]
+
+
+def _plain_output() -> list[str]:
+    """-fdiagnostics-plain-output (GCC 11 and later) when g++ knows it: older compilers (RHEL
+    8's GCC 8) reject it and nothing would compile."""
+    p = subprocess.run(["g++", "-fdiagnostics-plain-output", "-x", "c++", "-fsyntax-only", "-"],
+                       input="", capture_output=True, text=True)
+    return ["-fdiagnostics-plain-output"] if p.returncode == 0 else []
+
+
+HEADER_COMPAT: list[str] = []
+
+
+def _header_compat() -> list[str]:
+    """GCC 16 moved std::__throw_runtime_error and the other stdexcept throws out of
+    <bits/functexcept.h>, which is all GCC 13.3's testsuite_hooks.h includes, so nothing
+    would compile: pre-include the header that declares them there (every GCC 16 header
+    that throws them includes it)."""
+    probe = '#include <bits/functexcept.h>\nvoid f() { std::__throw_runtime_error(""); }\n'
+
+    def compiles(*flags: str) -> bool:
+        return subprocess.run(["g++", *flags, "-x", "c++", "-fsyntax-only", "-"], input=probe,
+                              capture_output=True, text=True).returncode == 0
+
+    if compiles():
+        return []
+    fix = ["-include", "bits/stdexcept_throw.h"]
+    return fix if compiles(*fix) else []
 
 
 def build_support(suite: Path, build: Path) -> None:
@@ -281,9 +337,10 @@ def build_support(suite: Path, build: Path) -> None:
     for f in ("testsuite_abi.cc", "testsuite_allocator.cc", "testsuite_character.cc", "testsuite_hooks.cc",
               "io/verified_cmd_line_input.cc", "io/prog_bar.cc", "performance/time/elapsed_timer.cc"):
         obj = build / (Path(f).stem + ".o")
-        subprocess.run(["g++", "-g", "-O2", "-w", "-fno-lto", f"-I{suite}", f"-I{util}", "-c", str(util / f), "-o", str(obj)], check=True)
+        subprocess.run(["g++", "-g", "-O2", "-w", "-fno-lto", *HEADER_COMPAT, f"-I{suite}", f"-I{util}", "-c", str(util / f),
+                        "-o", str(obj)], check=True)
         objs.append(str(obj))
-    subprocess.run(["g++", "-g", "-O2", "-fno-inline", "-w", "-shared", "-fPIC", "-DPIC", "-std=gnu++98",
+    subprocess.run(["g++", "-g", "-O2", "-fno-inline", "-w", "-shared", "-fPIC", "-DPIC", "-std=gnu++98", *HEADER_COMPAT,
                     f"-I{util}", str(util / "testsuite_shared.cc"), "-o", str(build / "testsuite_shared.so")], check=True)
     subprocess.run(["ar", "rcs", str(lib.with_suffix(".tmp")), *objs], check=True)
     lib.with_suffix(".tmp").rename(lib)
@@ -300,7 +357,7 @@ def compile_test(suite: Path, build: Path, test: Test) -> str:
         return ""
     exe.parent.mkdir(parents=True, exist_ok=True)
     tmp = exe.with_suffix(".tmp")
-    cmd = ["g++", *BASE_FLAGS, f"-I{suite / 'util'}", str(test.source), *map(str, test.sources),
+    cmd = ["g++", *BASE_FLAGS, *PLAIN_OUTPUT, *HEADER_COMPAT, f"-I{suite / 'util'}", str(test.source), *map(str, test.sources),
            *test.flags, str(build / "libtestc++.a"), "-o", str(tmp)]
     # A relative ./testsuite_shared.so in the options is resolved in the build directory.
     proc = subprocess.run(cmd, cwd=build, capture_output=True, text=True, errors="replace")
@@ -404,6 +461,14 @@ class Outcome:
         return (self.status, ADDRESS.sub(b"0x?", self.stdout), ADDRESS.sub(b"0x?", self.stderr))
 
 
+def stopped_at_bad_transfer(o: Outcome, c: Outcome) -> bool:
+    """The original crashed and the protected program stopped too, with a fault or a CFI
+    violation report: a corrupted return address the shadow stack catches, a call through
+    garbage, a direct call to address 0 that binCFI turns into ud2 (docs/cases.md DIS-4)."""
+    violation = c.status == -signal.SIGABRT and b"binCFI: CFI violation" in c.stderr
+    return o.status in FAULTS and (c.status in FAULTS or violation)
+
+
 def run_once(test: Test, exe: Path, where: Path, argv: list[str], env: dict[str, str], build: Path,
              executable: Path | None = None) -> Outcome:
     shutil.rmtree(where, ignore_errors=True)
@@ -437,6 +502,11 @@ def main() -> int:
     workdir: Path = args.workdir.resolve()
     workdir.mkdir(parents=True, exist_ok=True)
 
+    global PLAIN_OUTPUT, HEADER_COMPAT
+    PLAIN_OUTPUT = _plain_output()
+    HEADER_COMPAT = _header_compat()
+    if HEADER_COMPAT:
+        log(f"g++'s headers need {' '.join(HEADER_COMPAT)} for this test suite")
     version = subprocess.run(["g++", "-dumpfullversion"], capture_output=True, text=True).stdout.strip()
     if version != VERSION:
         log(f"warning: g++ is {version}; the test suite is from GCC {VERSION}")
@@ -478,7 +548,9 @@ def main() -> int:
         """The original's outcome and the protected program's under each launch."""
         exe = exe_path(build, t)
         tag = t.name.removesuffix(".cc").replace("/", "__")
-        o = run_once(t, exe, runs / tag / "orig", [str(exe)], base, build)
+        # The same environment on both sides (the original ignores BINCFI_*): undefined
+        # behaviour in a test can depend on its size (GCC 7's unordered_set self-move)
+        o = run_once(t, exe, runs / tag / "orig", [str(exe)], cfi_env, build)
         cs = {}
         for how in launches:
             if how == "loader":  # as `bincfi run`: static tests run as their store copy
@@ -510,11 +582,29 @@ def main() -> int:
             seen.append((o2, cs2))
         if len({x.key() for x, _ in seen}) > 1 and all(x.status == c.status for x, y in seen for c in y.values()):
             return same + " (output varies)", o, cs, []  # the original's own output changes run to run
-        return "differ", o, cs, bad
+        return explained(t, o, cs, bad) or "differ", o, cs, bad
+
+    def explained(t: Test, o: Outcome, cs: dict[str, Outcome], bad: list[str]) -> str:
+        """The verdict for differences binCFI is not the cause of, or ''."""
+        whys = set()
+        for how in bad:
+            c = cs[how]
+            if stopped_at_bad_transfer(o, c):
+                whys.add("crash-both")
+                continue
+            if how == "loader":  # bincfi run reproduces `ld.so T`
+                tag = t.name.removesuffix(".cc").replace("/", "__")
+                exe = exe_path(build, t)
+                r = run_once(t, exe, runs / tag / "ldso", [str(bdeploy.SYSTEM_LOADER), str(exe)], cfi_env, build)
+                if r.key() == c.key() or stopped_at_bad_transfer(r, c):
+                    whys.add("as ld.so T")
+                    continue
+            return ""
+        return " and ".join(sorted(whys))
 
     def known(name: str, bad: list[str]) -> bool:
         """KNOWN differences are those of the loader launch (/proc/self/exe)."""
-        return name in KNOWN and bad == ["loader"]
+        return name in KNOWN_ANY or (name in KNOWN and bad == ["loader"])
 
     log(f"running {len(tests)} tests, original and {' and '.join(launches)}, with {args.jobs} jobs")
     t0 = time.monotonic()
@@ -529,7 +619,7 @@ def main() -> int:
         counts[verdict] = counts.get(verdict, 0) + 1
         report["results"][name] = verdict if not bad else f"{verdict} ({', '.join(bad)})"
         if verdict == "differ" and known(name, bad):
-            log(f"known difference {name}: {KNOWN[name]}")
+            log(f"known difference {name}: {KNOWN_ANY.get(name) or KNOWN[name]}")
         elif verdict == "differ":
             for how in bad:
                 c = cs[how]

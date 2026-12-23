@@ -7,14 +7,16 @@ import os
 import shutil
 import struct
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
+from tests.system import gcc_builds, static_lib, system_lib, system_prog
 
 from bincfi import deploy, store
 from bincfi.cli import main
 from bincfi.elf import ElfImage
-from tests.conftest import SYSTEM_LIBC
+from tests.conftest import SYSTEM_LIBC, SYSTEM_LOADER
 
 LOADER = Path("/lib64/ld-linux-x86-64.so.2")
 
@@ -106,13 +108,14 @@ def test_ldso_syscall_sites():
     assert ldso.is_ldso(image)
     a = analyze(image)
     hooks = ldso.syscall_hooks(a)
-    # its loading system calls, and its execve (docs/cases.md LDR-4)
-    assert set(hooks.values()) == set(ldso.HOOKED.values()) | {ldso.GENERIC}
+    # its loading system calls, and its execve, which re-executes a static program (docs/cases.md
+    # LDR-4). glibc before 2.34 has none (but RHEL 8's 2.28): it crashes on a static program.
+    assert set(hooks.values()) - {ldso.GENERIC} == set(ldso.HOOKED.values())
     numbers = ldso.syscall_numbers(a)
-    assert {numbers[s] for s, h in hooks.items() if h == ldso.GENERIC} == {59}
+    assert {numbers[s] for s, h in hooks.items() if h == ldso.GENERIC} <= {59}
 
 
-@pytest.mark.skipif(not Path("/lib/x86_64-linux-gnu/libc.so.6").exists(), reason="needs glibc")
+@pytest.mark.skipif(not system_lib("libc.so.6").exists(), reason="needs glibc")
 def test_libc_followed_syscall_sites():
     """M5: libc's execve, execveat, readlink(at), openat, mmap, mprotect, pkey_mprotect and
     munmap sites are hooked, and those whose number is not a constant; since the side plan
@@ -122,10 +125,20 @@ def test_libc_followed_syscall_sites():
     from bincfi.analysis.module import analyze
     from bincfi.rewrite import ldso
 
-    a = analyze(ElfImage.from_path("/lib/x86_64-linux-gnu/libc.so.6"))
+    a = analyze(ElfImage.from_path(system_lib("libc.so.6")))
     numbers = ldso.syscall_numbers(a)
     hooked = ldso.followed_syscalls(a)
-    assert {numbers[s] for s in hooked} - {None} == {59, 322, 89, 267, 257, 9, 10, 329, 11, 13, 15, 60, 158}
+    expected = {59, 322, 89, 267, 257, 9, 10, 329, 11, 13, 15, 60, 158}
+    known = {numbers[s] for s in hooked} - {None}
+    assert known <= expected
+    # glibc 2.28's sigaction loads its number into another register first (`mov $0xd,%ecx; ...;
+    # mov %ecx,%eax; syscall`): not a constant here, and hooked as such. The runtime dispatches
+    # on the number at run time, so the site is handled as an rt_sigaction site would be.
+    insns = a.dis.insns
+    index = {insn.addr: k for k, insn in enumerate(insns)}
+    for nr in expected - known:
+        assert any(numbers[s] is None and any(p.mnemonic == "mov" and p.imms == (nr,) for p in insns[index[s] - 8:index[s]])
+                   for s in hooked), nr
     assert 0 in numbers.values() and len(hooked) < len(numbers) // 8
 
 
@@ -250,13 +263,31 @@ def test_sites_and_override_commands(built, tmp_path, capsys, cfi_runtime):
 # -- prewarm -----------------------------------------------------------------------------
 
 
-def test_default_manifest_reads_nsswitch(tmp_path):
+NSS_MODULE = """
+    .text
+    .globl {name}
+    .type {name},@function
+{name}:
+    ret
+    .size {name},.-{name}
+"""
+
+
+@pytest.mark.parametrize("files_is_a_stub", [True, False], ids=["glibc-2.34-and-later", "before-2.34"])
+def test_default_manifest_reads_nsswitch(tmp_path, assemble, files_is_a_stub):
+    """docs/cases.md DEP-1, DEP-3: libnss_files and libnss_dns are listed only where they are
+    real modules (before glibc 2.34), not the stubs later versions ship."""
+    import shutil
+
     from bincfi import deploy
 
     libs = tmp_path / "lib"
     libs.mkdir()
-    for name in ("libgcc_s.so.1", "libnss_systemd.so.2", "libnss_ldap.so.2", "libnss_files.so.2"):
+    for name in ("libgcc_s.so.1", "libnss_systemd.so.2", "libnss_ldap.so.2"):
         (libs / name).write_bytes(b"")
+    files = "unrelated_function" if files_is_a_stub else "_nss_files_getpwnam_r"
+    shutil.copy(assemble(NSS_MODULE.format(name=files)), libs / "libnss_files.so.2")
+    shutil.copy(assemble(NSS_MODULE.format(name="_nss_dns_gethostbyname4_r")), libs / "libnss_dns.so.2")
     conf = tmp_path / "nsswitch.conf"
     conf.write_text(
         "# comment: passwd: nis\n"
@@ -265,8 +296,11 @@ def test_default_manifest_reads_nsswitch(tmp_path):
         "netgroup: nis\n"
     )
     got = deploy.default_manifest(conf, [libs])
-    # files and dns are inside libc; nis and mdns4_minimal are not installed here.
-    assert got == [libs / "libgcc_s.so.1", libs / "libnss_ldap.so.2", libs / "libnss_systemd.so.2"]
+    # nis and mdns4_minimal are not installed here.
+    expected = ["libgcc_s.so.1", "libnss_dns.so.2", "libnss_ldap.so.2", "libnss_systemd.so.2"]
+    if not files_is_a_stub:
+        expected.insert(2, "libnss_files.so.2")
+    assert got == [libs / n for n in expected]
 
 
 def test_read_manifest(tmp_path):
@@ -301,11 +335,29 @@ def prog_with_lib(built, tmp_path) -> dict[str, Path]:
     return {"uses_lib": d / "uses_lib", "lib": d / "lib.so", "uses_gone": d / "uses_gone"}
 
 
+def test_prewarm_modules_needed_by_soname_of_a_sibling(tmp_path):
+    """DEP-4: a plugin that needs its sibling by soname alone (no path, no RUNPATH) is
+    satisfied by the sibling when the manifest has it, as the loader satisfies it from the
+    already loaded object; without the sibling it is still reported as not found."""
+    from bincfi import deploy
+
+    (tmp_path / "pkg" / "test").mkdir(parents=True)
+    (tmp_path / "s.c").write_text("int sib(void) { return 1; }\n")
+    (tmp_path / "p.c").write_text("int sib(void); int plug(void) { return sib() + 1; }\n")
+    sib, plug = tmp_path / "pkg" / "_sib.so", tmp_path / "pkg" / "test" / "_plug.so"
+    subprocess.run(["gcc", "-shared", "-fPIC", "-o", sib, tmp_path / "s.c", "-Wl,-soname,_sib.so"], check=True)
+    subprocess.run(["gcc", "-shared", "-fPIC", "-o", plug, tmp_path / "p.c", sib], check=True)
+    assert ElfImage.from_path(plug).needed[0] == "_sib.so"
+    got = deploy.prewarm_modules([], [sib, plug])
+    assert ("_sib.so", None) not in got and {n for n, _ in got} >= {"_sib.so", "_plug.so"}, got
+    assert ("_sib.so", None) in deploy.prewarm_modules([], [plug])
+
+
 def test_prewarm(prog_with_lib, cfi_runtime, tmp_path):
     from bincfi import deploy
 
     root = tmp_path / "store"
-    libc = Path("/lib/x86_64-linux-gnu/libc.so.6")
+    libc = system_lib("libc.so.6")
     seeded = store.path_for(root, ElfImage.from_path(libc).build_id)  # spare the test a libc rewrite
     seeded.parent.mkdir(parents=True)
     shutil.copy(cfi_runtime.put(libc), seeded)
@@ -373,7 +425,7 @@ int main(int argc, char **argv) {
 
 @pytest.fixture
 def static_prog(tmp_path) -> Path:
-    if not Path("/usr/lib/x86_64-linux-gnu/libc.a").exists():
+    if not static_lib("libc.a").exists():
         pytest.skip("needs libc.a (libc6-dev)")
     (tmp_path / "st.c").write_text(STATIC_SOURCE)
     subprocess.run(["gcc", "-static", "-O2", "-o", tmp_path / "st", tmp_path / "st.c"], check=True)
@@ -395,6 +447,142 @@ def test_rewritten_static_program_runs_on_its_own(static_prog, tmp_path):
     assert _interp(out) is None
     r = subprocess.run([out], capture_output=True, check=False)
     assert (r.returncode, r.stdout, r.stderr) == (0, f"{len(str(out))} {out}\n".encode(), b""), r
+
+
+HOLE_SOURCE = r"""
+    .text
+    .globl _start
+_start:
+    xor %edi, %edi
+    lea buf(%rip), %rsi
+    mov $1, %edx
+    xor %eax, %eax
+    syscall                     # read(0, buf, 1): waits until the test closes stdin
+    mov $60, %eax
+    xor %edi, %edi
+    syscall
+    .data
+buf: .quad 0
+"""
+
+
+def _unmapped_pages(pid: int, path: Path) -> list[int]:
+    """Pages inside the span of `path`'s mappings in process `pid` that nothing maps."""
+    spans = []
+    image = []
+    for line in Path(f"/proc/{pid}/maps").read_text().splitlines():
+        fields = line.split()
+        lo, hi = (int(x, 16) for x in fields[0].split("-"))
+        spans.append((lo, hi))
+        if len(fields) >= 6 and fields[5] == str(path):
+            image.append((lo, hi))
+    lo, hi = min(a for a, _ in image), max(b for _, b in image)
+    covered = sorted((max(a, lo), min(b, hi)) for a, b in spans if a < hi and lo < b)
+    holes, at = [], lo
+    for a, b in covered:
+        holes += range(at, a, 4096)
+        at = max(at, b)
+    return holes + list(range(at, hi, 4096))
+
+
+def test_kernel_mapped_image_holes_are_reserved(assemble, tmp_path):
+    """docs/cases.md LDR-9: the kernel leaves the holes between the PT_LOAD segments of an
+    image it maps itself (here a static program; also the loader and a directly started
+    program) unmapped; the runtime reserves them, as glibc's loader does for libraries, so
+    no later mmap lands inside a module's range."""
+    original = assemble(HOLE_SOURCE, kind="static-pie", ldflags=("--section-start=.data=0x40000",))
+    out = tmp_path / "hole.cfi"
+    assert main(["rewrite", str(original), "-o", str(out), "-q"]) == 0
+    p = subprocess.Popen([out], stdin=subprocess.PIPE)
+    try:
+        for _ in range(500):  # until it waits in read(): rt_init has run
+            if Path(f"/proc/{p.pid}/stat").read_text().split(") ")[1].startswith("S"):
+                break
+            time.sleep(0.01)
+        assert _unmapped_pages(p.pid, out) == []
+    finally:
+        p.stdin.close()
+        assert p.wait(timeout=10) == 0
+
+
+PADDED_SOURCE = HOLE_SOURCE + r"""
+    .section .pad,"",@progbits  # not loaded: the file ends far past the image
+    .fill 0x100000, 1, 0x55
+"""
+
+
+def _table_address_from_header(path: Path) -> tuple[int, int]:
+    """(first PT_LOAD's vaddr - offset + e_phoff, vaddr of the PT_LOAD bytes at e_phoff)."""
+    data = path.read_bytes()
+    phoff, phnum = struct.unpack_from("<Q", data, 32)[0], struct.unpack_from("<H", data, 56)[0]
+    loads = [struct.unpack_from("<IIQQQQQQ", data, phoff + i * 56) for i in range(phnum)]
+    loads = [ph for ph in loads if ph[0] == 1]
+    first = loads[0]
+    cover = next(ph for ph in loads if ph[2] <= phoff < ph[2] + ph[5])
+    return first[3] - first[2] + phoff, cover[3] + phoff - cover[2]
+
+
+@pytest.mark.parametrize("source", [HOLE_SOURCE, PADDED_SOURCE], ids=["segment-gap", "file-longer-than-image"])
+def test_program_headers_are_found_from_the_elf_header(assemble, tmp_path, source):
+    """docs/cases.md LDR-10: the new segments keep the first PT_LOAD's vaddr - offset, so the
+    ELF header plus e_phoff is where the moved program header table is in memory, as glibc's
+    ld.so assumes for itself (and kernels before 5.18 for AT_PHDR): RHEL and Fedora keep
+    ld.so's .symtab, so its file is far longer than its image."""
+    original = assemble(source, kind="static-pie", ldflags=("--section-start=.data=0x40000",))
+    out = tmp_path / "copy.cfi"
+    assert main(["rewrite", str(original), "-o", str(out), "-q"]) == 0
+    from_header, actual = _table_address_from_header(out)
+    assert from_header == actual
+    r = subprocess.run([out], input=b"", capture_output=True, timeout=30)
+    assert r.returncode == 0, r
+
+
+VDSO_IN_HOLE_SOURCE = r"""
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+__asm__(".section .pad,\"\",@progbits\n.fill 0x100000,1,0x55\n.previous");
+int main(int argc, char **argv) {
+    char line[512], self[512] = "";
+    unsigned long lo = ~0UL, hi = 0, vdso = 0;
+    FILE *f = fopen("/proc/self/maps", "r");
+    while (f && fgets(line, sizeof line, f)) {
+        unsigned long a, b;
+        char path[400] = "";
+        if (sscanf(line, "%lx-%lx %*s %*s %*s %*s %399s", &a, &b, path) < 2) continue;
+        if (!*self && *path == '/') strcpy(self, path);
+        if (*self && !strcmp(path, self)) { if (a < lo) lo = a; if (b > hi) hi = b; }
+        if (!strcmp(path, "[vdso]")) vdso = a;
+    }
+    struct timespec ts;
+    long n = 0;
+    for (int i = 0; i < 1000; i++) n += clock_gettime(CLOCK_MONOTONIC, &ts) == 0;
+    printf("%ld %s\n", n, lo < vdso && vdso < hi ? "inside" : "outside");
+    return 0;
+}
+"""
+
+
+def test_vdso_in_a_hole_of_a_static_program(tmp_path):
+    """docs/cases.md LDR-11: the kernel maps the vDSO after the image of a static-pie, top
+    down, so it can land in a gap of the image (here: the new segments placed past the end
+    of a long file). Calls to it must reach the dispatcher, not fail the module's own table."""
+    if not static_lib("libc.a").exists() or not gcc_builds("-static-pie"):
+        pytest.skip("needs libc.a (libc6-dev) and gcc -static-pie (GCC 8 and later)")
+    (tmp_path / "v.c").write_text(VDSO_IN_HOLE_SOURCE)
+    # -fPIE: RHEL's gcc does not build PIE code by default
+    subprocess.run(["gcc", "-static-pie", "-fPIE", "-O2", "-o", tmp_path / "v", tmp_path / "v.c"], check=True)
+    out = tmp_path / "v.cfi"
+    assert main(["rewrite", str(tmp_path / "v"), "-o", str(out), "-q"]) == 0
+    inside = 0
+    for _ in range(20):  # where the vDSO goes depends on ASLR: about one run in three here
+        r = subprocess.run([out], capture_output=True, timeout=30)
+        assert r.returncode == 0 and r.stdout.split()[0] == b"1000", r
+        inside += r.stdout.split()[1] == b"inside"
+        if inside >= 2:
+            break
+    if not inside:
+        pytest.skip("the vDSO never landed inside the image: the case was not exercised")
 
 
 STATIC_RT_SOURCE = r"""
@@ -441,11 +629,12 @@ def test_static_program_carries_the_runtime(link, tmp_path):
     from bincfi.rewrite import ldso
     from bincfi.rewrite.emit import FLAG_STATIC
 
-    if not Path("/usr/lib/x86_64-linux-gnu/libc.a").exists():
-        pytest.skip("needs libc.a (libc6-dev)")
+    if not static_lib("libc.a").exists() or not gcc_builds(link):
+        pytest.skip(f"needs libc.a (libc6-dev) and gcc {link} (-static-pie: GCC 8 and later)")
     (tmp_path / "st.c").write_text(STATIC_RT_SOURCE)
     prog, out = tmp_path / "st", tmp_path / "st.cfi"
-    subprocess.run(["gcc", link, "-O2", "-o", prog, tmp_path / "st.c", "-pthread"], check=True)
+    pie = ["-fPIE"] if link == "-static-pie" else []  # RHEL's gcc does not build PIE code by default
+    subprocess.run(["gcc", link, *pie, "-O2", "-o", prog, tmp_path / "st.c", "-pthread"], check=True)
     assert ldso.is_static_program(ElfImage.from_path(prog))
     assert main(["rewrite", str(prog), "-o", str(out), "-q"]) == 0
     copy = ElfImage.from_path(out)
@@ -467,6 +656,9 @@ def _bincfi(*argv, env=None) -> subprocess.CompletedProcess:
 def test_run_static_program(static_prog, cfi_runtime, tmp_path):
     """docs/cases.md LDR-4: glibc's loader re-executes a static program by its path; the
     binCFI loader's execve runs the store copy, or applies the mode."""
+    stock = subprocess.run([str(SYSTEM_LOADER), static_prog], capture_output=True, timeout=30, check=False)
+    if stock.returncode < 0:
+        pytest.skip("this glibc's own ld.so cannot run a static program (2.28 to 2.33 crash; RHEL 8's 2.28 can)")
     root = tmp_path / "store"
     env = cfi_runtime.env()
     del env["BINCFI_STORE"]
@@ -497,16 +689,16 @@ def test_install_loader_if_stale(tmp_path):
     import shutil
 
     dest = tmp_path / "ld"
-    shutil.copy("/usr/bin/false", dest)  # stands in for a loader made from another build
-    r = _bincfi("install-loader", "--if-stale", "--source", "/usr/bin/true", "--dest", dest)
+    shutil.copy(system_prog("false"), dest)  # stands in for a loader made from another build
+    r = _bincfi("install-loader", "--if-stale", "--source", system_prog("true"), "--dest", dest)
     assert r.returncode == 0 and b"installed" in r.stdout, r
-    assert deploy.loader_is_current(dest, Path("/usr/bin/true"))
+    assert deploy.loader_is_current(dest, system_prog("true"))
     before = dest.read_bytes()
-    r = _bincfi("install-loader", "--if-stale", "--source", "/usr/bin/true", "--dest", dest)
+    r = _bincfi("install-loader", "--if-stale", "--source", system_prog("true"), "--dest", dest)
     assert r.returncode == 0 and b"is current" in r.stdout, r
     assert dest.read_bytes() == before
-    shutil.copy("/usr/bin/true", dest)  # the right build, not rewritten
-    assert not deploy.loader_is_current(dest, Path("/usr/bin/true"))
+    shutil.copy(system_prog("true"), dest)  # the right build, not rewritten
+    assert not deploy.loader_is_current(dest, system_prog("true"))
 
 
 def test_apt_hook_text():
@@ -525,11 +717,11 @@ def test_apt_hook_needs_a_root_owned_install(tmp_path):
 
     if os.geteuid() == 0:
         pytest.skip("runs as root")
-    assert deploy.untrusted_paths(Path("/usr/bin/ls")) == []
+    assert deploy.untrusted_paths(system_prog("ls")) == []
     assert deploy.untrusted_paths(tmp_path)
     dest = tmp_path / "ld"
-    shutil.copy("/usr/bin/true", dest)
+    shutil.copy(system_prog("true"), dest)
     hook = tmp_path / "hook"
-    r = _bincfi("install-loader", "--if-stale", "--apt-hook", "--apt-hook-file", hook, "--source", "/usr/bin/true", "--dest", dest)
+    r = _bincfi("install-loader", "--if-stale", "--apt-hook", "--apt-hook-file", hook, "--source", system_prog("true"), "--dest", dest)
     assert r.returncode == 2 and b"not root's" in r.stderr, r
     assert not hook.exists()

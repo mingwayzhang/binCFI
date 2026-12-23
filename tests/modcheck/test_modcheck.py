@@ -24,6 +24,7 @@ import tempfile
 from pathlib import Path
 
 import pytest
+from tests.system import CF_PROTECTION, DL_LIBS, GLIBC_COMPANIONS, LIBC, system_lib
 
 from bincfi import store
 from bincfi.rewrite.rewriter import rewrite
@@ -80,10 +81,23 @@ PLUGIN = r"""
 static void say(const char *s) { ssize_t n = write(1, s, strlen(s)); (void)n; }
 __attribute__((constructor)) static void ctor(void) { say("plugin " NAME " loaded\n"); }
 __attribute__((noinline)) static int helper(int x) { return x * MUL; }
-int plugin_fn(int x) { return helper(x) + 1; }
+__attribute__((noinline, used)) static int plugin_body(int x) { return helper(x) + 1; }
+
+/* plugin_fn starts with a 4-byte endbr64 whatever the compiler (GCC 7 emits none: docs/cases.md
+ * TC-4): the host's "body" call goes to plugin_fn+4. */
+__asm__(
+    "    .text\n"
+    "    .globl plugin_fn\n"
+    "    .type plugin_fn, @function\n"
+    "plugin_fn:\n"
+    "    .cfi_startproc\n"
+    "    .byte 0xf3, 0x0f, 0x1e, 0xfa\n"  /* endbr64 */
+    "    jmp plugin_body\n"
+    "    .cfi_endproc\n"
+    "    .size plugin_fn, .-plugin_fn\n");
 """
 
-FLAGS = ["-O2", "-fcf-protection=full", "-fno-stack-protector"]
+FLAGS = ["-O2", *CF_PROTECTION, "-fno-stack-protector"]
 WARN_ORIGINAL = re.compile(rb"^binCFI: WARNING: not instrumented, CFI not enforced: (.*)$", re.M)
 
 
@@ -107,7 +121,7 @@ def progs(tmp_path_factory: pytest.TempPathFactory, cfi_runtime) -> Programs:
     (d / "host.c").write_text(HOST)
     (d / "plugin.c").write_text(PLUGIN)
     p = Programs(d)
-    subprocess.run(["gcc", *FLAGS, "-fPIE", "-pie", "-o", p.host, d / "host.c"], check=True)
+    subprocess.run(["gcc", *FLAGS, "-fPIE", "-pie", "-o", p.host, d / "host.c", *DL_LIBS], check=True)
     for i, (name, path) in enumerate(p.plugins.items()):
         subprocess.run(
             ["gcc", *FLAGS, "-fPIC", "-shared", f'-DNAME="{name}"', f"-DMUL={i + 2}", "-o", path, d / "plugin.c"], check=True
@@ -192,11 +206,12 @@ def test_ld_preload(progs, cfi_runtime):
 
 @pytest.fixture
 def own_store(progs, cfi_runtime, tmp_path):
-    """A store of this test's own (libc, host, a, b copied from the shared one), to damage."""
+    """A store of this test's own (libc and its companions, host, a, b copied from the shared
+    one), to damage."""
     from tests.conftest import SYSTEM_LIBC, CfiRuntime
 
     rt = CfiRuntime(cfi_runtime.loader, tmp_path / "store", cfi_runtime.short_loader)
-    for orig in (SYSTEM_LIBC, progs.host, progs.a, progs.b):
+    for orig in (SYSTEM_LIBC, *GLIBC_COMPANIONS, progs.host, progs.a, progs.b):
         src = store.lookup(cfi_runtime.store, orig)
         dst = store.path_for(rt.store, _bid(orig))
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -212,13 +227,14 @@ def _bid(path: Path) -> str:
 
 def test_nss_module_loaded_by_dlopen_is_reported(progs, own_store):
     """In a store without NSS modules (the session store may have them: tests/e2e)."""
-    nss = Path("/lib/x86_64-linux-gnu/libnss_systemd.so.2")
+    nss = system_lib("libnss_systemd.so.2")
     conf = Path("/etc/nsswitch.conf")
     if not nss.exists() or not conf.exists() or not re.search(r"^passwd:.*\bsystemd\b", conf.read_text(), re.M):
         pytest.skip("needs passwd: ... systemd in /etc/nsswitch.conf")
     after = own_store.run([progs.host, "pw", "bincfi-no-such-user"])
     assert faulted(after), after
-    assert any(w.endswith(b"/libnss_systemd.so.2") for w in warned(after.stderr)), after.stderr
+    # The first NSS module loaded is reported: before glibc 2.34, libnss_files (DEP-3).
+    assert any(re.search(rb"/libnss_\w+\.so\.2$", w) for w in warned(after.stderr)), after.stderr
 
 
 def test_stale_store_file_is_not_used(progs, own_store):
@@ -264,17 +280,17 @@ def test_wrong_loader_fails_closed(progs, cfi_runtime, tmp_path):
 def test_stale_loader_is_reported(progs, cfi_runtime):
     """The loader compares the build-id it was made from with the system ld.so's at start-up
     (docs/design.md, "Known gaps": after a glibc upgrade it is stale until reinstalled).
-    BINCFI_SYSTEM_LOADER stands in another file for the upgraded system ld.so."""
+    BINCFI_SYSTEM_LOADER stands in another file (libc) for the upgraded system ld.so."""
     args = [progs.host, "reload", progs.a, progs.b]
     expected = original(*args).stdout
-    stale = "binCFI: WARNING: the binCFI loader is stale (made from another build than /usr/bin/ls)"
+    stale = f"binCFI: WARNING: the binCFI loader is stale (made from another build than {LIBC})"
     for mode in ("warn", "wait"):
-        r = cfi_runtime.run(args, env=cfi_runtime.env(BINCFI_SYSTEM_LOADER="/usr/bin/ls", BINCFI_UNINSTRUMENTED=mode))
+        r = cfi_runtime.run(args, env=cfi_runtime.env(BINCFI_SYSTEM_LOADER=str(LIBC), BINCFI_UNINSTRUMENTED=mode))
         assert (r.returncode, r.stdout) == (0, expected), r
         assert r.stderr.decode().count(stale) == 1, r.stderr
-    r = cfi_runtime.run(args, env=cfi_runtime.env(BINCFI_SYSTEM_LOADER="/usr/bin/ls", BINCFI_UNINSTRUMENTED="quiet"))
+    r = cfi_runtime.run(args, env=cfi_runtime.env(BINCFI_SYSTEM_LOADER=str(LIBC), BINCFI_UNINSTRUMENTED="quiet"))
     assert (r.returncode, r.stdout, r.stderr) == (0, expected, b""), r
-    r = cfi_runtime.run(args, env=cfi_runtime.env(BINCFI_SYSTEM_LOADER="/usr/bin/ls", BINCFI_UNINSTRUMENTED="deny"))
+    r = cfi_runtime.run(args, env=cfi_runtime.env(BINCFI_SYSTEM_LOADER=str(LIBC), BINCFI_UNINSTRUMENTED="deny"))
     assert r.returncode == 127 and r.stdout == b"", r
     assert b"binCFI: denied: the binCFI loader is stale" in r.stderr, r.stderr
     # The real system loader: current, nothing said.

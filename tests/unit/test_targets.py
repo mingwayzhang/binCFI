@@ -3,17 +3,19 @@
 
 from __future__ import annotations
 
+import bisect
 import os
 from pathlib import Path
 
 import pytest
+from tests.system import resolver_jumps, system_lib
 
 from bincfi.analysis.module import analyze
 from bincfi.analysis.targets import CALL_CLASS, RET_CLASS, BranchKind, TargetClass
 from bincfi.disasm import Flow
 from bincfi.elf import ElfImage
 
-LIBC = Path("/lib/x86_64-linux-gnu/libc.so.6")
+LIBC = system_lib("libc.so.6")
 LDSO = Path(os.path.realpath("/lib64/ld-linux-x86-64.so.2"))
 
 
@@ -80,6 +82,87 @@ def test_pie_relative_table_with_bound(assemble):
     assert set(jt.targets) == cases(a.image)
     assert cases(a.image) <= a.targets.of_class(TargetClass.CC)
     assert a.branches[jt.site] is BranchKind.JTAB
+
+
+def test_dispatch_reached_only_through_another_table(assemble):
+    """docs/cases.md JT-11: libgcc 8 and 10's execute_stack_op loads both table bases in its
+    prologue, and the second switch's dispatch is reached only as a case of the first. Its
+    targets are CC (found with the first table's jump as an edge); the site keeps its label
+    (IJ: CALL, then RET), as such a walk may cross calls that do not return."""
+    src = (
+        "    .text\n"
+        + labels("case0", "case1", "case2", "case3", "inner0", "inner1", "inner2", "inner3", "outer_dispatch")
+        + FUNC.format("f_two_switches")
+        + """
+    push %r12
+    .cfi_adjust_cfa_offset 8
+    push %r13
+    .cfi_adjust_cfa_offset 8
+    lea .Louter(%rip), %r12
+    lea .Linner(%rip), %r13
+    call helper@PLT  # SUSE's as emits PC32 for a bare call (docs/cases.md TC-5)
+    cmp $3, %edi
+    ja .Ldef
+    movslq (%r12,%rdi,4), %rax
+    add %r12, %rax
+outer_dispatch:
+    notrack jmp *%rax
+.Ldef: xor %eax, %eax
+    .cfi_remember_state
+    pop %r13
+    .cfi_adjust_cfa_offset -8
+    pop %r12
+    .cfi_adjust_cfa_offset -8
+    ret
+    .cfi_restore_state
+case0: mov $10, %eax
+    jmp .Lout
+case1: mov $11, %eax
+    jmp .Lout
+case2: mov $12, %eax
+    jmp .Lout
+case3:
+    sub $1, %esi
+    cmp $3, %sil
+    ja .Ldef
+    movzbl %sil, %esi
+    movslq (%r13,%rsi,4), %rax
+    add %r13, %rax
+    jmp *%rax
+inner0: mov $20, %eax
+    jmp .Lout
+inner1: mov $21, %eax
+    jmp .Lout
+inner2: mov $22, %eax
+    jmp .Lout
+inner3: mov $23, %eax
+.Lout:
+    pop %r13
+    pop %r12
+    ret
+"""
+        + END
+        + FUNC.format("helper")
+        + "    ret\n"
+        + END
+        + REL_TABLE.format(".Louter")
+        + """
+    .section .rodata
+    .p2align 2
+.Linner: .long inner0-.Linner, inner1-.Linner, inner2-.Linner, inner3-.Linner
+    .text
+"""
+    )
+    a = analyze(ElfImage.from_path(assemble(src)))
+    img = a.image
+    inner = {sym(img, f"inner{i}") for i in range(4)}
+    assert inner <= a.targets.of_class(TargetClass.CC)
+    outer = next(jt for jt in a.jump_tables if jt.site == sym(img, "outer_dispatch"))
+    assert set(outer.targets) == cases(img) and not outer.through_tables
+    assert a.branches[outer.site] is BranchKind.JTAB
+    (second,) = [jt for jt in a.jump_tables if jt.site != outer.site]
+    assert set(second.targets) == inner and second.through_tables
+    assert a.branches[second.site] is BranchKind.IJ
 
 
 def test_index_normalised_before_the_load(assemble):
@@ -392,6 +475,150 @@ def test_non_pie_absolute_table(assemble):
     assert cases(a.image) <= a.targets.of_class(TargetClass.CK)
 
 
+def test_biased_lookup_does_not_end_an_unbounded_table(assemble):
+    """docs/cases.md JT-12: a load from a lookup array whose index starts at 1 names the
+    address 8 bytes before the array, here the last entry of the unbounded table before it
+    (clang 7, Fedora 29). That entry is still read."""
+    src = (
+        "    .text\n"
+        + labels("case0", "case1", "case2", "case3")
+        + FUNC.format("_start")
+        + """
+    mov %edi, %eax
+    and $0x7fffffff, %eax
+    jmp *.Ltab(,%rax,8)
+"""
+        + CASES
+        + END
+        + FUNC.format("lookup")
+        + """
+    mov .Ltab+24(,%rdi,8), %rax
+    ret
+"""
+        + END
+        + """
+    .section .rodata
+    .p2align 3
+.Ltab: .quad case0, case1, case2, case3
+.Lstrings: .quad .Lone, .Ltwo
+.Lone: .asciz "one"
+.Ltwo: .asciz "two"
+"""
+    )
+    a = analyze(ElfImage.from_path(assemble(src, kind="exec")))
+    (jt,) = a.jump_tables
+    assert jt.form.bound is None
+    assert set(jt.targets) == cases(a.image)
+    assert cases(a.image) <= a.targets.of_class(TargetClass.CC)
+
+
+def test_noreturn_call_does_not_fall_through_to_a_dispatch(assemble):
+    """docs/cases.md JT-13: the table base lives in a callee-saved register set once before
+    the loop, out of the walk's window (the loop body is long); an error path reuses the
+    register and ends in `call die`, after which the compiler placed the loop (RHEL 8's
+    perl, Perl_yylex). `die` never returns: another function ends with a call to it.
+    Without that, the fall-through made the reused register reach the dispatch, and the
+    long-range search for the base found two values."""
+    body = """
+    test %esi, %esi
+    jnz .Lerr
+    lea .Ltab(%rip), %r13
+    jmp .Lloop
+.Lerr:
+    mov %rsi, %r13
+    call die@PLT  # SUSE's as emits PC32 for a bare call (docs/cases.md TC-5)
+.Lloop:
+    .rept 60
+    add $1, %ecx
+    .endr
+    cmp $3, %edi
+    ja .Ldone
+    mov %edi, %eax
+    movslq (%r13,%rax,4), %rax
+    add %r13, %rax
+    notrack jmp *%rax
+.Ldone:
+    ret
+"""
+    die = FUNC.format("die") + "    mov $60, %eax\n    syscall\n    hlt\n" + END
+    ends_in_die = FUNC.format("fatal") + "    xor %edi, %edi\n    call die@PLT\n" + END
+    src = (
+        "    .text\n" + labels("case0", "case1", "case2", "case3")
+        + FUNC.format("f_lexer") + body + CASES + END + die + "{fatal}" + REL_TABLE.format(".Ltab")
+    )
+    a = analyze(ElfImage.from_path(assemble(src.replace("{fatal}", ends_in_die))))
+    (jt,) = a.jump_tables
+    assert set(jt.targets) == cases(a.image) and a.branches[jt.site] is BranchKind.JTAB
+    # The evidence is what makes the difference: without a function that ends in `call die`,
+    # die may return, and the table stays unknown.
+    a = analyze(ElfImage.from_path(assemble(src.replace("{fatal}", ""))))
+    assert not a.jump_tables
+
+
+def test_table_and_cases_in_a_gap_after_the_jump(assemble):
+    """docs/cases.md JT-14: hand-written code puts the table right after its jump and reaches
+    the cases only through it (libffi 3.1's ffi_call_unix64, RHEL 8 and Fedora 29-35: every
+    ctypes call returning a value takes it). Table and cases first decode as one gap; the
+    cases inside the jump's own .eh_frame range become anchors, and only the table stays
+    data."""
+    src = (
+        "    .text\n"
+        + labels("case0", "case1", "case2", "case3")
+        + FUNC.format("f_store")
+        + """
+    movzbl %dil, %r10d
+    lea .Ltab(%rip), %r11
+    movslq (%r11,%r10,4), %r10
+    add %r11, %r10
+    jmp *%r10
+    .p2align 2
+.Ltab: .long case0-.Ltab, case1-.Ltab, case2-.Ltab, case3-.Ltab
+"""
+        + CASES
+        + END
+    )
+    a = analyze(ElfImage.from_path(assemble(src)))
+    (jt,) = a.jump_tables
+    assert set(jt.targets) == cases(a.image) and a.branches[jt.site] is BranchKind.JTAB
+    assert cases(a.image) <= a.targets.of_class(TargetClass.CC)
+    assert a.dis.in_gap(jt.form.table) and not a.dis.is_boundary(jt.form.table)
+
+
+def test_table_base_kept_across_a_tls_descriptor_call(assemble):
+    """docs/cases.md JT-15: a TLS descriptor call preserves every register but %rax, so the
+    compiler keeps the table base and the index in caller-saved registers across it, and
+    schedules other instructions between its `lea` and the call (Python 3.15 built by GCC 16,
+    Fedora 45: every module that uses TLS)."""
+    src = (
+        "    .section .tbss,\"awT\",@nobits\n    .p2align 3\ntv: .zero 8\n"
+        "    .text\n"
+        + labels("case0", "case1", "case2", "case3")
+        + FUNC.format("f_dispatch")
+        + """
+    cmp $3, %edi
+    ja .Ldone
+    lea .Ltab(%rip), %rsi
+    mov %edi, %edx
+    lea tv@TLSDESC(%rip), %rax
+    mov %r14, -16(%rsp)
+    call *tv@TLSCALL(%rax)
+    mov %rax, %r14
+    movslq (%rsi,%rdx,4), %rax
+    add %rsi, %rax
+    notrack jmp *%rax
+.Ldone:
+    ret
+"""
+        + CASES + END + REL_TABLE.format(".Ltab")
+    )
+    a = analyze(ElfImage.from_path(assemble(src)))
+    (jt,) = a.jump_tables
+    assert set(jt.targets) == cases(a.image) and a.branches[jt.site] is BranchKind.JTAB
+    # An ordinary indirect call clobbers %rsi and %rdx: no table
+    a = analyze(ElfImage.from_path(assemble(src.replace("call *tv@TLSCALL(%rax)", "call *%rax"))))
+    assert not a.jump_tables
+
+
 def test_target_classes(assemble):
     src = (
         "    .text\n"
@@ -442,17 +669,30 @@ def test_libc_targets(libc):
     assert not t.misaligned  # every relocation, export, landing pad and table entry aligns
     names = {s.name: s.value for s in libc.image.exported_functions}
     for f in ("printf", "qsort", "system", "dlopen"):
-        assert t.classes[names[f]] & TargetClass.ES
-    assert t.count(TargetClass.EH) > 0 and t.count(TargetClass.CC) > 1000
+        if f in names or f != "dlopen":  # libc exports dlopen from glibc 2.34 on (before: libdl)
+            assert t.classes[names[f]] & TargetClass.ES
+    # glibc 2.28 to 2.44 (M5e roots): CC 966 (RHEL 10's x86-64-v3 build, without the SSE2 and
+    # SSSE3 string variants) to 2500, bounded tables 76 (RHEL 8, GCC 8) to 116
+    assert t.count(TargetClass.EH) > 0 and t.count(TargetClass.CC) > 600
     bounded = [jt for jt in libc.jump_tables if jt.form.bound is not None]
-    assert len(bounded) > 80
+    assert len(bounded) > 50
 
 
 def test_ldso_resolver_jumps_are_plt_class():
     a = analyze(ElfImage.from_path(LDSO))
     r11 = [addr for addr, k in a.branches.items() if k is BranchKind.PLT and a.dis.at(addr).reg_ops == ("r11",)]
-    assert len(r11) == 6
-    assert not a.targets.misaligned
+    assert len(r11) == resolver_jumps(LDSO) >= 4
+    # glibc < 2.35's `lea . - _dl_tlsdesc_resolve_hold(%rip),%rsi` (docs/cases.md, explained
+    # residue): the displacement is the lea's offset from its function's (aligned) entry,
+    # which lies at or after the FDE's start; a value never called
+    starts = sorted(a.eh.function_starts)
+
+    def resolve_hold_slip(i, target):
+        entry = i.addr - (target - i.end)
+        return i.mnemonic == "lea" and i.rip_ref == target and entry % 16 == 0 and starts[bisect.bisect_right(starts, i.addr) - 1] <= entry <= i.addr
+
+    for target in a.targets.misaligned:
+        assert any(resolve_hold_slip(i, target) for i in a.dis.insns), hex(target)
 
 
 # -- labelling indirect jumps --------------------------------------------------------------
@@ -625,6 +865,26 @@ def test_constant_table_in_code_used_long_after_its_address_is_loaded(assemble):
     assert table not in a.reachable
 
 
+def test_code_pointer_followed_by_padding_nop(assemble):
+    # docs/cases.md TGT-8: glibc 2.35's static strncmp resolver (GCC 11) loads an
+    # implementation's address and branches away; alignment padding follows, a multi-byte nop
+    # whose memory operand names the register. It is not a dereference: the address stays a
+    # code pointer (the IFUNC PLT jumps there).
+    src = (
+        "    .text\n"
+        + labels("impl")
+        + "impl:\n    xor %eax, %eax\n    ret\n"
+        + FUNC.format("resolver")
+        + "    lea impl(%rip), %rax\n    test %edi, %edi\n    je 1f\n"
+        + "    .byte 0x66, 0x2e, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00\n"  # cs nopw 0x0(%rax,%rax,1)
+        + "1:  ret\n"
+        + END
+    )
+    a = analyze(ElfImage.from_path(assemble(src)))
+    impl = sym(a.image, "impl")
+    assert a.targets.classes.get(impl, 0) & TargetClass.CK
+
+
 def test_switch_returns(assemble):
     # M5c: returns the shadow stack checks leniently (runtime/lookup.s __bincfi_ret_sw):
     # in a function that loads %rsp (setcontext), also when the `ret` is under the next FDE
@@ -651,3 +911,23 @@ def test_switch_returns(assemble):
     rets = sorted(addr for addr, kind in a.branches.items() if kind is BranchKind.RET)
     assert len(rets) == 4
     assert switch_returns(a.dis, a.eh, a.branches) == {rets[0], rets[1], rets[3]}
+
+
+def test_tlsdesc_plt_stub_is_a_code_pointer(tmp_path):
+    """docs/cases.md TGT-9: glibc before 2.35 binds TLS descriptors lazily: ld.so puts the
+    module's DT_TLSDESC_PLT stub in each descriptor, and the first `call *(%rax)` reaches it."""
+    import shutil
+    import subprocess
+
+    if shutil.which("gcc") is None:
+        pytest.skip("needs gcc")
+    (tmp_path / "t.c").write_text("__thread int v = 3;\nint get(void) { return v; }\n")
+    lib = tmp_path / "libt.so"
+    subprocess.run(
+        ["gcc", "-O2", "-shared", "-fPIC", "-mtls-dialect=gnu2", "-Wl,-z,lazy", "-o", lib, tmp_path / "t.c"], check=True
+    )
+    img = ElfImage.from_path(lib)
+    stub = img.dynamic_value("DT_TLSDESC_PLT")
+    if not stub:
+        pytest.skip("the linker made no DT_TLSDESC_PLT")
+    assert analyze(img).targets.classes.get(stub, 0) & TargetClass.CK

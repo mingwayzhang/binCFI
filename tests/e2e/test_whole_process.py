@@ -11,14 +11,15 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from tests.system import DL_LIBS, system_header, system_lib
 
 needs_compilers = pytest.mark.skipif(
     shutil.which("gcc") is None or shutil.which("g++") is None, reason="needs gcc and g++"
 )
 SYSTEM_LIBS = [
-    Path("/lib/x86_64-linux-gnu/libm.so.6"),
-    Path("/lib/x86_64-linux-gnu/libgcc_s.so.1"),
-    Path("/lib/x86_64-linux-gnu/libstdc++.so.6"),
+    system_lib("libm.so.6"),
+    system_lib("libgcc_s.so.1"),
+    system_lib("libstdc++.so.6"),
 ]
 
 TLS_LIB = r"""
@@ -123,7 +124,7 @@ def _build(d: Path, lib_src: str, main_src: str, cxx: bool, lib_flags=()) -> tup
     (d / f"lib.{ext}").write_text(lib_src)
     (d / f"main.{ext}").write_text(main_src)
     subprocess.run([cc, "-O2", "-fPIC", "-shared", *lib_flags, "-o", d / "libt.so", d / f"lib.{ext}"], check=True)
-    subprocess.run([cc, "-O2", "-o", d / "main", d / f"main.{ext}", f"-L{d}", "-lt", f"-Wl,-rpath,{d}", "-pthread"],
+    subprocess.run([cc, "-O2", "-o", d / "main", d / f"main.{ext}", f"-L{d}", "-lt", f"-Wl,-rpath,{d}", "-pthread", *DL_LIBS],
                    check=True)
     return d / "main", d / "libt.so"
 
@@ -151,6 +152,20 @@ def test_cxx_exceptions_across_modules(m4_runtime, tmp_path):
     main, lib = _build(tmp_path, CXX_LIB, CXX_MAIN, cxx=True)
     r = _compare(m4_runtime, main, lib)
     assert b"caught: rethrown: bad" in r.stdout
+
+
+@needs_compilers
+def test_library_without_code(cfi_runtime, tmp_path):
+    """docs/cases.md RW-9: a library with data only (openSUSE's libicudata) is rewritten and
+    loaded like any other."""
+    main, lib = _build(tmp_path, "const int table[3] = {1, 2, 42};\n",
+                       '#include <stdio.h>\nextern const int table[3];\n'
+                       'int main(void) { printf("%d\\n", table[2]); return 0; }\n',
+                       cxx=False, lib_flags=["-nostdlib"])
+    phdrs = subprocess.run(["readelf", "-lW", lib], capture_output=True, text=True, check=True).stdout
+    assert not [line for line in phdrs.splitlines() if line.strip().startswith("LOAD") and " E " in line]
+    r = _compare(cfi_runtime, main, lib)
+    assert r.stdout == b"42\n"
 
 
 @needs_compilers
@@ -358,10 +373,10 @@ int main(int argc, char **argv) {
     int v[8] = {5, 3, 8, 1, 9, 2, 7, 4};
     qsort(v, 8, sizeof v[0], (int (*)(const void *, const void *))code);   /* called from libc */
     double x = ((double (*)(double))code2)(2.0);
-    if (argc > 1) {   /* forged: the address after the template is another function */
-        unsigned char *t = code;
+    if (argc > 1) {   /* forged: the trampoline's entry is another function */
+        unsigned char *t = code;   /* before libffi 3.3, `movabs $entry,%r11` first (LDR-14) */
         void *other = (void *)getpid;
-        memcpy(t + (t[0] == 0xf3 ? 24 : 16), &other, sizeof other);
+        memcpy(t + (t[0] == 0xf3 ? 24 : t[0] == 0x49 ? 2 : 16), &other, sizeof other);
         ((int (*)(const void *, const void *))code)(v, v);
     }
     printf("%d %d %d %g\n", v[0], v[7], calls > 0, x);
@@ -371,7 +386,7 @@ int main(int argc, char **argv) {
 
 
 @needs_compilers
-@pytest.mark.skipif(not Path("/usr/include/x86_64-linux-gnu/ffi.h").exists(), reason="needs libffi-dev")
+@pytest.mark.skipif(not system_header("ffi.h").exists(), reason="needs libffi-dev")
 def test_libffi_closures(cfi_runtime, tmp_path):
     # docs/cases.md LDR-8: libffi's closure memory is mapped without PROT_EXEC (deny mode
     # used to refuse it), and a call to a trampoline is interpreted: the closure entry's
@@ -379,7 +394,7 @@ def test_libffi_closures(cfi_runtime, tmp_path):
     (tmp_path / "main.c").write_text(FFI_MAIN)
     main = tmp_path / "main"
     subprocess.run(["gcc", "-O2", "-o", main, tmp_path / "main.c", "-lffi"], check=True)
-    cfi_runtime.put(Path("/usr/lib/x86_64-linux-gnu/libffi.so.8"))
+    cfi_runtime.put_dependencies(main)  # libffi.so.8, .so.7 (3.3) or .so.6 (3.1, LDR-14)
     cfi_runtime.put(main)
     env = cfi_runtime.env(BINCFI_UNINSTRUMENTED="deny")
     r = cfi_runtime.run([main], env=env)

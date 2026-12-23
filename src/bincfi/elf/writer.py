@@ -6,12 +6,16 @@ translated code, unwind tables, debug info and the program's own data refer to o
 addresses. Tools that add a segment by shifting the file (LIEF does, for ET_DYN) cannot be
 used. Instead:
 
-  - the new content goes at the end of the file, page aligned, as new PT_LOADs placed
-    after the last original PT_LOAD (the loader requires them in address order): an
-    optional read-write data segment (the module's link page; ld.so's runtime state), then
-    the read-execute code segment;
+  - the new content goes after the end of the file, as new PT_LOADs placed after the last
+    original PT_LOAD (the loader requires them in address order): an optional read-write
+    data segment (the module's link page; ld.so's runtime state), then the read-execute
+    code segment;
   - the program header table moves to the start of that segment (the kernel and ld.so
     find it through the PT_LOAD covering e_phoff, and PT_PHDR is updated to match);
+  - the new segments keep the first PT_LOAD's vaddr - offset (the file is zero padded up
+    to there), so the ELF header plus e_phoff is the table's address in memory too: glibc's
+    ld.so finds its own table that way, and so do kernels before 5.18 for AT_PHDR
+    (docs/cases.md LDR-10);
   - the original PT_LOADs lose PF_X: the original code stays readable (data inside code,
     unwinders reading it) but never runs; only the new segment is executable;
   - a PT_BINCFI header points at the binCFI record inside the segment;
@@ -142,15 +146,22 @@ def build(
             raise ElfWriteError(f"interpreter path {interp!r} is longer than the original ({pi[5] - 1} bytes)")
         out[pi[2] : pi[2] + pi[5]] = new + bytes(pi[5] - len(new))
 
-    # The new segments: data (read-write), then code.
+    # The new segments: data (read-write), then code, each at vaddr - delta when the file
+    # does not extend past that (emit.plan_layout places them so), else at the next page.
+    delta = loads[0][3] - loads[0][2]
+
+    def place(vaddr: int) -> int:
+        off = vaddr - delta
+        return off if delta % page == 0 and off >= len(out) else _align(len(out), page)
+
     new_loads = []
     data_off = None
     if data is not None:
-        data_off = _align(len(out), page)
+        data_off = place(data.vaddr)
         out += bytes(data_off - len(out)) + data.content
         size = len(data.content)
         new_loads.append([PT_LOAD, C.PF_R | C.PF_W, data_off, data.vaddr, data.vaddr, size, size, page])
-    seg_off = _align(len(out), page)
+    seg_off = place(seg.vaddr)
     out += bytes(seg_off - len(out))
     new_phnum = phnum + 1 + len(new_loads) + 1
     if new_phnum * PHDR.size > seg.phdr_space:
@@ -215,12 +226,21 @@ def build(
 
 
 def write_file(path: str | os.PathLike, data: bytes, mode: int) -> None:
-    """Write atomically (temporary file + rename) with the given permission bits."""
+    """Write atomically (temporary file + rename) with the given permission bits. Runs of
+    zero pages are left as holes: the padding before the new segments (up to the image's
+    gaps and .bss, 2 MiB on binaries linked with that page size) takes no disk space."""
     path = Path(path)
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as f:
-            f.write(data)
+            view, zero, chunk = memoryview(data), bytes(1 << 16), 1 << 16
+            for at in range(0, len(data), chunk):
+                part = view[at : at + chunk]
+                if len(part) == chunk and part == zero:
+                    f.seek(chunk, os.SEEK_CUR)
+                else:
+                    f.write(part)
+            f.truncate(len(data))
         os.chmod(tmp, mode)
         os.replace(tmp, path)
     except BaseException:

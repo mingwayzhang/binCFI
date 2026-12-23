@@ -83,7 +83,15 @@ int main(int argc, char **argv) { volatile fp p = inc; return tail(p, argc) + no
 """
 
 
-@pytest.mark.skipif(shutil.which("clang") is None, reason="needs clang")
+def clang_has_kcfi() -> bool:
+    """clang supports -fsanitize=kcfi from version 16 on."""
+    if shutil.which("clang") is None:
+        return False
+    probe = subprocess.run(["clang", "-fsanitize=kcfi", "-x", "c", "-c", "-o", "/dev/null", "-"], input=b"int f(void){return 0;}", capture_output=True)
+    return probe.returncode == 0
+
+
+@pytest.mark.skipif(not clang_has_kcfi(), reason="needs clang with -fsanitize=kcfi (clang >= 16)")
 @pytest.mark.parametrize("opt", ["-O0", "-O2"])
 def test_clang_kcfi_build_is_refused(tmp_path, opt):
     src = tmp_path / "k.c"

@@ -54,6 +54,8 @@ KNOWN = {
     # module into a rewritten program, whose original code is not executable, so its first
     # call into libc faults and the test skips itself. Needs on-demand rewriting (M6).
     "tests/csplit/csplit-io-err": ("SKIP", "LD_PRELOAD shim built by the test"),
+    # Runs only where df reads the mount table with getmntent (RHEL 9; it skips itself on Ubuntu).
+    "tests/df/no-mtab-status": ("SKIP", "LD_PRELOAD shim built by the test"),
     "tests/ls/getxattr-speedup": ("SKIP", "LD_PRELOAD shim built by the test"),
     "tests/rm/rm-readdir-fail": ("SKIP", "LD_PRELOAD shim built by the test"),
     # `env -i PATH=... env -0`: the inner env, a rewritten copy started by the kernel, gets no
@@ -144,7 +146,9 @@ def make_runtime(workdir: Path, orig: Path) -> tuple[Path, Path]:
     root = workdir / "store"
     shutil.rmtree(root, ignore_errors=True)
     libs = sorted({path for p in programs(orig / "src") for _, path in deploy.dependencies(p) if path is not None})
-    extra = sorted((orig / "src").glob("*.so")) + deploy.default_manifest()
+    # gconv: tests run in every installed locale; a legacy charset (gv_GB is ISO-8859-1) makes
+    # mbrtowc dlopen its converter (openSUSE installs all compiled locales)
+    extra = sorted((orig / "src").glob("*.so")) + deploy.default_manifest() + deploy.read_manifest("gconv")
     log(f"prewarming the store: {len(libs)} libraries, {len(extra)} preloaded or dlopen modules, and theirs")
     for e in deploy.prewarm(libs + extra, root):
         log(f"  {e.status:<11} {e.path or e.name} {e.error}".rstrip())

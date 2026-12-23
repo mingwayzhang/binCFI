@@ -8,18 +8,17 @@
 
 # ld.so's new entry point. The kernel starts the process here with the initial stack
 # (argc, argv, envp, auxv) at %rsp and %rdx = 0; rt_init registers the modules the kernel
-# mapped and fills their link pages, then ld.so's own entry point runs as before.
+# mapped and fills their link pages, then ld.so's own entry point runs as before, on the
+# stack rt_init returns (the same, or above a `--argv0 A` it took off: docs/cases.md LDR-13).
 	.type	__bincfi_rt_start, @function
 __bincfi_rt_start:
-	mov	%rsp, %r12			# callee-saved: survive rt_init
-	mov	%rdx, %rbx
+	mov	%rdx, %rbx			# callee-saved: survives rt_init
 	mov	%rsp, %rdi
 	and	$-16, %rsp
 	call	rt_init
-	mov	%r12, %rsp
+	mov	%rax, %rsp
 	mov	%rbx, %rdx
 	xor	%ebx, %ebx			# the registers the kernel zeroed
-	xor	%r12d, %r12d
 	jmp	__bincfi_rt_entry
 
 # Cross-module dispatchers, called from every rewritten module's lookup routines (through
