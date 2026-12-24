@@ -2,7 +2,7 @@
 
 > This file is the project's persistent memory. Read it at the start of each session; update it at the end.
 
-_Last updated: 2026-12-22 (M5c software shadow stack implemented and verified on branch `m5c-shadow-stack`, not committed; side plan merged as PR #3; CI on GitHub Actions; v0.1.0 on github.com/mingwayzhang/binCFI, public)._
+_Last updated: 2026-12-23 (release v0.2.0: M5b, no executable original code, M5c and M5e merged; next M5d; github.com/mingwayzhang/binCFI, public)._
 
 ## Done
 
@@ -129,6 +129,7 @@ _Last updated: 2026-12-22 (M5c software shadow stack implemented and verified on
   - Suites with the inline push as default (before it was dropped): default 1178 passed, 41 skipped; apps 35/35, pairing 5/5; coreutils 7 known; libstdc++ 5187/336/2/0.
   - Final, routine push only (inline removed, 2026-12-22): unit 175; default suite 1178 passed, 41 skipped; apps 35/35 and pairing 5/5; coreutils 7 known differences, 0 unexpected; libstdc++ `--launch both` 5187 pass, 336 fail in both, 2 varying, 0 differ; ruff clean.
   - Left: the PR (branch `m5c-shadow-stack`); `sudo .venv/bin/bincfi install-loader` for format 7.
+- 2026-12-23: **Release v0.2.0** (tag `v0.2.0` on main, user: the first version tested across glibc versions). It contains M5b, no executable original code, M5c and M5e (PRs #3, #5, #6, #7), and is tested on every glibc from 2.28 to 2.44 (29 distribution roots, every suite). The version is 0.2.0 in pyproject.toml, `bincfi --version` and CITATION.cff. The README status and the design.md M5e row are brought up to date.
 
 ## In Progress
 
@@ -146,7 +147,7 @@ _Last updated: 2026-12-22 (M5c software shadow stack implemented and verified on
     - **Test and harness fixes:** the app suite on RPM and SUSE layouts (`installed()`, lib64 manifest paths, Python 3.6's subprocess, OpenSSH 8.0 without `-Y sign`, git < 2.28 without `init -b`, gdb's dlopen'd libdebuginfod and lib-dynload on Fedora); libstdcxx_check: GCC 8 without `-fdiagnostics-plain-output`, GCC 16's headers (`std::__throw_runtime_error` moved), the same environment on both sides, and two verdicts that are not differences: `crash-both` (the original crashed at a bad transfer and binCFI stopped it there: a violation, or DIS-4's `ud2`) and `as ld.so T` (the loader launch behaves as the original under `ld.so T`: AL2023's and Leap's newer libstdc++ under old headers reads past the debug formatter, static programs before glibc 2.33); `KNOWN_ANY` for 103382, 84110, poll.cc and an old self-move (reasons in the script); coreutils_check prewarms gconv (Leap installs every locale) and knows df/no-mtab-status (an LD_PRELOAD shim).
     - **Known limitation found, documented (usage.md):** unwinding out of a signal handler stops at the signal frame (the interrupted RIP is translated code without unwind information): a throw from a handler terminates, and a thread cancelled while blocked in a cancellation point skips its C++ destructors (C cleanup handlers run). Every root; M5d's translated FDEs (D5) fix it. libstdc++'s 103382 shows it on every root. **Fixed in part 2 (LDR-17).**
   - **Part 1 done**, PR #6, merged 2026-12-23.
-- **M5e part 2** (branch `m5e-part2` from main `05b5103`, committed 2026-12-23, PR against main; user goal 2026-12-23: finish M5e and test it on every glibc with every suite until no bug is left).
+- **M5e part 2** (branch `m5e-part2` from main `05b5103`, merged as PR #7 2026-12-23, released in v0.2.0; user goal 2026-12-23: finish M5e and test it on every glibc with every suite until no bug is left).
   - **Bugs fixed** (cases.md, each with a test):
     - JT-16: glibc 2.28–2.35's `__memmove_ssse3` jumps through the register a table set (CPUs without AVX). Was the part 1 open case.
     - LDR-15: a static program run by ld.so before glibc 2.34. Was the part 1 known difference.
@@ -195,7 +196,7 @@ _Last updated: 2026-12-22 (M5c software shadow stack implemented and verified on
       - coreutils: only the host's known differences: four LD_PRELOAD shims (`df/no-mtab-status` on 8 roots only) and two gdb breakpoints in `tail`.
       - libstdc++: no unexplained difference. Seven roots show `KNOWN_ANY` differences: `unordered_set/cons/self_move`, `regex/84110`, `future/members/poll`.
   - **Host results** (after step 4, TC-6, LDR-26 and LDR-27): unit 221; default suite 1257 passed, 42 skipped; ruff clean. The installed loader is reinstalled at format 8.
-  - **Part 2 done.** Left: review and merge (user). Then M5d.
+  - **Part 2 done**, PR #7, merged 2026-12-23. Next: M5d.
 - M5d's uncommitted docs/syscalls.md §5c (the glibc 2.39 CET inventory) is in `git stash` "M5d: docs/syscalls.md 5c CET inventory" for branch `m5d-sw-shadow-stack`.
 
 ## Next

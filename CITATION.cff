@@ -8,8 +8,8 @@ type: software
 authors:
   - family-names: Zhang
     given-names: Mingwei
-version: 0.1.0
-date-released: 2026-12-19
+version: 0.2.0
+date-released: 2026-12-23
 license: BSD-2-Clause AND 0BSD
 repository-code: "https://github.com/mingwayzhang/binCFI"
 keywords:
