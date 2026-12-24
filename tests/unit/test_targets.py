@@ -289,6 +289,61 @@ def test_bound_checked_on_a_copy_of_the_index(assemble, check, index):
 
 
 @pytest.mark.parametrize(
+    "first, second",
+    [("cmp $1, %eax\n    ja .Ldisp", "cmp $3, %eax\n    ja .Ldef"),
+     ("cmp $3, %eax\n    jbe .Ldisp", "cmp $9, %eax\n    ja .Ldef")],
+    ids=["lower-bound-edge", "two-checks"],
+)
+def test_bound_does_not_depend_on_the_edge_or_hash_order(assemble, first, second):
+    # readelf 2.38 (Ubuntu 22.04): `mov %eax,%ecx; cmp $1,%eax; ja dispatch; ...; dispatch:
+    # cmp $0x12,%eax; ja; ...(%r11,%rcx,4)`. The first check, reached through its taken edge,
+    # says eax > 1; it was taken for "2 entries", and which check bounded the copy depended
+    # on the hash seed (docs/cases.md JT-17). Each seed runs in its own interpreter.
+    import subprocess
+    import sys
+
+    src = (
+        "    .text\n"
+        + labels("case0", "case1", "case2", "case3")
+        + FUNC.format("f_switch")
+        + f"""
+    mov %edi, %eax
+    cmp $3, %eax
+    ja .Ldef
+    mov %eax, %ecx
+    {first}
+    xor %eax, %eax
+    ret
+.Ldisp:
+    {second}
+    lea .Ltab(%rip), %rdx
+    movslq (%rdx,%rcx,4), %rax
+    add %rdx, %rax
+    jmp *%rax
+.Ldef: xor %eax, %eax
+    ret
+"""
+        + CASES
+        + END
+        + REL_TABLE.format(".Ltab")
+    )
+    path = assemble(src)
+    probe = (
+        "import sys\n"
+        "from bincfi.analysis.module import analyze\n"
+        "from bincfi.elf import ElfImage\n"
+        "a = analyze(ElfImage.from_path(sys.argv[1]))\n"
+        "print([(jt.form.bound, sorted(set(jt.targets))) for jt in a.jump_tables])\n"
+    )
+    img = ElfImage.from_path(path)
+    want = repr([(4, sorted(cases(img)))])
+    for seed in range(6):
+        out = subprocess.run([sys.executable, "-c", probe, str(path)], capture_output=True, text=True,
+                             env={**os.environ, "PYTHONHASHSEED": str(seed)}, check=True).stdout.strip()
+        assert out == want, f"PYTHONHASHSEED={seed}"
+
+
+@pytest.mark.parametrize(
     "reach",
     ["    mov $3, %edi\n    call visit\n", "    lea visit(%rip), %rax\n    mov $3, %edi\n    call *%rax\n"],
     ids=["direct-call", "address-taken"],
@@ -945,34 +1000,6 @@ def test_code_pointer_followed_by_padding_nop(assemble):
     a = analyze(ElfImage.from_path(assemble(src)))
     impl = sym(a.image, "impl")
     assert a.targets.classes.get(impl, 0) & TargetClass.CK
-
-
-def test_switch_returns(assemble):
-    # M5c: returns the shadow stack checks leniently (runtime/lookup.s __bincfi_ret_sw):
-    # in a function that loads %rsp (setcontext), also when the `ret` is under the next FDE
-    # and reached by falling through (glibc's setcontext, docs/cases.md SS-1), and in code
-    # without unwind information. Ordinary returns stay strict.
-    from bincfi.analysis.targets import switch_returns
-
-    src = (
-        FUNC.format("sw1")
-        + "    mov 8(%rdi), %rsp\n    push %rcx\n    ret\n"
-        + END
-        + FUNC.format("sw2")
-        + "    mov 8(%rdi), %rsp\n    push %rcx\n"
-        + END
-        + "    .cfi_startproc\n    xor %eax, %eax\n    ret\n"
-        + END
-        + FUNC.format("plain")
-        + "    push %rbx\n    pop %rbx\n    ret\n"
-        + END
-        + "    .globl nofde\n    .type nofde,@function\nnofde:\n    ret\n"
-    )
-    img = ElfImage.from_path(assemble(src))
-    a = analyze(img)
-    rets = sorted(addr for addr, kind in a.branches.items() if kind is BranchKind.RET)
-    assert len(rets) == 4
-    assert switch_returns(a.dis, a.eh, a.branches) == {rets[0], rets[1], rets[3]}
 
 
 def test_tlsdesc_plt_stub_is_a_code_pointer(tmp_path):

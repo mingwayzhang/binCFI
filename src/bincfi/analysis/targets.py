@@ -296,60 +296,6 @@ def _moves_stack(insn: Insn) -> bool:
     return True
 
 
-def switch_returns(dis: Disassembly, eh: EhInfo, branches: dict[int, BranchKind]) -> set[int]:
-    """Returns whose return address may be one the function put on a new stack itself: in a
-    function that loads %rsp from elsewhere (setcontext, swapcontext, coroutine switches:
-    `mov ..., %rsp; push target; ret`), or in code without unwind information. The shadow
-    stack checks them leniently (runtime/lookup.s __bincfi_ret_sw); every other return must
-    match its call exactly (docs/design.md, M5c).
-
-    Also the returns that code after a stack move reaches, by falling through or by direct
-    branches, in another FDE: glibc's setcontext ends in `xor %eax,%eax; ret` under the FDE
-    that PSEUDO_END opens for its error path (docs/cases.md SS-1)."""
-    out: set[int] = set()
-    switches: dict[int, bool] = {}
-    for addr, kind in branches.items():
-        if kind is not BranchKind.RET:
-            continue
-        frames = eh.frame_entries_containing(addr)
-        if not frames:
-            out.add(addr)
-            continue
-        frame = max(frames, key=lambda f: f.start)
-        if frame.start not in switches:
-            switches[frame.start] = any(_moves_stack(i) for i in dis.between(frame.code_start, frame.end))
-        if switches[frame.start]:
-            out.add(addr)
-    for insn in dis.insns:
-        if "sp" in insn.op_str and _moves_stack(insn):
-            out |= {a for a in _returns_after(dis, insn) if branches.get(a) is BranchKind.RET}
-    return out
-
-
-def _returns_after(dis: Disassembly, start: Insn, limit: int = 256) -> set[int]:
-    """The `ret`s reached from `start` by falling through and by direct branches, in its
-    first `limit` instructions; calls are assumed to return."""
-    seen: set[int] = set()
-    out: set[int] = set()
-    work = [start.end]
-    while work and len(seen) < limit:
-        a = work.pop()
-        if a in seen:
-            continue
-        seen.add(a)
-        i = dis.at(a)
-        if i is None:
-            continue
-        if i.flow is Flow.RET:
-            out.add(a)
-            continue
-        if i.flow in (Flow.JMP, Flow.JCC) and i.target is not None:
-            work.append(i.target)
-        if not i.is_terminator:
-            work.append(i.end)
-    return out
-
-
 def label_jumps(
     dis: Disassembly, eh: EhInfo, branches: dict[int, BranchKind], tables: list[JumpTable]
 ) -> dict[int, JumpEvidence]:

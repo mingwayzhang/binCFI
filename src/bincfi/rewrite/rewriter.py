@@ -39,6 +39,7 @@ class RewriteResult:
     unwind_bytes: int = 0  # the new .eh_frame, LSDAs excluded, and .eh_frame_hdr
     rseq_sections: int = 0  # rseq critical sections given translated descriptors (rewrite/rseq.py)
     stray_signatures: list[int] = field(default_factory=list)  # RSEQ_SIG elsewhere than before an abort handler
+    anchors: object = None  # M5d: analysis/anchors.py Anchors (hooks found, missing, unfollowed switches)
     seconds: dict[str, float] = field(default_factory=dict)
 
     def summary(self) -> str:
@@ -63,8 +64,17 @@ class RewriteResult:
                 f"  WARNING: the rseq signature appears at {len(self.stray_signatures)} other places in the executable segment"
                 f" (first at {self.stray_signatures[0]:#x}): a forged rseq descriptor could enter there"
             )
-        if s.kinds.get("gs_write"):
-            lines.append(f"  writes %gs ({s.kinds['gs_write']} sites): the shadow stack is turned off when it is loaded")
+        if self.anchors is not None:
+            an = self.anchors
+            if an.found:
+                lines.append("  shadow stack anchors: " + ", ".join(f"{k} {len(v)}" for k, v in sorted(an.found.items())))
+            for m in an.missing:
+                lines.append(f"  WARNING: shadow stack: {m} (not followed: fails closed if it runs)")
+            if an.switches:
+                lines.append(
+                    f"  WARNING: {len(an.switches)} stack switches binCFI does not follow (first at {an.switches[0]:#x}):"
+                    " a return after one is a violation"
+                )
         if s.unsupported_unreachable or s.bad_direct_targets or s.fallthrough_into_data:
             lines.append(
                 f"  unreachable unsupported {len(s.unsupported_unreachable)}, branches to non-code "
@@ -85,7 +95,7 @@ def rewrite(
 ) -> RewriteResult:
     """`relax` lists indirect jumps (original addresses) that check both tables whatever
     their label (overrides; docs/design.md, "Policy"). `debug_options`: the runtime in the
-    copy (ld.so's, or a static program's) honours BINCFI_DEBUG_RET and BINCFI_DEBUG_RING."""
+    copy (ld.so's, or a static program's) honours BINCFI_DEBUG_SS."""
     path, output = Path(path), Path(output)
     if path.resolve() == output.resolve():
         raise ValueError("refusing to overwrite the original file")
@@ -179,6 +189,7 @@ def rewrite(
         unwind_bytes=unwind["eh_frame"][1] + unwind["hdr"][1],
         rseq_sections=len(em.rseq.sections) if em.rseq is not None else 0,
         stray_signatures=stray,
+        anchors=em.anchors,
         seconds=seconds,
     )
 

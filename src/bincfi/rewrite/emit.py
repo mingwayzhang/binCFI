@@ -21,18 +21,21 @@ Per instruction:
   - RIP-relative operand: the original bytes with the displacement recomputed;
   - direct jmp/jcc: retargeted to the translated label (`as` picks rel8 or rel32);
   - call (direct or indirect): a real `call` to a per-site stub, so the return stack buffer
-    holds the translated return address R' (the label right after the call). In mode 1
-    (the shadow stack, M5c) the stub pushes {R', R'-R, slot} on the thread's ring, then
-    rewrites the return address on the stack to the original R, so unwinding, exceptions
-    and `__builtin_return_address` keep seeing original addresses, and jumps to the
-    callee: directly, or for an indirect call through __bincfi_icall. Stubs are placed
-    after the next instruction that does not fall through, never between a call and its
-    continuation;
-  - ret: __bincfi_ret (or __bincfi_ret_sw in functions that switch stacks) replaces R on
-    the stack by its translation R', from the ring's top entry or the RET table, then the
-    original `ret` pops it, as the return stack buffer predicted;
+    holds the translated return address R' (the label right after the call). The stub pushes
+    R and R' on the thread's shadow stack (M5d, __bincfi_ss_push), then rewrites the return
+    address on the stack to the original R, so unwinding, exceptions and
+    `__builtin_return_address` keep seeing original addresses, and jumps to the callee:
+    directly, or for an indirect call through __bincfi_icall. Stubs are placed after the
+    next instruction that does not fall through, never between a call and its continuation;
+  - ret: __bincfi_ret pops the shadow stack's top entry if its R is the return address and
+    replaces it by R' (any other return is a violation), then the original `ret` pops it,
+    as the return stack buffer predicted. glibc's context returns (`push; ret` in setcontext
+    and swapcontext) use __bincfi_ret_ctx, other returns to an address the function pushed
+    itself __bincfi_ret_jump (a jump, checked as one);
+  - M5d's anchors (analysis/anchors.py): calls into the shadow stack hooks at setjmp's
+    exits, longjmp's entry and final jump, the context functions, libgcc's eh_return;
   - clone, vfork, clone3 `syscall`s: inline (lookup.s BINCFI_CLONE), so a new thread gets
-    its own ring before it runs anything;
+    its own shadow stack before it runs anything;
   - indirect jump: through a lookup routine (see runtime/lookup.s for the protocol). An
     indirect jump calls the routine for its label (analysis.targets.label_jumps):
     __bincfi_tail, __bincfi_jtab or __bincfi_ij; a relaxed site (an override) calls
@@ -44,17 +47,16 @@ Non-allocated sections, never loaded: `.bincfi.map` lists (original, translated)
 every instruction, for tools (gdb, M7); the runtime never reads it. `.bincfi.sites` describes
 every indirect branch site but returns (rewrite/sites.py).
 
-Header (format 8; 7 before the system-call site table, 6 before the shadow stack, 5 before
+Header (format 9; 8 before M5d's shadow stack, 7 before the system-call site table, 6 before the shadow stack, 5 before
 the original code became non-executable, 4 before calls and returns were paired, 3 before the
 system-call hooks), all offsets relative to the module's load base:
     0  "BINCFI\\0\\0"          8  u32 format, u32 flags (bit 0: position independent;
                                               bit 1: unused (was: original code kept);
                                               bit 2: a static program with the runtime;
                                               bit 3: libffi, closure entries at 84;
-                                              bit 4: writes %gs (the shadow stack is
-                                                     turned off when it is loaded);
+                                              bit 4: unused (was: writes %gs; refused now);
                                               bit 5: debug options (the runtime honours
-                                                     BINCFI_DEBUG_RET, BINCFI_DEBUG_RING);
+                                                     BINCFI_DEBUG_SS);
                                               bit 6: libffi before 3.3: ffi[1] and ffi[2]
                                                      are stubs setting and clearing CF)
    16  u32 mtt_ret, log2      24  u32 mtt_call, log2
@@ -67,6 +69,8 @@ system-call hooks), all offsets relative to the module's load base:
    84  u32 ffi[3]             (libffi's closure entries, 0 if unused; rewrite/libffi.py)
    96  u8 build-id length, build-id bytes (at most 31)
   128  u32 sys, sys_size      (the system-call site table, see above)
+  136  u32 lp, lp_size        ({u32 start, end, pad}: call sites with a landing pad, module
+                              offsets, sorted; the shadow stack's eh_return hook, M5d P9)
 
 The link page (first page of the data segment) holds three pointers that ld.so's runtime
 fills when it maps the module, then makes read-only: the cross-module dispatchers for RET
@@ -75,11 +79,11 @@ outside the module calls the dispatcher of its class; a null pointer means the m
 not loaded by the binCFI loader: the target is let through, after a warning the first time
 (the byte at offset 24 records that it was given; the page is writable in that case).
 Offset 32 holds the loader's system-call handler (rt.c rt_syscall), which the module's hooked
-`syscall` sites reach through __bincfi_syscall; null: a plain `syscall`. The byte at offset 40
-is the return mode (1: shadow stack; 0: table check only, also without a binCFI loader),
-offset 48 the handler a clone-family child runs first (rt.s __bincfi_child_init), and offsets
-56, 64 and 72 the loader's code range and load base (zero in a static program), which libc's
-`_dl_find_object` uses (docs/cases.md LDR-19). From offset 2048: the translated rseq
+`syscall` sites reach through __bincfi_syscall; null: a plain `syscall`. Offset 40 is
+unused (was: the return mode), offset 48 the handler a clone-family child runs first (rt.s
+__bincfi_child_init), offsets 56, 64 and 72 the loader's code range and load base (zero in a
+static program), which libc's `_dl_find_object` uses (docs/cases.md LDR-19), and offset 80 the
+shadow stack hooks' entry (rt.s __bincfi_ss_entry). From offset 2048: the translated rseq
 descriptors (rewrite/rseq.py), written module-relative by the rewriter; the loader adds the
 load base.
 """
@@ -92,7 +96,8 @@ from dataclasses import dataclass, field
 
 from bincfi.analysis.module import Analysis
 from bincfi.analysis.jumptables import reg64
-from bincfi.analysis.targets import CALL_CLASS, RET_CLASS, BranchKind, switch_returns
+from bincfi.analysis.anchors import RET_CTX, RET_JUMP, find_anchors
+from bincfi.analysis.targets import CALL_CLASS, RET_CLASS, BranchKind
 from bincfi.disasm import Flow, Insn
 from bincfi.disasm.insn import LEGACY_PREFIXES
 from bincfi.rewrite import rseq, sites
@@ -102,17 +107,16 @@ from bincfi.rewrite.libffi import MAP_FFI
 from bincfi.rewrite.libffi import MAX_ENTRIES as MAX_FFI_ENTRIES
 from bincfi.rewrite.mtt import HashTable, build_table
 
-FORMAT = 8
-HEADER_SIZE = 136
+FORMAT = 9
+HEADER_SIZE = 144
 FLAG_PIC = 1
 FLAG_STATIC = 4  # a static program carrying the loader's runtime (rewrite/ldso.py)
 FLAG_FFI = 8  # libffi: closure entries listed at offset 84 (rewrite/libffi.py)
-FLAG_GS = 16  # writes %gs: loading it turns the shadow stack off (M5c)
 FLAG_DEBUG = 32  # the runtime in this module honours the debug variables (bincfi rewrite --debug-options)
 FLAG_FFI_CARRY = 64  # libffi before 3.3: ffi[0] takes CF, ffi[1]/ffi[2] are stc/clc stubs to it
 CLONE_FAMILY = frozenset({56, 58, 435})  # clone, vfork, clone3: inline at their sites (lookup.s BINCFI_CLONE)
-# A call stub pushes on the shadow stack by calling the shared __bincfi_ss_push (27-byte
-# stubs; an inline push was dropped for its code size: docs/design.md, M5c performance).
+# A call stub pushes on the shadow stack by calling the shared __bincfi_ss_push (an inline
+# push was dropped for its code size: docs/design.md, M5c performance).
 SUBQ_RSP_IMM32 = "\t.byte 0x48, 0x81, 0x2c, 0x24"  # subq $imm32, (%rsp): the push routine reads the imm32
 # The stub writes no lower than F-40 before its body reads an indirect call's operand (F =
 # %rsp at the call): R' at F-8, then __bincfi_ss_push's return address and three spills. A
@@ -191,6 +195,7 @@ class EmittedModule:
     stats: EmitStats
     frames: FramePlan  # the translated FDEs (rewrite/ehframe.py), verified after assembly
     rseq: rseq.RseqPlan | None = None  # rseq critical sections (rewrite/rseq.py)
+    anchors: object = None  # M5d's shadow stack anchors (analysis/anchors.py)
 
 
 def _o(addr: int) -> str:
@@ -275,7 +280,8 @@ class Emitter:
             (s.value for s in analysis.image.dynamic_symbols if s.name == "_dl_find_object" and s.defined and s.is_function),
             None,
         )
-        self.switch_returns = switch_returns(analysis.dis, analysis.eh, analysis.branches)
+        # M5d's hooks: setjmp, longjmp, contexts, libgcc's eh_return (analysis/anchors.py)
+        self.anchors = find_anchors(analysis)
         # rseq critical sections: translated descriptors in the link page (docs/cases.md LDR-25)
         try:
             self.rseq = rseq.plan(analysis)
@@ -289,6 +295,9 @@ class Emitter:
             if i.addr in analysis.reachable
             and (i.mnemonic == "wrgsbase" or (i.mnemonic in ("mov", "lgs") and i.op_str.split(",", 1)[0].strip() == "gs"))
         ]
+        if self.gs_writes:
+            # %gs holds every thread's shadow stack header (M5d D7)
+            raise RewriteError(f"writes %gs at {self.gs_writes[0]:#x}, where binCFI keeps the shadow stack: not supported")
         self.image = analysis.image
         self.dis = analysis.dis
         self.layout = layout
@@ -314,15 +323,14 @@ class Emitter:
         self.out.append("\tud2")
 
     def _call_with_stub(self, insn: Insn, body: list[str]) -> None:
-        """A paired call: `call` the site's stub, which pushes on the shadow stack in mode 1,
-        sets the original return address and then runs `body` (the transfer to the callee).
+        """A paired call: `call` the site's stub, which pushes on the shadow stack, sets the
+        original return address and then runs `body` (the transfer to the callee).
         The call pushes R', the label right after it, which is the translation of R when the
         next instruction is at R. The flags are dead at a call."""
         a = insn.addr
         self.out.append(f"\tcall .Lk_{a:x}\n.Lr_{a:x}:")
         delta = f"(.Lr_{a:x}-{_o(insn.end)})"  # R' - R: both fixed offsets from the load base
-        stub = [f".Lk_{a:x}:", "\tcmpb $1, __bincfi_link_mode(%rip)", f"\tjne .Lq_{a:x}", "\tcall __bincfi_ss_push"]
-        stub += [f".Lq_{a:x}:", SUBQ_RSP_IMM32, f"\t.long {delta}"]
+        stub = [f".Lk_{a:x}:", "\tcall __bincfi_ss_push", SUBQ_RSP_IMM32, f"\t.long {delta}"]
         self.stubs += [*stub, *body]
 
     def _site(self, insn: Insn) -> list[str]:
@@ -486,17 +494,38 @@ class Emitter:
         dead = fr.dead_slots(a)  # slots below %rsp that the call below overwrites (rewrite/ehframe.py)
         if dead:
             self.out += [*fr.save(a), *dead]
-        if insn.addr in self.switch_returns:
-            self.stats.kinds["ret_switch"] += 1
-            self.out.append("\tcall __bincfi_ret_sw")
-        else:
-            self.out.append("\tcall __bincfi_ret")
+        self.out += self._hooks(self.anchors.before.get(a, ()))
+        kind = self.anchors.rets.get(a)
+        if kind == RET_CTX:
+            self.stats.kinds["ret_context"] += 1
+        elif kind == RET_JUMP:
+            self.stats.kinds["ret_jump"] += 1
+        self.out.append(f"\tcall {kind or '__bincfi_ret'}")
         self.out += self._site(insn)
         self._raw(insn)  # the original ret (or ret $n), popping the translated return address
         if dead:
             self.out += fr.restore(a)
 
+    def _hooks(self, hooks) -> list[str]:
+        """Calls into M5d's hooks (runtime/lookup.s). They preserve every register and the
+        flags, and write only below %rsp, where nothing is live at the places they are made:
+        a function's entry or exit, glibc's longjmp's final jump, libgcc's landing-pad switch."""
+        for h in hooks:
+            self.stats.kinds["ss_hook"] += 1
+        return [f"\tcall {h}" for h in hooks]
+
     def _one(self, insn: Insn, nxt: Insn | None) -> None:
+        if insn.flow is not Flow.RET and insn.addr in self.anchors.before:
+            a, fr = insn.addr, self.frames
+            dead = fr.dead_slots(a)
+            self.out += [*fr.save(a), *dead] if dead else []
+            self.out += self._hooks(self.anchors.before[a])
+            self.out += fr.restore(a) if dead else []
+        self._one_insn(insn, nxt)
+        if insn.addr in self.anchors.after:
+            self.out += self._hooks(self.anchors.after[insn.addr])
+
+    def _one_insn(self, insn: Insn, nxt: Insn | None) -> None:
         if insn.mnemonic == ".byte":
             # A prefix split off the next instruction (disasm.insn.prefix_insn): keep it
             # adjacent, unless that instruction is a branch we replace.
@@ -518,9 +547,10 @@ class Emitter:
             # instruction, so the system call stays at the site (lookup.s BINCFI_CLONE).
             self.stats.kinds["syscall_clone"] += 1
             a, fr = insn.addr, self.frames
-            # The child's path moves %rsp by 128, then 136 (rows for it: rewrite/ehframe.py)
+            # %rsp moves by 128 around its calls, and by 136 on the child's path (rows for
+            # them: rewrite/ehframe.py)
             cfi = [";".join(x).replace("\t", " ") for x in (fr.save(a) + fr.move(a, 128), fr.move(a, 136), fr.restore(a))]
-            self.out.append(f"\tBINCFI_CLONE {self.clone_sites[insn.addr]}" + "".join(f', "{c}"' for c in cfi))
+            self.out.append("\tBINCFI_CLONE " + ", ".join(f'"{c}"' for c in cfi))
         elif insn.addr in self.sys_hooks:
             # A hooked system call (rewrite/ldso.py): the hook makes the system call. It is
             # called below the red zone, which the function around the site may be using.
@@ -618,6 +648,13 @@ class Emitter:
         if empty:
             out.append(f"\t.zero {8 * empty}")
 
+    def _landing_pads(self) -> list[tuple[int, int, int]]:
+        """The call sites with a landing pad, from the LSDAs (analysis/eh.py), module offsets,
+        sorted: the runtime pops a throw's discarded frames up to the call site the landing
+        pad belongs to (rt.c ss_eh_return; docs/compat.md P9)."""
+        sites = {(c.start, c.end, c.landing_pad) for c in self.a.eh.call_sites if c.landing_pad is not None and c.end > c.start}
+        return sorted(sites)
+
     def _ffi_entries(self) -> list[str]:
         if self.ffi is not None and self.ffi.carry:
             return [f"{self.ffi.entries[0]:#x}", ".Lbincfi_ffi_stc-__bincfi_base", ".Lbincfi_ffi_clc-__bincfi_base"]
@@ -630,8 +667,6 @@ class Emitter:
             flags |= FLAG_STATIC
         if self.ffi is not None:
             flags |= FLAG_FFI | (FLAG_FFI_CARRY if self.ffi.carry else 0)
-        if self.gs_writes:
-            flags |= FLAG_GS
         if self.debug_options:
             flags |= FLAG_DEBUG
         return flags
@@ -659,6 +694,7 @@ class Emitter:
             f"\t.byte {len(bid)}" + "".join(f", {b:#04x}" for b in bid),
             "\t.org __bincfi_header+128",
             "\t.long __bincfi_systab-__bincfi_base, __bincfi_systab_end-__bincfi_systab",
+            "\t.long __bincfi_lptab-__bincfi_base, __bincfi_lptab_end-__bincfi_lptab",
             f"\t.org __bincfi_header+{HEADER_SIZE}",
         ]
 
@@ -667,8 +703,6 @@ class Emitter:
         ret_keys = [a for a, c in targets.classes.items() if c & RET_CLASS]
         call_keys = [a for a, c in targets.classes.items() if c & CALL_CLASS]
         ret_table, call_table = build_table(ret_keys), build_table(call_keys)
-        if self.gs_writes:
-            self.stats.kinds["gs_write"] = len(self.gs_writes)
         out = self.out
         out += [
             "\t.text",
@@ -679,11 +713,11 @@ class Emitter:
             f"\t.set __bincfi_link_ijmp, __bincfi_base+{self.layout.data + 16:#x}",
             f"\t.set __bincfi_link_warned, __bincfi_base+{self.layout.data + 24:#x}",
             f"\t.set __bincfi_link_sys, __bincfi_base+{self.layout.data + 32:#x}",
-            f"\t.set __bincfi_link_mode, __bincfi_base+{self.layout.data + 40:#x}",
             f"\t.set __bincfi_link_child, __bincfi_base+{self.layout.data + 48:#x}",
             f"\t.set __bincfi_link_rtld_lo, __bincfi_base+{self.layout.data + 56:#x}",
             f"\t.set __bincfi_link_rtld_hi, __bincfi_base+{self.layout.data + 64:#x}",
             f"\t.set __bincfi_link_rtld_base, __bincfi_base+{self.layout.data + 72:#x}",
+            f"\t.set __bincfi_link_ss, __bincfi_base+{self.layout.data + 80:#x}",
             f"\t.set __bincfi_ret_shift, {ret_table.shift}",
             f"\t.set __bincfi_ret_mask, {ret_table.mask}",
             f"\t.set __bincfi_call_shift, {call_table.shift}",
@@ -712,8 +746,10 @@ class Emitter:
             f"\t.long {a:#x}, {_label(a)}-__bincfi_base, .Lsysr_{a:x}-__bincfi_base, .Lsysn_{a:x}-__bincfi_base"
             for a in self.sys_sites
         ]
+        out += ["__bincfi_systab_end:", "\t.balign 4", "__bincfi_lptab:"]
+        out += [f"\t.long {s:#x}, {e:#x}, {p:#x}" for s, e, p in self._landing_pads()]
         out += [
-            "__bincfi_systab_end:",
+            "__bincfi_lptab_end:",
             "\t.balign 16",
             "__bincfi_end:",
             "\t.set __bincfi_span, __bincfi_end-__bincfi_base",
@@ -726,7 +762,7 @@ class Emitter:
         for addr, kind, routine in sorted(self.site_records, key=lambda r: r[0]):
             out += sites.record(addr, f".Ls_{addr:x}-__bincfi_base", kind, routine, evidence.get(addr, 0), addr in self.relax)
         out.append("")
-        return EmittedModule("\n".join(out), self.layout, ret_table, call_table, self.stats, self.frames, self.rseq)
+        return EmittedModule("\n".join(out), self.layout, ret_table, call_table, self.stats, self.frames, self.rseq, self.anchors)
 
 
 def emit_module(

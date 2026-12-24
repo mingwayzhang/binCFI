@@ -126,7 +126,8 @@ static int profile() {
 }
 
 /* B2: si_addr of SIGFPE is the faulting instruction, the frame's RIP (both translated under
-   binCFI); a handler resumes past the 2-byte `idiv %ecx`. */
+   binCFI); a handler resumes past the 2-byte `idiv %ecx`: a translated address the kernel did
+   not save, which binCFI refuses (M5d D3, SROP). */
 static int fpe_ok;
 static void on_fpe(int, siginfo_t *si, void *ctx) {
     greg_t *rip = &((ucontext_t *)ctx)->uc_mcontext.gregs[REG_RIP];
@@ -517,7 +518,6 @@ def _both(cfi_runtime, prog, *args, timeout=60):
     "case, out",
     [
         ("profile", b"profile: 1000 samples, every backtrace reaches _start: 1\nloader code found: 1\n"),  # B1, LDR-19
-        ("fpe", b"fpe: si_addr is the frame's rip: 1, resumed: 1\n"),  # B2
         ("resume-function", b"landed\n"),  # A3
         ("clone", b"clone child ran: 1, exit 0\n"),  # A8
         ("restart", b"restart: 0 0, slept the full time: 1\n"),  # B5
@@ -535,6 +535,16 @@ def test_same_as_native(cfi_runtime, kernel_prog, case, out):
     assert (r.returncode, r.stdout, r.stderr) == (0, out, b""), r
 
 
+def test_skip_on_the_translated_rip_is_a_violation(cfi_runtime, kernel_prog):
+    # B2, A3: si_addr is the frame's RIP; a handler that moves the RIP past the faulting
+    # instruction sends rt_sigreturn to a translated address the kernel did not save, which
+    # M5d refuses (SROP into translated code; docs/usage.md limitations).
+    native, r = _both(cfi_runtime, kernel_prog, "fpe")
+    assert (native.returncode, native.stdout) == (0, b"fpe: si_addr is the frame's rip: 1, resumed: 1\n"), native
+    assert r.returncode == -signal.SIGABRT and r.stdout == b"", r
+    assert b"CFI violation: rt_sigreturn to a translated address the kernel did not save to 0x" in r.stderr, r
+
+
 def test_resume_at_a_non_target_faults(cfi_runtime, kernel_prog):
     # A3: rt_sigreturn resumes at an original address only through the MTTs; any other
     # original address stays as it is and faults (the original code is not executable).
@@ -543,9 +553,11 @@ def test_resume_at_a_non_target_faults(cfi_runtime, kernel_prog):
 
 
 def test_forged_restorer_is_a_violation(cfi_runtime, kernel_prog):
-    # A2: sa_restorer is the handler's return address; its return checks it in the RET table.
+    # A2: sa_restorer is the handler's return address: binCFI pushes it on the shadow stack
+    # at delivery with its translation from the RET table (M5d D3), and one that is no return
+    # target is a violation there.
     r = cfi_runtime.run([kernel_prog, "restorer"], env=cfi_runtime.env(BINCFI_UNINSTRUMENTED="deny"))
-    assert r.returncode == -signal.SIGABRT and b"CFI violation: ret at 0x" in r.stderr and r.stdout == b"", r
+    assert r.returncode == -signal.SIGABRT and b"CFI violation: signal restorer to 0x" in r.stderr and r.stdout == b"", r
 
 
 def test_vsyscall_page_is_a_violation(cfi_runtime, kernel_prog):

@@ -389,8 +389,16 @@ class Walker:
         return first, (n + 1 if jcc.mnemonic in ("ja", "jbe") else n)
 
     def _apply_bound_check(self, jcc: Insn, pos: int, st: _State) -> None:
+        """`st` is at the jcc's successor on the path. The check bounds the index only on its
+        in-bounds edge: the fall-through of `ja`/`jae`, the target of `jbe`/`jb`. Through
+        the other edge it is a lower bound (`cmp $1,%eax; ja dispatch`: readelf 2.38,
+        docs/cases.md JT-17)."""
         check = self._bound_check(jcc, pos)
         if check is None:
+            return
+        succ = self.dis.insns[st.pos].addr
+        taken, fall = jcc.target == succ, jcc.end == succ
+        if taken == fall or taken != (jcc.mnemonic in ("jbe", "jb")):
             return
         op, n = check
         if reg64(op) in st.aliases or op in st.aliases:
@@ -449,9 +457,11 @@ class Walker:
                 # A copy between the index and a register checked further on: the check
                 # bounds the index (neither was written in between, or it would have left
                 # `aliases` / `candidates`).
-                for reg, n in candidates:
-                    if (d in aliases and src_reg == reg) or (d == reg and src_reg in aliases):
-                        bound = n
+                # Every such check holds on the path: the tightest bounds the index, whatever
+                # the set's order (it was the last in hash order: JT-17).
+                ns = [n for reg, n in candidates if (d in aliases and src_reg == reg) or (d == reg and src_reg in aliases)]
+                if ns:
+                    bound = min(ns)
             checked_here = candidates  # checks of d further on, before this write to d
             candidates = frozenset(c for c in candidates if c[0] != d)
             if d in aliases:

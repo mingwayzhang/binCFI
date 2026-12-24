@@ -428,9 +428,6 @@ static void on_segv(int, siginfo_t *, void *) {
     printf("fault, backtrace reaches main: %d\n", reaches("(main+"));
     throw Fault("segv");   /* through the signal frame (-fnon-call-exceptions) */
 }
-static void on_skip(int, siginfo_t *, void *ctx) {
-    ((ucontext_t *)ctx)->uc_mcontext.gregs[REG_RIP] += 2;   /* past the 2-byte load */
-}
 static void on_usr1(int, siginfo_t *, void *ctx) {
     printf("interrupted in %s, backtrace reaches blocker: %d\n", name_of(ctx), reaches("(blocker+"));
 }
@@ -473,11 +470,6 @@ int main() {
             printf("caught %s\n", e.what());
         }
     }
-    sa.sa_sigaction = on_skip;
-    sigaction(SIGSEGV, &sa, nullptr);
-    long x = 0;
-    __asm__ volatile(".byte 0x8b, 0x00\n\tmov $42, %%eax" : "+a"(x) : : "memory");   /* mov (%rax),%eax */
-    printf("skipped: %ld\n", x);
     if (pipe(fds) || pipe(fds2)) return 2;
     pthread_t t;
     pthread_create(&t, nullptr, reader, nullptr);
@@ -516,7 +508,6 @@ caught segv
 fault, backtrace reaches main: 1
 loop guard destroyed
 caught segv
-skipped: 42
 reader guard destroyed
 cancelled: 1
 opener guard destroyed
@@ -534,8 +525,8 @@ def test_unwinding_through_signal_frames(m4_runtime, tmp_path):
     # and later: every cancellable one). A throw from a SIGSEGV handler is caught,
     # backtrace() reaches main, a thread cancelled while blocked in read() or in open()
     # (followed) runs its destructors (on glibc 2.41 and later the cancellation itself
-    # hung), a handler that skips an instruction (on the translated address) resumes after
-    # it, and a restarted system call is made again.
+    # hung), and a restarted system call is made again. (A handler that skips an instruction
+    # on the translated address is refused since M5d: test_kernel_interfaces, "fpe".)
     (tmp_path / "main.cc").write_text(SIGNAL_FRAME_MAIN)
     main = tmp_path / "main"
     subprocess.run(["g++", "-O2", "-fnon-call-exceptions", "-rdynamic", "-pthread", "-o", main, tmp_path / "main.cc",

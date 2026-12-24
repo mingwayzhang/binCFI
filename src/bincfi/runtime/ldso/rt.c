@@ -42,6 +42,7 @@ extern char __bincfi_vdso_tramp[] HID;    /* rt.s: NVDSO trampolines, VDSO_STRID
 extern char __bincfi_sig_tramp[] HID;     /* rt.s: the handler the kernel enters (rt_sig_enter) */
 extern char __bincfi_sys_plain[] HID;     /* rt.s: the generic hook's own `syscall` (rt_sig_enter) */
 extern char __bincfi_child_init[] HID;    /* rt.s: a clone-family child's first code (rt_clone_child) */
+extern char __bincfi_ss_entry[] HID;      /* rt.s: the shadow stack hooks' entry (rt_ss_hook) */
 extern char __bincfi_seg[] HID, __bincfi_end[] HID; /* this copy's binCFI code (rewrite/emit.py) */
 
 enum {
@@ -59,23 +60,22 @@ enum { ARCH_SET_GS = 0x1001 };
 enum { MAP_PRIVATE = 2, MAP_ANONYMOUS = 0x20, MAP_NORESERVE = 0x4000, MAP_FIXED_NOREPLACE = 0x100000 };
 enum { SYS_getrandom = 318 };
 enum { PROT_NONE = 0, PROT_READ = 1, PROT_WRITE = 2, PROT_EXEC = 4 };
-enum { ESRCH = 3, EACCES = 13, EEXIST = 17, EINVAL = 22, ENOSYS = 38 };
+enum { EPERM = 1, ESRCH = 3, EACCES = 13, EEXIST = 17, EINVAL = 22, ENOSYS = 38 };
 enum { O_RDONLY = 0, O_WRONLY = 1, O_CREAT = 0x40, O_APPEND = 0x400, O_CLOEXEC = 0x80000 };
 enum { AT_FDCWD = -100 };
 enum { AT_PHDR = 3, AT_PHNUM = 5, AT_BASE = 7, AT_ENTRY = 9, AT_SECURE = 23, AT_EXECFN = 31, AT_SYSINFO_EHDR = 33 };
 enum { PT_LOAD = 1, PT_NOTE = 4, PT_PHDR = 6, PT_BINCFI = 0x62434649 };
 enum { PAGE = 4096 };
 
-#define FORMAT 8
+#define FORMAT 9
 #define FLAG_STATIC 4 /* header flags: a static program carrying this runtime (rewrite/ldso.py) */
 #define FLAG_FFI 8    /* header flags: libffi, closure entries in ffi[] (rewrite/libffi.py) */
-#define FLAG_GS 16    /* header flags: the module writes %gs (the shadow stack goes off when it loads) */
-#define FLAG_DEBUG 32 /* header flags: this runtime honours BINCFI_DEBUG_RET and BINCFI_DEBUG_RING */
+#define FLAG_DEBUG 32 /* header flags: this runtime honours BINCFI_DEBUG_SS */
 #define FLAG_FFI_CARRY 64 /* libffi before 3.3: ffi[0] takes CF; ffi[1], ffi[2]: stc, clc stubs to it */
 #define MAP_FFI 0x1000000 /* mmap flags bit libffi's copy sets on its requests (rewrite/libffi.py) */
 #define STATE_MAGIC 0x5254494643424eUL /* "NBCFITR" */
 
-/* The binCFI header of a rewritten module (rewrite/emit.py, format 8). */
+/* The binCFI header of a rewritten module (rewrite/emit.py, format 9). */
 struct hdr {
     char magic[8];
     u32 format, flags;
@@ -90,8 +90,9 @@ struct hdr {
     u8 bid_len;
     u8 bid[31];
     u32 sys, sys_size; /* struct syssite[sys_size / 16]: the generic-hook system-call sites */
+    u32 lp, lp_size;   /* {u32 start, end, pad}[lp_size / 12]: call sites with a landing pad (M5d P9) */
 };
-_Static_assert(sizeof(struct hdr) == 136, "binCFI header size");
+_Static_assert(sizeof(struct hdr) == 144, "binCFI header size");
 
 /* A generic-hook `syscall` site (rewrite/emit.py, the system-call site table), module offsets:
    the site, its translation, the return address of its call to __bincfi_syscall, and the
@@ -155,10 +156,10 @@ struct state {
     i32 follow, main_pending, anon_warned, nanon;
     u64 sig_orig[65], sig_xlat[65]; /* per signal: the handler the program gave, its translation */
     u64 sig_r10[65];                /* and %r10 for it: a libffi closure's trampoline, else 0 */
-    i32 ss_mode;     /* 1: returns checked on the shadow stack; 0: by table (written to link pages) */
+    i32 debug_ss;    /* BINCFI_DEBUG_SS (debug loaders only): report shadow stack events */
     i32 pad1;
-    u64 ring_bytes;  /* a ring's size for the main thread and clone() threads */
-    u64 debug_ring;  /* BINCFI_DEBUG_RING (debug loaders only): every ring's size; 0: not set */
+    u64 ss_bytes;    /* a shadow stack's size for the main thread and threads clone() makes */
+    u64 registry;    /* the registry of shadow stack regions (struct registry) */
     u64 vdso_lo, vdso_hi; /* the vDSO's pages (add_mod splits an image's entry around them) */
     const char **argv0_slot; /* `ld.so --argv0 A PROG`: the program's argv[0] slot, set to */
     const char *argv0;       /* argv0 when the program is opened (rt_openat; LDR-13) */
@@ -309,8 +310,8 @@ static int owner_gone(u32 owner) {
     return owner && sc3(SYS_tgkill, sc0(SYS_getpid), owner, 0) == -ESRCH;
 }
 
-static int take_lock(void) {
-    u32 me = (u32)sc0(SYS_gettid), *l = update_lock();
+static int take(u32 *l) {
+    u32 me = (u32)sc0(SYS_gettid);
     for (u32 n = 1;; n++) {
         u32 cur = 0;
         if (__atomic_compare_exchange_n(l, &cur, me, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 0;
@@ -320,6 +321,8 @@ static int take_lock(void) {
         __asm__ volatile("pause");
     }
 }
+
+static int take_lock(void) { return take(update_lock()); }
 
 static void repair_mods(struct state *s);
 
@@ -449,7 +452,7 @@ static void mod_from_hdr(struct mod *m, u64 base, u64 lo, const struct hdr *h, u
     m->linked = m->pad = 0;
 }
 
-/* Write the dispatcher addresses and the return mode into a rewritten module's link page,
+/* Write the dispatcher addresses and the loader's handlers into a rewritten module's link page,
    relocate its translated rseq descriptors, then seal it. The state is writable (rt_init, or
    an update). */
 static void fill_link(struct state *s, u64 page, u64 base) {
@@ -466,8 +469,8 @@ static void fill_link(struct state *s, u64 page, u64 base) {
     p[1] = (u64)__bincfi_dispatch_call;
     p[2] = (u64)__bincfi_dispatch_ijmp;
     p[4] = (u64)__bincfi_sys_generic;
-    ((u8 *)page)[40] = (u8)s->ss_mode;
     p[6] = (u64)__bincfi_child_init;
+    p[10] = (u64)__bincfi_ss_entry;
     if (!(((const struct hdr *)__bincfi_header)->flags & FLAG_STATIC)) {
         /* ld.so's code and base, for libc's `_dl_find_object` (docs/cases.md LDR-19) */
         p[7] = (u64)__bincfi_seg;
@@ -477,121 +480,6 @@ static void fill_link(struct state *s, u64 page, u64 base) {
     sc3(SYS_mprotect, page, PAGE, PROT_READ);
     for (i32 i = 0; i < s->nmods; i++)
         if (s->mods[i].lo <= page && page < s->mods[i].hi) s->mods[i].linked = 1;
-}
-
-/* -- the shadow stack (M5c; docs/design.md) ---------------------------------------------- */
-
-/* Each thread's ring, at its %gs base (runtime/lookup.s, BINCFI_SS_*): a header page, then
-   16-byte entries {R', R'-R, slot}. Header: top 0, mask 8, saved top 16, the mapping 24 and
-   its size 32, the owner's tid 48. */
-enum { SS_TOP = 0, SS_MASK = 8, SS_SELF = 24, SS_SIZE = 32, SS_OWNER = 48, SS_ENT = 4096 };
-
-static inline u64 gs_get(u64 off) {
-    u64 v;
-    __asm__ volatile("mov %%gs:(%1), %0" : "=r"(v) : "r"(off) : "memory");
-    return v;
-}
-static inline void gs_set(u64 off, u64 v) { __asm__ volatile("mov %0, %%gs:(%1)" ::"r"(v), "r"(off) : "memory"); }
-static inline void gs_set32(u64 off, u32 v) { __asm__ volatile("movl %0, %%gs:(%1)" ::"r"(v), "r"(off) : "memory"); }
-
-/* A ring's size for a stack of `stack` bytes: one 16-byte entry per 16 bytes of stack (a
-   frame that calls uses at least that much, so the ring cannot wrap before the stack
-   overflows), a power of two between 16 KiB and 4 GiB. */
-static u64 ring_size(const struct state *s, u64 stack) {
-    if (s->debug_ring) return s->debug_ring;
-    u64 n = 16384;
-    while (n < stack && n < (4UL << 30)) n <<= 1;
-    return n;
-}
-
-/* Map a ring (guard page, header, entries, guard page; MAP_NORESERVE) owned by thread
-   `tid`; the header's address, or 0. It goes at a random page in [1 TiB, 126 TiB), not
-   next to the other mappings, so a leaked library or stack address does not give it away
-   (its address is otherwise only in the %gs base; /proc/self/maps shows it: M7). */
-static u64 ring_new(u64 bytes, u32 tid) {
-    u64 total = PAGE + PAGE + ((bytes + PAGE - 1) & ~(u64)(PAGE - 1)) + PAGE;
-    i64 r = -1;
-    for (int tries = 0; tries < 4 && (u64)r > (u64)-4096; tries++) {
-        u64 rnd = 0;
-        if (sc3(SYS_getrandom, (i64)&rnd, 8, 1 /* GRND_NONBLOCK */) != 8) break;
-        u64 lo = 1UL << 40, span = (126UL << 40) - lo - total;
-        u64 hint = (lo + rnd % span) & ~(u64)(PAGE - 1);
-        r = sc6(SYS_mmap, hint, total, 0, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
-    }
-    if ((u64)r > (u64)-4096) r = sc6(SYS_mmap, 0, total, 0, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if ((u64)r > (u64)-4096) return 0;
-    u64 h = (u64)r + PAGE;
-    if (sc3(SYS_mprotect, h, total - 2 * PAGE, PROT_READ | PROT_WRITE) != 0) {
-        sc2(SYS_munmap, r, total);
-        return 0;
-    }
-    u64 *hp = (u64 *)h;
-    hp[SS_MASK / 8] = bytes - 1;
-    hp[SS_SELF / 8] = (u64)r;
-    hp[SS_SIZE / 8] = total;
-    hp[SS_OWNER / 8] = tid;
-    return h;
-}
-
-/* Give the calling thread a new ring at its %gs base; stops the process if it cannot. */
-static void ring_install(struct state *s, u64 bytes) {
-    u64 h = ring_new(bytes, (u32)sc0(SYS_gettid));
-    if (!h || sc2(SYS_arch_prctl, ARCH_SET_GS, h) != 0) {
-        say("cannot map a shadow stack for a thread", "", "");
-        sc1(SYS_exit_group, 127);
-    }
-}
-
-/* Mode 0 from now on: returns are checked by table only. For a %gs conflict (the program sets
-   %gs, or loads a module that writes it); the state is writable. Every module's link page
-   gets the new mode, and modules loaded later get it from fill_link. One way: the rings stay
-   where they are. */
-static void ss_disable(struct state *s, const char *why, const char *what) {
-    if (!s->ss_mode) return;
-    s->ss_mode = 0;
-    for (i32 i = 0; i < s->nmods; i++) {
-        const struct mod *m = &s->mods[i];
-        if (m->kind != K_REWRITTEN || !m->linked || !m->hdr) continue;
-        u64 page = m->base + ((const struct hdr *)(m->base + m->hdr))->link;
-        sc3(SYS_mprotect, page, PAGE, PROT_READ | PROT_WRITE);
-        ((u8 *)page)[40] = 0;
-        sc3(SYS_mprotect, page, PAGE, PROT_READ);
-    }
-    if (s->mode != MODE_QUIET) say("WARNING: shadow stack off, returns checked by table only: ", why, what);
-}
-
-/* A clone-family child in mode 1 (rt.s __bincfi_child_init), before it runs anything else.
-   Its %gs base is still its parent's. It may read nothing its parent can change meanwhile
-   (clone3's clone_args are in the parent's frame, which it reuses once clone3 returns), so
-   the site classified the clone in the flags before the system call, which the child
-   inherits: CF a copy of the parent's memory (no CLONE_VM), ZF a thread (CLONE_VM without
-   CLONE_VFORK), neither a vfork child (lookup.s BINCFI_CLONE; docs/cases.md SS-3). A copy has a copy of the
-   ring: it only becomes the child's. A vfork child shares the ring until it execs or exits,
-   and the parent restores its top afterwards: the child starts above an empty entry, so it
-   never drops the parent's entries. A thread gets a ring of its own, sized from
-   RLIMIT_STACK (glibc's default thread stack; a larger stack can wrap the ring, which costs
-   precision for its deepest frames, not correctness). */
-HID void rt_clone_child(u64 flags) {
-    struct state *s = ST();
-    if (flags & 1 /* CF */) {
-        gs_set(SS_OWNER, (u64)sc0(SYS_gettid));
-    } else if (flags & 0x40 /* ZF */) {
-        ring_install(s, s->ring_bytes);
-    } else {
-        u64 top = (gs_get(SS_TOP) + 16) & gs_get(SS_MASK);
-        gs_set(SS_TOP, top);
-        gs_set32(SS_ENT + top + 12, 0);
-    }
-}
-
-/* A thread's exit (60): its ring is unmapped first, with signals blocked (a handler would
-   use the ring). Only the ring's owner does it: a vfork child shares its parent's. */
-static void ring_release(struct state *s) {
-    if (!s->ss_mode || gs_get(SS_OWNER) != (u64)sc0(SYS_gettid)) return;
-    u64 all = ~0UL, base = gs_get(SS_SELF), size = gs_get(SS_SIZE);
-    sc4(SYS_rt_sigprocmask, 0 /* SIG_BLOCK */, &all, 0, 8);
-    sc2(SYS_arch_prctl, ARCH_SET_GS, 0);
-    sc2(SYS_munmap, base, size);
 }
 
 /* Look `target` up in one of a module's MTTs: translated target, or 0. */
@@ -748,7 +636,7 @@ static i64 store_open(struct state *s, const u8 *bid, i32 bidlen, char *path, st
     }
     name[k] = 0;
     u64 n = cat(path, 0, 640, s->store);
-    n = cat(path, n, 640, "/f8/");
+    n = cat(path, n, 640, "/f9/");
     cat(path, n, 640, name);
     i64 sfd = sc4(SYS_openat, AT_FDCWD, path, O_CLOEXEC, 0);
     if (sfd < 0) return 0;
@@ -984,7 +872,6 @@ HID i64 rt_mmap(i64 addr, i64 len, i64 prot, i64 flags, i64 fd, i64 off) {
             reserve_gaps(a, b, (u32)e->nload);
         }
         if (e->kind == K_ORIGINAL) report_original(s, e);
-        if (e->kind == K_REWRITTEN && (e->hdr.flags & FLAG_GS)) ss_disable(s, e->path, " writes %gs");
     }
     if (e->kind == K_REWRITTEN && (prot & PROT_WRITE)) {
         u64 link = e->hdr.link; /* module-relative; in the data segment */
@@ -1288,7 +1175,10 @@ static void add_exec_memory(struct state *s, u64 lo, u64 hi) {
 /* munmap, with the K_ANON and K_FFI entries in the range removed under the same lock: another
    thread's mmap can return the range as soon as it is unmapped, and its registration must
    come after the removal, not before. */
+static void ss_unmapped(u64 lo, u64 hi);
+
 static i64 unmap(struct state *s, u64 lo, u64 len) {
+    ss_unmapped(lo, lo + len);
     if (!__atomic_load_n(&s->nanon, __ATOMIC_RELAXED)) return sc2(SYS_munmap, lo, len);
     struct upd u;
     begin_update(&u);
@@ -1373,6 +1263,507 @@ static i64 sigaction_hook(struct state *s, i64 sig, const u64 *act, u64 *oldact,
     return r;
 }
 
+/* -- the shadow stack (M5d; docs/design.md) ---------------------------------------------- */
+
+/* Each thread's header page, at its %gs base (runtime/lookup.s BINCFI_SS_*): the top entry
+   (SSP) and the distance to its twin; the pending switch (a jmp_buf | 1, a ucontext | 2 for
+   setcontext, | 3 for swapcontext; recorded at the entry of glibc's longjmp or of the context
+   functions and made at their final jump or context return); SSP saved around a clone; the
+   current region [LO, HI); the owner's tid; the thread's own mapping (the header and its
+   first region) and its size; the signal mask while it creates a thread (lookup.s
+   __bincfi_clone_parent); makecontext's ucontext between its entry and its exits. */
+enum {
+    SS_SSP = 0, SS_TWIN = 8, SS_PEND = 16, SS_SAVED = 24, SS_LO = 32, SS_HI = 40,
+    SS_OWNER = 48, SS_SELF = 56, SS_SIZE = 64, SS_MASK = 72, SS_MKCTX = 80,
+};
+/* Bit 63: a signal frame's words (its token, the pending switch it saved); no return address
+   has it. A restore token is (its address + 8) | 1, as CET's: where a stack was left. */
+#define SS_MARK (1UL << 63)
+#define SS_MAXREG 32768
+/* ucontext_t: uc_stack.ss_sp, uc_stack.ss_size, gregs[REG_RSP], and binCFI's {SSP, region
+   base, region size}: in __fpregs_mem's bytes 464-511, which the processor leaves to software
+   and glibc never writes (getcontext stores only fnstenv and mxcsr there). Every glibc's
+   ucontext_t has them; CET's __ssp (+0x3a8) exists only with glibc 2.28 or later headers,
+   which a program does not show (docs/cases.md SS-10). */
+enum { UC_SS_SP = 0x10, UC_SS_SIZE = 0x20, UC_RSP = 0xa0, UC_SSP = 0x378 };
+
+static inline u64 gs_get(u64 off) {
+    u64 v;
+    __asm__ volatile("mov %%gs:(%1), %0" : "=r"(v) : "r"(off) : "memory");
+    return v;
+}
+static inline void gs_set(u64 off, u64 v) { __asm__ volatile("mov %0, %%gs:(%1)" ::"r"(v), "r"(off) : "memory"); }
+static inline u64 rd(u64 a) { return *(volatile u64 *)a; }
+static inline void wr(u64 a, u64 v) { *(volatile u64 *)a = v; }
+
+/* The registry of shadow stack regions (a mapping of its own; struct state holds its address):
+   every thread's first region (key 0) and makecontext's (key: the context's stack), sorted by
+   lo. Changed under its lock with signals blocked; read without the lock, by its sequence
+   count, as the modules are. */
+struct region {
+    u64 lo, hi;      /* the slots: [lo, hi); the last one holds 0 */
+    i64 twin;        /* from a slot to its R' */
+    u64 key, keysize; /* makecontext's uc_stack, 0 for a thread's first region */
+    u64 map, mapsize; /* the mapping, unmapped with the region (0: the thread's own, with its header) */
+    u64 pad;
+};
+struct registry {
+    u32 seq, n, nctx, lock; /* lock: as the update lock (take), its own */
+    u64 pad2[7];
+    struct region r[SS_MAXREG];
+};
+#define REGISTRY_SIZE (((sizeof(struct registry)) + PAGE - 1) & ~(u64)(PAGE - 1))
+
+static struct registry *REG(void) { return (struct registry *)ST()->registry; }
+
+static void repair_regions(struct registry *g) {
+    for (u32 i = 1; i < g->n; i++) {
+        struct region r = g->r[i];
+        u32 j = i;
+        while (j > 0 && g->r[j - 1].lo > r.lo) {
+            g->r[j] = g->r[j - 1];
+            j--;
+        }
+        g->r[j] = r;
+    }
+    u32 k = 0, nctx = 0;
+    for (u32 i = 0; i < g->n; i++)
+        if (!k || g->r[i].lo >= g->r[k - 1].hi) {
+            g->r[k++] = g->r[i];
+            nctx += g->r[i].key != 0;
+        }
+    g->n = k;
+    g->nctx = nctx;
+}
+
+static void reg_begin(struct upd *u) {
+    u64 all = ~0UL;
+    sc4(SYS_rt_sigprocmask, 0 /* SIG_BLOCK */, &all, &u->oldmask, 8);
+    struct registry *g = REG();
+    int took_over = take(&g->lock);
+    __atomic_store_n(&g->seq, (g->seq + 1) | 1, __ATOMIC_SEQ_CST);
+    if (took_over) repair_regions(g);
+}
+
+static void reg_end(struct upd *u) {
+    struct registry *g = REG();
+    __atomic_store_n(&g->seq, g->seq + 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g->lock, 0, __ATOMIC_RELEASE);
+    sc4(SYS_rt_sigprocmask, 2 /* SIG_SETMASK */, &u->oldmask, 0, 8);
+}
+
+static void reg_insert(const struct region *r) {
+    struct registry *g = REG();
+    if (g->n >= SS_MAXREG) return;
+    u32 i = g->n;
+    while (i > 0 && g->r[i - 1].lo > r->lo) {
+        g->r[i] = g->r[i - 1];
+        i--;
+    }
+    g->r[i] = *r;
+    g->n++;
+    g->nctx += r->key != 0;
+}
+
+static void reg_remove(u32 i) {
+    struct registry *g = REG();
+    g->nctx -= g->r[i].key != 0;
+    for (u32 j = i + 1; j < g->n; j++) g->r[j - 1] = g->r[j];
+    g->n--;
+}
+
+/* The region holding slot address `a`, without the lock. */
+static int region_of(u64 a, struct region *out) {
+    struct registry *g = REG();
+    for (u32 spins = 0;;) {
+        u32 q = __atomic_load_n(&g->seq, __ATOMIC_ACQUIRE);
+        if (q & 1) {
+            if (!(++spins & 0xfffff) && owner_gone(__atomic_load_n(&g->lock, __ATOMIC_RELAXED))) {
+                struct upd u; /* forked mid-update: take over, repair, release */
+                reg_begin(&u);
+                reg_end(&u);
+            }
+            __asm__ volatile("pause");
+            continue;
+        }
+        u32 lo = 0, hi = g->n;
+        int found = 0;
+        while (lo < hi) {
+            u32 mid = (lo + hi) / 2;
+            if (a < g->r[mid].lo)
+                hi = mid;
+            else if (a >= g->r[mid].hi)
+                lo = mid + 1;
+            else {
+                *out = g->r[mid];
+                found = 1;
+                break;
+            }
+        }
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&g->seq, __ATOMIC_RELAXED) == q) return found;
+    }
+}
+
+/* Map `total` bytes PROT_NONE at a random page in [1 TiB, 126 TiB), not next to the other
+   mappings, so a leaked library or stack address does not give the shadow stacks away (their
+   addresses are otherwise only in %gs bases and the registry; /proc/self/maps shows them: M7).
+   The address, or 0. */
+static u64 map_random(u64 total) {
+    i64 r = -1;
+    for (int tries = 0; tries < 4 && (u64)r > (u64)-4096; tries++) {
+        u64 rnd = 0;
+        if (sc3(SYS_getrandom, (i64)&rnd, 8, 1 /* GRND_NONBLOCK */) != 8) break;
+        u64 lo = 1UL << 40, span = (126UL << 40) - lo - total;
+        u64 hint = (lo + rnd % span) & ~(u64)(PAGE - 1);
+        r = sc6(SYS_mmap, hint, total, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+    }
+    if ((u64)r > (u64)-4096) r = sc6(SYS_mmap, 0, total, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    return (u64)r > (u64)-4096 ? 0 : (u64)r;
+}
+
+/* A new region of `bytes` slots (page-rounded): [guard][shadow][header][guard][twin], the
+   header page only with_header (a thread's: right above its first region, which grows down,
+   away from it). Four mappings in the kernel's count (vm.max_map_count): an overflow of the
+   shadow stack, or of its twin, meets a guard page. Fills *r (map/mapsize: the whole
+   mapping); 0 if it cannot. */
+static int region_new(u64 bytes, int with_header, struct region *r) {
+    bytes = (bytes + PAGE - 1) & ~(u64)(PAGE - 1);
+    if (bytes < PAGE) bytes = PAGE;
+    u64 head = with_header ? PAGE : 0;
+    u64 total = PAGE + bytes + head + PAGE + bytes;
+    u64 m = map_random(total);
+    if (!m) return 0;
+    u64 lo = m + PAGE, twin = bytes + head + PAGE;
+    if (sc3(SYS_mprotect, lo, bytes + head, PROT_READ | PROT_WRITE) != 0 ||
+        sc3(SYS_mprotect, lo + twin, bytes, PROT_READ | PROT_WRITE) != 0) {
+        sc2(SYS_munmap, m, total);
+        return 0;
+    }
+    r->lo = lo;
+    r->hi = lo + bytes;
+    r->twin = (i64)twin;
+    r->key = r->keysize = 0;
+    r->map = m;
+    r->mapsize = total;
+    r->pad = 0;
+    return 1;
+}
+
+/* A shadow stack's size for a stack of `stack` bytes: as large, so it cannot overflow before
+   the stack does (a call takes at least 8 bytes of stack and 8 of shadow stack); the kernel's
+   rule for CET shadow stacks (at most 4 GiB). */
+static u64 ss_size(u64 stack) {
+    if (!stack || stack > (4UL << 30)) stack = 4UL << 30;
+    return stack;
+}
+
+/* Give the calling thread a header and a first region of `bytes`, at its %gs base; stops the
+   process if it cannot. */
+static void ss_install(u64 bytes) {
+    struct region r = {0}; /* GCC 8 and 9: maybe-uninitialized (docs/cases.md TC-7) */
+    u64 tid = (u64)sc0(SYS_gettid);
+    if (!region_new(ss_size(bytes), 1, &r)) {
+        say("cannot map a shadow stack for a thread", "", "");
+        sc1(SYS_exit_group, 127);
+    }
+    u64 h = r.hi; /* the header, above the region */
+    u64 *hp = (u64 *)h;
+    hp[SS_SSP / 8] = r.hi - 8;
+    hp[SS_TWIN / 8] = (u64)r.twin;
+    hp[SS_LO / 8] = r.lo;
+    hp[SS_HI / 8] = r.hi;
+    hp[SS_OWNER / 8] = tid;
+    hp[SS_SELF / 8] = r.map;
+    hp[SS_SIZE / 8] = r.mapsize;
+    r.map = r.mapsize = 0; /* unmapped with the header (ss_release) */
+    struct upd u;
+    reg_begin(&u);
+    reg_insert(&r);
+    reg_end(&u);
+    if (sc2(SYS_arch_prctl, ARCH_SET_GS, h) != 0) {
+        say("cannot set %gs for a thread's shadow stack", "", "");
+        sc1(SYS_exit_group, 127);
+    }
+}
+
+/* A thread's exit (60): its header and first region go, with signals blocked (a handler
+   would use them); the registry forgets the region. Only the owner does it: a vfork child
+   shares its parent's. */
+static void ss_release(void) {
+    if (gs_get(SS_OWNER) != (u64)sc0(SYS_gettid)) return;
+    u64 base = gs_get(SS_SELF), size = gs_get(SS_SIZE), lo = base + PAGE;
+    struct upd u;
+    reg_begin(&u); /* signals stay blocked: the thread exits */
+    struct registry *g = REG();
+    for (u32 i = 0; i < g->n; i++)
+        if (g->r[i].lo == lo && !g->r[i].key) {
+            reg_remove(i);
+            break;
+        }
+    __atomic_store_n(&g->seq, g->seq + 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g->lock, 0, __ATOMIC_RELEASE);
+    sc2(SYS_arch_prctl, ARCH_SET_GS, 0);
+    sc2(SYS_munmap, base, size);
+}
+
+/* makecontext's regions whose stack a munmap of [lo, hi) removes go with it. */
+static void ss_unmapped(u64 lo, u64 hi) {
+    struct registry *g = REG();
+    if (!g || !__atomic_load_n(&g->nctx, __ATOMIC_RELAXED)) return;
+    struct upd u;
+    reg_begin(&u);
+    for (u32 i = 0; i < g->n;) {
+        struct region *r = &g->r[i];
+        if (r->key && r->key < hi && lo < r->key + r->keysize) {
+            u64 m = r->map, n = r->mapsize;
+            reg_remove(i);
+            sc2(SYS_munmap, m, n);
+        } else {
+            i++;
+        }
+    }
+    reg_end(&u);
+}
+
+/* A shadow stack event the debug loader reports (BINCFI_DEBUG_SS): something binCFI does not
+   follow, which fails closed if it matters. */
+static void ss_event(const char *what, u64 v) {
+    struct state *s = ST();
+    if (!s->debug_ss) return;
+    char buf[24];
+    buf[cat_hex(buf, 0, sizeof buf, v)] = 0;
+    say("shadow stack: ", what, buf);
+}
+
+/* A clone-family child (rt.s __bincfi_child_init), before it runs anything else. Its %gs
+   base is still its parent's. It may read nothing its parent can change meanwhile (the
+   parent may even have exited, its header gone), so the site classified the clone in the
+   flags before the system call, which the child inherits (lookup.s __bincfi_clone_parent;
+   docs/cases.md SS-3): CF a copy of the parent's memory (no CLONE_VM), ZF or SF a thread
+   (CLONE_VM without CLONE_VFORK), neither a vfork child. A copy has a copy of everything:
+   the header only becomes the child's. A thread gets a header and a shadow stack of its own,
+   empty, as the kernel gives a CET thread, sized from RLIMIT_STACK (clone3's stack_size would
+   be the kernel's size, but the child cannot read it: SS-3). Until then it must take no
+   signal, whose frame would go on its parent's shadow stack: with ZF, the parent blocked
+   every signal and left the mask in `mask`, right below the thread's first stack pointer
+   (docs/cases.md SS-11); SF, a thread without a stack of its own, is not covered. A vfork
+   child shares the parent's header and shadow stack until it execs or exits, and the parent
+   restores its SSP afterwards: the child gets a copy of the top entry (the call into vfork,
+   or into syscall()), which its return from it pops, as glibc's CET vfork leaves the parent's
+   entry in place (docs/compat.md P7). */
+HID void rt_clone_child(u64 flags, const u64 *mask) {
+    struct state *s = ST();
+    if (flags & 1 /* CF */) {
+        gs_set(SS_OWNER, (u64)sc0(SYS_gettid));
+    } else if (flags & 0xc0 /* ZF, SF */) {
+        ss_install(s->ss_bytes);
+        if (flags & 0x40) sc4(SYS_rt_sigprocmask, 2 /* SIG_SETMASK */, mask, 0, 8);
+    } else {
+        u64 ssp = gs_get(SS_SSP), tw = gs_get(SS_TWIN);
+        gs_set(SS_SSP, ssp - 8);
+        wr(ssp - 8, rd(ssp));
+        wr(ssp - 8 + tw, rd(ssp + tw));
+    }
+}
+
+/* Switch to `target`, a shadow stack pointer saved by setjmp or a context function, from
+   `cur` (the current SSP, after the switching function's own entry is gone if it does not
+   return). On the current region, a target at or above cur pops to it (CET's incssp). On
+   another region (the registry), as CET's rstorssp: the nearest restore token at or below
+   the target must be there; it is consumed, a restore token is left on the region being left
+   (CET's saveprevssp: a later switch back finds it), and the region becomes the current one,
+   with signals blocked while the header changes. Anything else (no token, no region, a
+   position below cur) is not followed: nothing changes, and the returns that follow fail.
+   Returns whether it switched or popped. */
+static int ss_switch(u64 cur, u64 target, const char *what) {
+    u64 lo = gs_get(SS_LO), hi = gs_get(SS_HI);
+    if (target & 7) {
+        ss_event(what, target);
+        return 0;
+    }
+    if (lo <= target && target < hi) {
+        if (target < cur) {
+            ss_event(what, target);
+            return 0;
+        }
+        gs_set(SS_SSP, target);
+        return 1;
+    }
+    struct region r = {0}; /* GCC 8 and 9: maybe-uninitialized (docs/cases.md TC-7) */
+    if (!region_of(target, &r)) {
+        ss_event(what, target);
+        return 0;
+    }
+    u64 tok = 0;
+    for (u64 a = target - 8; a >= r.lo; a -= 8) {
+        u64 v = rd(a);
+        if ((v & 1) && !(v & SS_MARK) && (v & ~(u64)7) == a + 8) {
+            tok = a;
+            break;
+        }
+    }
+    if (!tok) {
+        ss_event(what, target);
+        return 0;
+    }
+    u64 all = ~0UL, old;
+    sc4(SYS_rt_sigprocmask, 0 /* SIG_BLOCK */, &all, &old, 8);
+    wr(tok, 0);
+    if (cur - 8 >= lo && cur <= hi) wr(cur - 8, cur | 1);
+    gs_set(SS_LO, r.lo);
+    gs_set(SS_HI, r.hi);
+    gs_set(SS_TWIN, (u64)r.twin);
+    gs_set(SS_SSP, target);
+    sc4(SYS_rt_sigprocmask, 2 /* SIG_SETMASK */, &old, 0, 8);
+    return 1;
+}
+
+/* A landing pad's module's table (rewrite/emit.py): {u32 start, end, pad} module offsets of
+   the call sites with a landing pad, sorted by start. Whether `ra` - 1 (a return address) is
+   in a call site whose landing pad is `pad`. */
+static int lands_at(const struct mod *m, u64 ra, u64 pad) {
+    if (ra - 1 < m->lo || ra - 1 >= m->hi) return 0;
+    const struct hdr *h = (const struct hdr *)(m->base + m->hdr);
+    const u32 *t = (const u32 *)(m->base + h->lp);
+    u64 n = h->lp_size / 12, off = ra - 1 - m->base, p = pad - m->base, lo = 0, hi = n;
+    while (lo < hi) { /* the first call site starting after off */
+        u64 mid = (lo + hi) / 2;
+        if (t[3 * mid] <= off)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    /* call-site tables are per function and do not overlap: the one before, if it holds off */
+    return lo > 0 && off < t[3 * (lo - 1) + 1] && t[3 * (lo - 1) + 2] == p;
+}
+
+/* P9: libgcc moved %rsp to the landing frame's (sp), with the landing pad at sp[0]: pop the
+   entries of the frames the unwinder discarded, up to and including the first whose return
+   address is a call site the landing pad's LSDA maps to that pad (the landing frame's own
+   call into them), and the signal frames' words between. If no entry maps to it, nothing is
+   popped and it is reported: the landing frame's next return fails. */
+static void ss_eh_return(u64 *sp) {
+    struct state *s = ST();
+    u64 pad = sp[0];
+    struct mod m;
+    if (find_mod(s, pad, &m) && m.kind == K_REWRITTEN && m.hdr) {
+        u64 hi = gs_get(SS_HI);
+        for (u64 a = gs_get(SS_SSP); a < hi - 8; a += 8) {
+            u64 v = rd(a);
+            if (!(v & SS_MARK) && lands_at(&m, v, pad)) {
+                gs_set(SS_SSP, a + 8);
+                return;
+            }
+        }
+    }
+    say("WARNING: shadow stack: no frame lands at the landing pad at ", "", "");
+    ss_event("eh_return: no entry for the landing pad ", pad);
+}
+
+/* P6: makecontext's exit: the context gets a region of its own (or the one it had: the same
+   stack again, as coroutine pools do), sized as its stack, with the entry of the return to
+   __start_context, which makecontext stored at the context's stack pointer and the context
+   function's `ret` pops, and a restore token below it, the context's shadow stack pointer;
+   binCFI's fields (UC_SSP) get {that pointer, the region's base, its size}, as glibc's CET
+   makecontext's __ssp. */
+static void ss_makecontext(u64 *ucp) {
+    u64 sp = ucp[UC_RSP / 8], ret = rd(sp);
+    u64 key = ucp[UC_SS_SP / 8], keysize = ucp[UC_SS_SIZE / 8];
+    u64 x = rt_dispatch(ret, CLS_RET, 0);
+    if (!x) {
+        ss_event("makecontext: no translation for the return to ", ret);
+        return;
+    }
+    struct region r = {0}; /* GCC 8 and 9: maybe-uninitialized (docs/cases.md TC-7) */
+    int have = 0;
+    struct upd u;
+    reg_begin(&u);
+    struct registry *g = REG();
+    for (u32 i = 0; i < g->n; i++)
+        if (g->r[i].key && g->r[i].key < key + keysize && key < g->r[i].key + g->r[i].keysize) {
+            if (g->r[i].key == key && g->r[i].keysize == keysize) {
+                r = g->r[i];
+                have = 1;
+                break;
+            }
+            sc2(SYS_munmap, g->r[i].map, g->r[i].mapsize); /* another context on part of it: gone */
+            reg_remove(i);
+            i--;
+        }
+    if (!have) {
+        if (g->n >= SS_MAXREG || !region_new(keysize, 0, &r)) {
+            reg_end(&u);
+            say("WARNING: shadow stack: no region for a makecontext context", "", "");
+            return;
+        }
+        r.key = key;
+        r.keysize = keysize;
+        reg_insert(&r);
+    }
+    reg_end(&u);
+    u64 top = r.hi - 16;
+    wr(r.hi - 8, 0);
+    wr(r.hi - 8 + (u64)r.twin, 0);
+    wr(top, ret);
+    wr(top + (u64)r.twin, x);
+    wr(top - 8, top | 1);
+    ucp[UC_SSP / 8] = top;
+    ucp[UC_SSP / 8 + 1] = r.lo;
+    ucp[UC_SSP / 8 + 2] = r.hi - r.lo;
+}
+
+/* The hooks of runtime/lookup.s (rt.s __bincfi_ss_entry): `op` (BINCFI_SS_HOOK), the hooked
+   function's first two arguments, and the stack pointer at the hook's call site (at a
+   function's entry, sp[0] is the function's return address). */
+HID void rt_ss_hook(u64 op, u64 a1, u64 a2, u64 *sp) {
+    switch (op) {
+    case 1: /* P4: getcontext(ucp): SSP + 8 (its own entry goes when it returns) */
+        ((u64 *)a1)[UC_SSP / 8] = gs_get(SS_SSP) + 8;
+        ((u64 *)a1)[UC_SSP / 8 + 1] = gs_get(SS_LO);
+        break;
+    case 2: /* P5: setcontext(ucp): pending */
+        gs_set(SS_PEND, a1 | 2);
+        break;
+    case 3: /* P5: swapcontext(oucp, ucp): oucp gets SSP with swapcontext's own entry, which a
+               switch back to it pops by the context return; ucp is pending */
+        ((u64 *)a1)[UC_SSP / 8] = gs_get(SS_SSP);
+        ((u64 *)a1)[UC_SSP / 8 + 1] = gs_get(SS_LO);
+        gs_set(SS_PEND, a2 | 3);
+        break;
+    case 4: /* P6: makecontext(ucp, ...) */
+        gs_set(SS_MKCTX, a1);
+        break;
+    case 5: {
+        u64 ucp = gs_get(SS_MKCTX);
+        gs_set(SS_MKCTX, 0);
+        if (ucp) ss_makecontext((u64 *)ucp);
+        break;
+    }
+    case 6: /* P9 */
+        ss_eh_return(sp);
+        break;
+    case 7: { /* P2: a longjmp to another stack, or to no shadow stack address */
+        u64 pend = gs_get(SS_PEND);
+        gs_set(SS_PEND, 0);
+        if ((pend & 3) == 1) {
+            u64 saved = rd(pend - 1 + 0x60); /* binCFI's slot (lookup.s __bincfi_ss_setjmp) */
+            ss_switch(gs_get(SS_SSP), saved + 8, "longjmp not followed: ");
+        }
+        break;
+    }
+    case 8: { /* P5: the context return of setcontext (its own entry goes) or swapcontext */
+        u64 pend = gs_get(SS_PEND);
+        gs_set(SS_PEND, 0);
+        u64 kind = pend & 3, ucp = pend & ~(u64)3;
+        if (kind != 2 && kind != 3) break;
+        u64 cur = gs_get(SS_SSP) + (kind == 2 ? 8 : 0);
+        ss_switch(cur, ((u64 *)ucp)[UC_SSP / 8], "context switch not followed: ");
+        break;
+    }
+    }
+}
+
 /* -- system calls the generic hook makes, in signal frames ------------------------------------ */
 
 /* The system-call site table of the rewritten module holding `a`, or 0. */
@@ -1426,15 +1817,23 @@ static const struct syssite *site_by_orig(struct state *s, u64 a, u64 *base, int
 }
 
 /* Every handler of a rewritten module is entered at rt.s __bincfi_sig_tramp, which calls this
-   with the kernel's frame (`uc`) and then enters the handler's translation, which this returns,
-   with the frame as the kernel built it. The interrupted RIP stays the translated address the
-   kernel saved (docs/syscalls.md §0, B1), except for a system call the generic hook makes for
-   a site (rt.s __bincfi_sys_plain, with the site's registers but %rsp, %rcx and the flags):
-   it is shown as made at the site, at its `syscall` (as the kernel leaves it when it restarts
-   the call) or after it, with the site's %rsp and %rcx. The hook is called through the site's
+   with the kernel's frame (`uc`; the restorer's address, the handler's return address, is
+   right below it) and then enters the handler's translation, which this returns, with the
+   frame as the kernel built it. The interrupted RIP stays the translated address the kernel
+   saved (docs/syscalls.md §0, B1), except for a system call the generic hook makes for a site
+   (rt.s __bincfi_sys_plain, with the site's registers but %rsp, %rcx and the flags): it is
+   shown as made at the site, at its `syscall` (as the kernel leaves it when it restarts the
+   call) or after it, with the site's %rsp and %rcx. The hook is called through the site's
    __bincfi_syscall below the site's red zone, so its return address is at %rsp. glibc 2.41
    and later cancel a thread blocked in a system call only when the interrupted address is
    inside their __syscall_cancel_arch (cases.md LDR-18). rt_sigreturn_fix maps it back.
+
+   The shadow stack gets the kernel's CET signal frame (M5d D3): a token (the SSP before the
+   frame, with bit 63), whose twin keeps the RIP the handler is shown; the pending switch
+   (bit 63 set), which is cleared for the handler, with SAVED in its twin (a clone in the
+   handler saves over it; docs/cases.md SS-12); and the restorer's entry (R = the restorer
+   the program gave, R' = its translation), which the handler's return pops. rt_sigreturn
+   checks the token and puts SSP, the pending switch and SAVED back.
    Returns the handler's translation and the %r10 it needs (sigaction_hook), in %rax and %rdx. */
 struct sig_entry {
     u64 handler, r10;
@@ -1462,26 +1861,51 @@ HID struct sig_entry rt_sig_enter(i64 sig, u64 *uc) {
             if (read_end(s, q)) break;
         }
     if (!e.handler) violation("signal delivery", " without a handler", (u64)sig);
+    u64 restorer = uc[-1], rx = rt_dispatch(restorer, CLS_RET, 0);
+    if (!rx) violation("signal restorer", "", restorer);
+    u64 ssp = gs_get(SS_SSP), tw = gs_get(SS_TWIN);
+    gs_set(SS_SSP, ssp - 24); /* first: a signal while the frame is written goes below it */
+    wr(ssp - 8, ssp | SS_MARK);
+    wr(ssp - 8 + tw, *rip);
+    wr(ssp - 16, gs_get(SS_PEND) | SS_MARK);
+    wr(ssp - 16 + tw, gs_get(SS_SAVED));
+    wr(ssp - 24, restorer);
+    wr(ssp - 24 + tw, rx);
+    gs_set(SS_PEND, 0);
     return e;
 }
 
 /* rt_sigreturn (rt.s, before the system call, which it makes at the site's stack pointer):
-   the kernel resumes at the frame's RIP (docs/syscalls.md §0, A3). A translated RIP stays. An
-   original address resumes at its translation if it is a generic-hook site or the instruction
-   after one (what rt_sig_enter showed), or a CALL or RET target (a function, a label a handler
-   set). Any other original address stays, and faults: the original code is not executable. */
+   the kernel resumes at the frame's RIP (docs/syscalls.md §0, A3). The shadow stack's top
+   must be the signal frame rt_sig_enter pushed, the handler's return having popped the
+   restorer's entry: otherwise it is a violation (CET's sigreturn token check). SSP, the
+   pending switch and SAVED are put back. The RIP the handler was shown resumes (a generic-hook site
+   or the instruction after one at its translation). A RIP the handler changed resumes at the
+   translation of an original address that is a CALL or RET target (a function, a label); any
+   other original address stays, and faults (the original code is not executable); a
+   translated address is a violation: the kernel saved another (SROP, M5d D3). */
 HID void rt_sigreturn_fix(u64 *uc) {
     struct state *s = ST();
     u64 *rip = uc + 21; /* uc_mcontext (offset 40), gregs[REG_RIP = 16] */
+    u64 ssp = gs_get(SS_SSP), tw = gs_get(SS_TWIN);
+    u64 pend = rd(ssp), tok = rd(ssp + 8);
+    if (!(pend & SS_MARK) || tok != ((ssp + 16) | SS_MARK)) violation("rt_sigreturn", " without its signal frame", *rip);
+    u64 shown = rd(ssp + 8 + tw);
+    gs_set(SS_PEND, pend & ~SS_MARK);
+    gs_set(SS_SAVED, rd(ssp + tw));
+    gs_set(SS_SSP, ssp + 16);
     struct mod m;
     if (!find_mod(s, *rip, &m) || m.kind != K_REWRITTEN) return;
     u64 base;
     int after;
     const struct syssite *e = site_by_orig(s, *rip, &base, &after);
-    if (e) {
+    if (e && *rip == shown) {
         *rip = base + (after ? e->next : e->xlat);
         return;
     }
+    if (*rip == shown) return;
+    if (m.hdr && *rip - m.base >= ((const struct hdr *)(m.base + m.hdr))->segment)
+        violation("rt_sigreturn", " to a translated address the kernel did not save", *rip);
     u64 r = mtt_lookup(&m, *rip, m.mtt_call, m.call_log2);
     if (!r) r = mtt_lookup(&m, *rip, m.mtt_ret, m.ret_log2);
     if (r) *rip = r;
@@ -1568,14 +1992,14 @@ HID i64 rt_syscall(i64 nr, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5, i64 a6) {
         return unmap(s, (u64)a1, (u64)a2);
     }
     case SYS_exit:
-        ring_release(s);
+        ss_release();
         break;
     case SYS_arch_prctl:
-        if (a1 == ARCH_SET_GS && s->ss_mode) {
-            struct upd u;
-            begin_update(&u);
-            ss_disable(s, "the program sets %gs", "");
-            end_update(&u);
+        /* %gs holds the thread's shadow stack header (M5d D7): refused, as CET refuses to
+           turn its shadow stack off */
+        if (a1 == ARCH_SET_GS) {
+            if (s->mode != MODE_QUIET) say("WARNING: arch_prctl(ARCH_SET_GS) refused (EPERM): ", "%gs holds the shadow stack", "");
+            return -EPERM;
         }
         break;
     case SYS_prctl:
@@ -1667,7 +2091,6 @@ static void register_mapped(struct state *s, u64 base, const u8 *ph, u64 phnum, 
     if (kind == K_ORIGINAL && h) {
         mod_from_hdr(&m, base, base + (lo & ~(u64)(PAGE - 1)), h, (u64)h - base);
         add_mod(s, &m);
-        if (h->flags & FLAG_GS) ss_disable(s, "the program", " writes %gs");
         fill_link(s, base + h->link, base);
         return;
     }
@@ -1837,30 +2260,22 @@ HID u64 *rt_init(u64 *sp) {
     const struct hdr *h = (const struct hdr *)__bincfi_header;
     struct mod m;
 
-    /* The shadow stack: the main thread's ring, before any rewritten code runs. A loader
-       rewritten with --debug-options honours BINCFI_DEBUG_RET=table|shadow and
-       BINCFI_DEBUG_RING=<entries> (tests and measurements; ignored under AT_SECURE). */
-    s->ss_mode = 1;
-    s->debug_ring = 0;
-    if ((h->flags & FLAG_DEBUG) && !secure) {
-        const char *ret = getenv_(envp, "BINCFI_DEBUG_RET");
-        const char *ring = getenv_(envp, "BINCFI_DEBUG_RING");
-        if (ret && prefix(ret, "table")) s->ss_mode = 0;
-        if (ring && *ring >= '1' && *ring <= '9') {
-            u64 n = 0;
-            for (; *ring >= '0' && *ring <= '9' && n < (1UL << 28); ring++) n = n * 10 + (u64)(*ring - '0');
-            u64 b = 16;
-            while (b < n * 16) b <<= 1;
-            s->debug_ring = b;
-        }
-        if (ret || ring)
-            say("debug options: returns checked ", s->ss_mode ? "on the shadow stack" : "by table only",
-                s->debug_ring ? ", small rings" : "");
-    }
+    /* The shadow stack (M5d): the registry, and the main thread's header and shadow stack,
+       before any rewritten code runs, sized from RLIMIT_STACK as the kernel sizes a CET
+       shadow stack. A loader rewritten with --debug-options reports shadow stack events
+       under BINCFI_DEBUG_SS (tests; ignored under AT_SECURE). */
+    s->debug_ss = (h->flags & FLAG_DEBUG) && !secure && getenv_(envp, "BINCFI_DEBUG_SS");
+    if (s->debug_ss) say("debug options: shadow stack events reported", "", "");
     u64 lim[2] = {8UL << 20, 8UL << 20};
     sc4(SYS_prlimit64, 0, 3 /* RLIMIT_STACK */, 0, lim);
-    s->ring_bytes = ring_size(s, lim[0]);
-    if (s->ss_mode) ring_install(s, s->ring_bytes);
+    s->ss_bytes = lim[0];
+    i64 reg = sc6(SYS_mmap, 0, REGISTRY_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if ((u64)reg > (u64)-4096) {
+        say("cannot map the shadow stack registry", "", "");
+        sc1(SYS_exit_group, 127);
+    }
+    s->registry = (u64)reg;
+    ss_install(s->ss_bytes);
     /* The vDSO, first: an image registered after it is split around it (add_mod). */
     if (vdso) {
         const u8 *eh = (const u8 *)vdso;

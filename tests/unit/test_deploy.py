@@ -53,7 +53,7 @@ def built(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
 
 
 def test_store_path_layout(tmp_path):
-    assert store.path_for(tmp_path, "44900829b3") == tmp_path / "f8" / "44" / "900829b3"
+    assert store.path_for(tmp_path, "44900829b3") == tmp_path / "f9" / "44" / "900829b3"
     with pytest.raises(ValueError):
         store.path_for(tmp_path, "../x")
     with pytest.raises(ValueError):

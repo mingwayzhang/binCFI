@@ -27,7 +27,7 @@ Policy names: RET table = RA|EH|CK|CC; CALL table = ES|CK|CC. Sites are labelled
 | RW | Translated code |
 | OVL | Overlay of the original code in the rewritten file (removed: header format 6) |
 | LDR | Instrumented loader |
-| SS | Shadow stack (M5c) |
+| SS | Shadow stack (M5c, M5d) |
 | DEP | Deployment: modules that a process loads |
 | TC | Toolchains and distributions: binCFI's build steps and tests on other compilers and distributions (M5e) |
 
@@ -151,7 +151,7 @@ Open cases, and residue that was explained but not changed, are listed at the en
 - **Why:** this is the instruction's architectural length.
 - **Test:** `test_rseq::test_ud1_takes_a_modrm_byte`; `test_rseq::test_descriptor_is_translated`
   (no signature in the copy's executable segment but the one before the abort handler).
-- **Commit:** the M5e part 2 commit.
+- **Commit:** 49a6947.
 
 ## Jump tables
 
@@ -313,7 +313,7 @@ Open cases, and residue that was explained but not changed, are listed at the en
   changed; Ubuntu 24.04's libc, libstdc++, python3.12 and perl unchanged.
 - **Test:** `test_targets::test_dispatch_reached_only_through_another_table`; the debian11
   and rocky8 roots (`test_whole_process`).
-- **Commit:** the M5e part 1 commit.
+- **Commit:** 4c74ccc.
 
 ### JT-12 A lookup array read from index 1 ended the table before it (clang 7, non-PIE)
 - **Transfer:** jump-table dispatch, absolute 8-byte entries.
@@ -338,7 +338,7 @@ Open cases, and residue that was explained but not changed, are listed at the en
   libc, libstdc++, python3.12 and perl unchanged.
 - **Test:** `test_targets::test_biased_lookup_does_not_end_an_unbounded_table`; the
   fedora29 root.
-- **Commit:** the M5e part 1 commit.
+- **Commit:** 4c74ccc.
 
 ### JT-13 A call that never returns made a reused base register reach the dispatch (perl, GCC 8)
 - **Transfer:** jump-table dispatch.
@@ -365,7 +365,7 @@ Open cases, and residue that was explained but not changed, are listed at the en
   libpython3.6 one site `ijmp` → `jtab`, same targets; everything else unchanged.
 - **Test:** `test_targets::test_noreturn_call_does_not_fall_through_to_a_dispatch`; the
   rocky8 root's app suite.
-- **Commit:** the M5e part 1 commit.
+- **Commit:** 4c74ccc.
 
 ### JT-14 A table and its cases inside the function, after the jump (libffi 3.1)
 - **Transfer:** jump-table dispatch in hand-written assembly.
@@ -386,7 +386,7 @@ Open cases, and residue that was explained but not changed, are listed at the en
   no other module of JT-13's comparison has such a jump.
 - **Test:** `test_targets::test_table_and_cases_in_a_gap_after_the_jump`; the rocky8 root's
   app suite.
-- **Commit:** the M5e part 1 commit.
+- **Commit:** 4c74ccc.
 
 ### JT-15 Table base and index kept across a TLS descriptor call
 - **Transfer:** jump table.
@@ -412,7 +412,7 @@ Open cases, and residue that was explained but not changed, are listed at the en
   unchanged by construction).
 - **Test:** `test_targets::test_table_base_kept_across_a_tls_descriptor_call` (fails with an
   ordinary indirect call); the fedora45 root's app suite.
-- **Commit:** the M5e part 1 commit.
+- **Commit:** 4c74ccc.
 
 ### JT-16 A jump through the register a table set (glibc 2.28 to 2.35's `__memmove_ssse3`)
 - **Transfer:** indirect jump inside a function (`tail` without CET, `ijmp` with it).
@@ -449,7 +449,35 @@ Open cases, and residue that was explained but not changed, are listed at the en
   block's loops); `test_whole_process::test_memmove_without_avx` (every alignment, sizes below
   and above the prefetch threshold, both overlap directions, with AVX off by tunables): fails
   without the fix in the debian11 and rocky8 roots, passes in every root.
-- **Commit:** the M5e part 2 commit.
+- **Commit:** 49a6947.
+
+### JT-17 A bound check reached through its out-of-bounds edge, and two checks in hash order
+- **Transfer:** jump table.
+- **Where:** readelf 2.38 (Ubuntu 22.04) at 0x495af, the note-type switch of `-a`:
+  `mov 0x4(%r15),%eax; cmp $0x12,%eax; ja; mov %eax,%ecx; cmp $1,%eax; ja 0x49598; ...;
+  0x49598: cmp $0x12,%eax; ja; lea T(%rip),%r11; movslq (%r11,%rcx,4),%r10; add %r11,%r10;
+  notrack jmp *%r10`.
+- **Shape:** the bound is checked on %eax, the table is indexed by its copy %rcx, so both
+  checks became candidates for %rax, to be applied at the copy. `cmp $1,%eax; ja dispatch`
+  was one: the walk back crossed its taken edge, where it says eax > 1, but it was read as
+  "at most 2 entries". Of the two candidates, the one applied was the last in the
+  frozenset's order, which depends on the string hash seed.
+- **Symptom:** with some seeds the table had 2 entries, and case 0x495b3 (the instruction
+  after the jump) was in no table: "CFI violation: jump table at 0x...95af to 0x...95b3" in
+  the app suite's `readelf -aW` on ubuntu22.04 (whose interpreter happened to draw such a
+  seed every time); with others, 19 entries.
+- **Fix:** `analysis/jumptables.py`: an unsigned check bounds the index only on its in-bounds
+  edge (the fall-through of `ja`/`jae`, the target of `jbe`/`jb`); of several checks that
+  hold on the path, the tightest is applied.
+- **Why:** the other edge carries a lower bound; every check on the path holds, so the
+  smallest is the index's bound, and the result no longer depends on hash order.
+- **Test:** `test_targets::test_bound_does_not_depend_on_the_edge_or_hash_order` (both
+  shapes, six hash seeds, each in its own interpreter: fails without the fix); the readelf
+  scenario on ubuntu22.04. `compare_analysis.py --base HEAD`: libc, ld.so, libstdc++,
+  python3.12, perl, bash, git, vim, libcrypto, libbfd, readelf and objdump unchanged; Ubuntu
+  22.04's readelf gains the table's 4 cases. The analysis of 13 modules gives the same
+  tables, classes, labels and reachable code under four hash seeds.
+- **Commit:** the M5d commit.
 
 ## Targets
 
@@ -561,7 +589,7 @@ Open cases, and residue that was explained but not changed, are listed at the en
   the dynamic tables are for a dynamically linked module.
 - **Test:** `test_deploy::test_rewritten_static_program_runs_on_its_own`;
   `scripts/libstdcxx_check.py --launch both`.
-- **Commit:** the direct-execution commit (2026-12-19).
+- **Commit:** c4221aa.
 
 ### TGT-8 A padding nop after a code pointer read as a dereference (glibc 2.35 static)
 - **Transfer:** indirect jump through the IFUNC PLT (`.iplt`) of a static program to the
@@ -580,7 +608,7 @@ Open cases, and residue that was explained but not changed, are listed at the en
   next real use, so any use other than a load still means a code pointer.
 - **Test:** `test_targets::test_code_pointer_followed_by_padding_nop`;
   `tests/syscalls::test_static_children` in the ubuntu22.04 root (`scripts/roots.py`).
-- **Commit:** the M5e part 1 commit.
+- **Commit:** 4c74ccc.
 
 ### TGT-9 The lazy TLS descriptor stub (glibc before 2.35)
 - **Transfer:** the indirect call through a TLS descriptor (`call *(%rax)`, `-mtls-dialect=gnu2`).
@@ -595,7 +623,7 @@ Open cases, and residue that was explained but not changed, are listed at the en
 - **Why:** the dynamic section hands the address to ld.so, which stores it where the program
   calls it: a code-pointer constant, like DT_INIT.
 - **Test:** `test_targets::test_tlsdesc_plt_stub_is_a_code_pointer`; the debian11 root.
-- **Commit:** the M5e part 1 commit.
+- **Commit:** 4c74ccc.
 
 ## Labelling of indirect jumps
 
@@ -778,7 +806,7 @@ Open cases, and residue that was explained but not changed, are listed at the en
   there), and F-48 is within the 128 bytes a signal frame skips.
 - **Test:** `test_rewrite_shapes::test_indirect_call_through_the_red_zone` (d = -8, -12,
   -16, -24, -40, and -48, which is read as usual).
-- **Commit:** the M5b commit (2026-12-20); widened in the M5c commit (2026-12-22).
+- **Commit:** aaacdc5; widened in 837370d.
 
 ### RW-8 Indirect jump into another module
 - **Transfer:** checked indirect jump whose target is in another module (M5b).
@@ -799,7 +827,7 @@ Open cases, and residue that was explained but not changed, are listed at the en
   original code is not executable, so a jump that reached it would fault.
 - **Test:** `test_whole_process::test_jump_into_another_module_goes_to_the_translation`;
   the pairing tracer counts these exits as "jumps".
-- **Commit:** the M5b commit (2026-12-20).
+- **Commit:** aaacdc5.
 
 ### RW-9 A library without code
 - **Transfer:** none.
@@ -813,7 +841,7 @@ Open cases, and residue that was explained but not changed, are listed at the en
 - **Why:** a module without code has no transfers to check, but deny mode needs its copy.
 - **Test:** `test_whole_process::test_library_without_code` (a `-nostdlib` library with
   data only, read by a program run whole-process in deny mode).
-- **Commit:** the M5e part 1 commit.
+- **Commit:** 4c74ccc.
 
 ## Overlay
 
@@ -874,7 +902,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   and its module's jumps go to the translation (RW-8's `ret $128`).
 - **Why:** an `int3` fails closed, as everywhere else in the overlay.
 - **Test:** `test_overlay::test_chains_do_not_run_a_syscall_in_place`.
-- **Commit:** the M5b commit (2026-12-20).
+- **Commit:** aaacdc5.
 
 ## Loader
 
@@ -910,7 +938,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   loader enters the original entry point and initializers, which are not executable): it
   fails closed. The null-page path remains for a link page reverted at run time (M7).
 - **Test:** `test_modcheck::test_wrong_loader_fails_closed`.
-- **Commit:** 9ec659f; the no-executable-original-code commit (2026-12-21).
+- **Commit:** 9ec659f; fc4880f.
 
 ### LDR-4 glibc's loader re-executes a static program
 - **Transfer:** `execve` by ld.so itself: `ld.so.cfi PROG` (`bincfi run`) with a static PROG.
@@ -931,7 +959,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   rewritten copy needs none (`deploy.interpreter_for`), and its IFUNC resolvers are handled
   in the copy itself (TGT-7). Since format 6 the copy carries the loader's runtime (LDR-7).
 - **Test:** `test_deploy::test_run_static_program`, `test_syscalls::test_ldso_runs_static_program_from_the_store`.
-- **Commit:** the direct-execution commit (2026-12-19); closed by M5.
+- **Commit:** c4221aa; closed by M5.
 
 ### LDR-5 The vDSO returns natively
 - **Transfer:** calls into the vDSO (`clock_gettime`, `gettimeofday`, `time`, `getcpu`),
@@ -958,7 +986,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
 - **Test:** `test_whole_process::test_vdso_through_the_loader` (20,000 rounds of the four
   calls, both call paths; the vDSO's ELF header as a target is a violation); the pairing
   tracer (`--pairing`) allows no mismatch.
-- **Commit:** the no-executable-original-code commit (2026-12-21).
+- **Commit:** fc4880f.
 
 ### LDR-6 Signal handlers and `rt_sigreturn`
 - **Transfer:** the kernel entering a signal handler; `rt_sigreturn` resuming at the
@@ -988,7 +1016,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
 - **Test:** `test_whole_process::test_signal_handlers` (`signal`, `SA_SIGINFO`, `oldact`,
   `SIG_DFL`/`SIG_IGN`/`SIG_ERR`, a handler resuming at a label; a handler that is not a
   function entry is a violation); the vim app scenario.
-- **Commit:** the no-executable-original-code commit (2026-12-21).
+- **Commit:** fc4880f.
 - **Since LDR-17:** the kernel enters a loader trampoline (rt.s `__bincfi_sig_tramp`) and
   the handler's translation; the interrupted RIP stays translated, and the copies carry
   translated FDEs. `rt_sigreturn_fix` still translates an original RIP through the MTTs only,
@@ -1013,7 +1041,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   no loader path to give them).
 - **Test:** `test_deploy::test_static_program_carries_the_runtime` (static and static-pie:
   vDSO, signals, threads; output compared).
-- **Commit:** the no-executable-original-code commit (2026-12-21).
+- **Commit:** fc4880f.
 
 ### LDR-8 libffi closures (ctypes)
 - **Transfer:** a call to a libffi closure: ctypes `CFUNCTYPE` callbacks, GObject
@@ -1040,7 +1068,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   entered with its `%r10` by the loader's trampoline (LDR-21).
 - **Test:** `test_whole_process::test_libffi_closures` (closures called through `qsort`
   and directly; a forged trampoline is a violation); `test_libffi.py`.
-- **Commit:** the no-executable-original-code commit (2026-12-21).
+- **Commit:** fc4880f.
 
 ### LDR-9 Holes between the segments of an image the kernel mapped (glibc 2.35 ld.so)
 - **Transfer:** a call into executable memory the program mapped itself (M5 executable
@@ -1069,7 +1097,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
 - **Test:** `test_deploy::test_kernel_mapped_image_holes_are_reserved` (a static-pie
   linked with a hole; no unmapped page inside its span while it runs); the ubuntu22.04
   root's `test_executable_memory`.
-- **Commit:** the M5e part 1 commit.
+- **Commit:** 4c74ccc.
 
 ### LDR-10 The program header table found from the ELF header (RHEL, Fedora, old kernels)
 - **Transfer:** none: ld.so's start-up, and the kernel's AT_PHDR.
@@ -1096,7 +1124,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   vaddr leaves is reserved like any other hole (LDR-9, LDR-11).
 - **Test:** `test_deploy::test_program_headers_are_found_from_the_elf_header` (a segment
   gap; a file longer than its image); the M5e roots (Rocky, Fedora, AL2023) whole-process.
-- **Commit:** the M5e part 1 commit.
+- **Commit:** 4c74ccc.
 
 ### LDR-11 The vDSO in a hole of an image the kernel mapped
 - **Transfer:** a call to a vDSO function (`clock_gettime`) from a static-pie, or from any
@@ -1119,7 +1147,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   path only.
 - **Test:** `test_deploy::test_vdso_in_a_hole_of_a_static_program` (runs until the vDSO has
   landed inside the image twice).
-- **Commit:** the M5e part 1 commit.
+- **Commit:** 4c74ccc.
 
 ### LDR-12 libffi 3.5: static trampolines
 - **Transfer:** a call to a libffi closure (ctypes callbacks).
@@ -1145,7 +1173,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
 - **Test:** `test_libffi::test_static_trampoline_entries_are_not_listed` (assembled libffi
   3.5 shape); `test_whole_process::test_libffi_closures` in the ubuntu26.04 and fedora45
   roots.
-- **Commit:** the M5e part 1 commit.
+- **Commit:** 4c74ccc.
 
 ### LDR-13 `ld.so --argv0` before glibc 2.33
 - **Transfer:** exec following (`rt_exec`): a child with a store copy runs as `LOADER --argv0
@@ -1163,7 +1191,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   from 2.36). One path for all versions, no version check.
 - **Test:** `test_syscalls::test_child_keeps_its_argv0` and the exec-following tests;
   `test_rewrite_corpus` (which runs `--argv0` itself); the debian11, ubuntu20.04 and rocky8 roots.
-- **Commit:** the M5e part 1 commit.
+- **Commit:** 4c74ccc.
 
 ### LDR-14 libffi closures before libffi 3.3 (RHEL 8)
 - **Transfer:** a call to a libffi closure (ctypes callbacks).
@@ -1186,7 +1214,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
 - **Test:** `test_libffi::test_libffi_before_3_3_gets_carry_stubs`;
   `test_whole_process::test_libffi_closures` (a closure with a double argument, and a forged
   entry) in the rocky8 root.
-- **Commit:** the M5e part 1 commit.
+- **Commit:** 4c74ccc.
 
 ### LDR-15 A static program run by ld.so before glibc 2.34
 - **Transfer:** the start of a static program under the binCFI loader (`bincfi run PROG`,
@@ -1213,7 +1241,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   `test_syscalls::test_ldso_runs_static_program_from_the_store` (they skipped on these
   versions before), `test_deploy::test_loader_gives_a_static_program_its_arguments`; pass in
   the debian11, ubuntu20.04, fedora33 and rocky8 roots.
-- **Commit:** the M5e part 2 commit.
+- **Commit:** 49a6947.
 
 ### LDR-16 A followed child whose environment names no store (`env -i`)
 - **Transfer:** `execve` followed by a protected parent, with an environment that has no
@@ -1238,7 +1266,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   `BINCFI_FOLLOW_EXEC` still come from the child's environment (docs/syscalls.md §8).
 - **Test:** `test_syscalls::test_child_with_a_cleared_environment[original|copy]` (SIGSEGV
   without the fix); coreutils `env/env-null` passes.
-- **Commit:** the M5e part 2 commit.
+- **Commit:** 49a6947.
 
 ### LDR-17 Unwinding through a signal frame: translated FDEs
 - **Transfer:** libgcc (or another DWARF unwinder) unwinding from a signal handler through
@@ -1305,7 +1333,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   - `test_kernel_interfaces::test_same_as_native`: `profile` (1000 SIGPROF backtraces, each
     reaching `_start`), `fpe`, `cancel`.
   - libstdc++'s 103382, dropped from `libstdcxx_check.py`'s known differences.
-- **Commit:** the M5e part 2 commit.
+- **Commit:** 49a6947.
 
 ### LDR-18 Cancelling a thread blocked in a system call (glibc 2.41 and later)
 - **Transfer:** SIGCANCEL's handler deciding whether to act on the system call it
@@ -1353,7 +1381,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   `syscall(SYS_read)`, which then restarts. `test_kernel_interfaces::test_same_as_native`:
   `cancel` (`accept`, `pthread_cond_wait`, `nanosleep`, a C cleanup handler) and `restart`.
   Hung without the fix on Debian 13 (glibc 2.41).
-- **Commit:** the M5e part 2 commit.
+- **Commit:** 49a6947.
 
 ### LDR-19 The loader's code and `_dl_find_object` (glibc 2.35 and later)
 - **Transfer:** libgcc looking up the FDE of a pc in the loader copy's new segment: ld.so's
@@ -1384,7 +1412,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
 - **Test:** `test_kernel_interfaces::test_same_as_native[profile]`. `_dl_find_object` finds
   the loader's executable mapping ("loader code found: 1"), and every SIGPROF backtrace
   reaches `_start`. Without the fix, 476 of 1000 samples stopped in the loader.
-- **Commit:** the M5e part 2 commit.
+- **Commit:** 49a6947.
 
 ### LDR-20 Saved-register slots below `%rsp` at a return
 - **Transfer:** an unwinder at a `ret`'s translation: a signal interrupting it, or the frame
@@ -1405,7 +1433,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   the exact state.
 - **Test:** `test_ehframe::test_translated_rows_equal_the_original` (the rows at a `ret`
   after two pops); `test_kernel_interfaces::test_same_as_native[profile]`.
-- **Commit:** the M5e part 2 commit.
+- **Commit:** 49a6947.
 
 ### LDR-21 A libffi closure as a signal handler
 - **Transfer:** signal delivery to a libffi closure: a ctypes callback given to `signal()` or
@@ -1426,7 +1454,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   generated runs. `%r10` is not an argument register, so no other handler reads it at entry.
 - **Test:** `test_whole_process::test_libffi_closures`: in "handler" mode, three `SIGUSR1`s
   reach the closure, and `signal()` gives the closure's address back.
-- **Commit:** the M5e part 2 commit.
+- **Commit:** 49a6947.
 
 ### LDR-22 Syscall user dispatch
 - **Transfer:** none. Every system call binCFI's own code makes: the hooks, the generic hook,
@@ -1445,7 +1473,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   range could hold binCFI's calls and still mean what the program asked for.
 - **Test:** `test_kernel_interfaces::test_syscall_user_dispatch_is_refused`. Through `prctl()`
   and `syscall(SYS_prctl)`, natively 0; under binCFI −1 with `EINVAL`, plus the warning.
-- **Commit:** the M5e part 2 commit.
+- **Commit:** 49a6947.
 
 ### LDR-23 `personality(READ_IMPLIES_EXEC)`
 - **Transfer:** any transfer into memory mapped readable after the call. With the flag, the
@@ -1464,7 +1492,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   nothing the program can execute correctly under binCFI.
 - **Test:** `test_kernel_interfaces::test_read_implies_exec_is_stripped`: after the call, a
   `PROT_READ` mapping is executable natively and not under binCFI.
-- **Commit:** the M5e part 2 commit.
+- **Commit:** 49a6947.
 
 ### LDR-24 Programs marked as needing an executable stack
 - **Transfer:** thread creation, in a program or library whose `PT_GNU_STACK` has `PF_X`
@@ -1492,7 +1520,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   missing and read-write. `test_kernel_interfaces::test_executable_stack_marker`: a
   `-z execstack` program creates a thread in deny mode, through the loader and started by the
   kernel.
-- **Commit:** the M5e part 2 commit.
+- **Commit:** 49a6947.
 
 ### LDR-25 rseq critical sections
 - **Transfer:** the kernel's jump to an rseq abort handler, when it preempts, migrates or
@@ -1541,7 +1569,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   aborts happen and the counts are right, as natively);
   `test_kernel_interfaces::test_rseq_other_signature_is_refused`; `test_rseq` (the translated
   descriptor, the `lea`, each refusal, the signature load).
-- **Commit:** the M5e part 2 commit.
+- **Commit:** 49a6947.
 
 ### LDR-26 The holes of a non-PIE program that ld.so maps
 - **Where:** a rewritten non-PIE (ET_EXEC) program started through the loader (`bincfi run`,
@@ -1571,7 +1599,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
 - **Test:** `test_modcheck::test_both_launches_reserve_a_programs_holes` (non-PIE and PIE: no
   unmapped page in the program's span, the same VmSize in both launches); coreutils `make
   check` in the Fedora roots.
-- **Commit:** the M5e part 2 commit.
+- **Commit:** 49a6947.
 
 ### LDR-27 Every operand that takes a descriptor's address
 - **Where:** a non-PIE program with rseq critical sections, built by GCC 9 (Ubuntu 20.04).
@@ -1611,11 +1639,14 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   the pointer reaches a descriptor whose abort handler follows the signature, natively and in
   the copy); `test_rseq::test_descriptor_contents_used_by_absolute_address_are_refused`; the
   ubuntu20.04 root's `test_rseq_critical_sections[no-pie]`.
-- **Commit:** the M5e part 2 commit.
+- **Commit:** 49a6947.
 
 ## Shadow stack
 
 ### SS-1 A stack switch whose `ret` is under the next FDE (glibc `setcontext`)
+- **Superseded by M5d** (2026-12-23): lenient returns are gone. setcontext's final `ret` is
+  a context return (P5), found by its symbol's size as well as its FDE (SS-6 below, and
+  `analysis/anchors.py` `_symbol_end`).
 - **Transfer:** return that switches stacks (M5c: `__bincfi_ret_sw`, lenient).
 - **Where:** libc `setcontext` (0x4a960): `mov 0xa0(%rdx),%rsp ... push %rcx; xor %eax,%eax;
   ret`. The final `xor; ret` (0x4aaac) starts the FDE that `PSEUDO_END` opens for the
@@ -1632,9 +1663,12 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
 - **Why:** what makes a return a switch is the stack move before it, not the FDE around
   it; a lenient return is never less correct, only less precise.
 - **Test:** `test_targets::test_switch_returns`; `test_shadow_stack` (`setcontext`).
-- **Commit:** the M5c commit (2026-12-22).
+- **Commit:** 837370d.
 
 ### SS-2 A context switch leaves entries of other stacks and of dead frames
+- **Superseded by M5d** (2026-12-23): entries pair by order, and contexts get regions of
+  their own, so no entry of another stack is ever compared. The shape test became
+  `test_unfollowed_stack_switch_fails_closed`.
 - **Transfer:** return in a frame that no call made, after a context switch.
 - **Where:** `makecontext` contexts that finish through `uc_link` on a reused stack: the
   entry function returns to `__start_context`, which makecontext wrote into the stack,
@@ -1660,7 +1694,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
 - **Test:** `test_rewrite_shapes::test_context_switch_hides_entries_of_other_frames`
   (a second stack placed above the main frames, so the layout is fixed); `test_shadow_stack`
   (`swapcontext`, 40 runs clean).
-- **Commit:** the M5c commit (2026-12-22).
+- **Commit:** 837370d.
 
 ### SS-3 A thread child may not read its parent's memory
 - **Transfer:** the first code of a clone-family child (M5c: `BINCFI_CLONE`, rt.c
@@ -1676,12 +1710,227 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   still read (`mov <flags>,%rcx; and $0x4100,%ecx; cmp $0x100,%ecx`), and the child
   inherits the result in RFLAGS: CF a copy, ZF a thread, neither a vfork child. The child
   pushes its flags for `rt_clone_child`. Every thread's ring is sized from RLIMIT_STACK.
+  M5d keeps both rules: a thread's shadow stack is sized from RLIMIT_STACK, not from
+  `clone3`'s `stack_size` (which the plan wanted from the parent's header: the parent may
+  have exited, its header unmapped, before the child reads it).
 - **Why:** the kernel gives the child the parent's registers and flags at the `syscall`;
   nothing else is the child's. No program keeps flags across a `syscall`: compilers treat
   inline `syscall` asm as clobbering them, and glibc's `clone`, `clone3` and `vfork` test
   `%rax` right after it.
 - **Test:** corpus `threads_tls` (e2e), 30 runs clean; `test_shadow_stack` (`threads`).
-- **Commit:** the M5c commit (2026-12-22).
+- **Commit:** 837370d.
+
+### SS-4 ld.so's and static libc's CET longjmp run without a CET check
+- **Transfer:** setjmp, longjmp (M5d P1, P2).
+- **Where:** ld.so 2.39's private setjmp (0x25ff0) and longjmp (0x26050), used by
+  `_dl_catch_exception` (a failed `dlsym` in NSS: coreutils `id root` looks up
+  `_nss_systemd_endaliasent`); static libc's `__sigsetjmp` and `__longjmp`. glibc tests the
+  CET feature only in the shared libc (`IS_IN (libc) && defined SHARED`).
+- **Shape:** setjmp stores `rdssp` at jmp_buf+0x58: `xor %eax,%eax; rdssp %rax; mov
+  %rax,0x58(%rdi)`, 0 without CET. longjmp computes `rdssp` (0) minus +0x58 and, if it is
+  not 0, runs its CET code: a search down the shadow stack for a restore token, from +0x58
+  until `rdssp`'s value, then `rstorssp` and `incssp`.
+- **Symptom:** with binCFI's SSP at +0x58 (CET's field, as the plan had it), ld.so's longjmp
+  took the CET path and searched down the shadow region until it reached the guard page:
+  `id root` crashed in `_dl_signal_exception` (default suite, `test_rewrite_coreutils`).
+  Also, a hook at setjmp's entry would have had its value overwritten by the 0.
+- **Fix:** binCFI's saved SSP goes to jmp_buf+0x60 (`lookup.s` `__bincfi_ss_setjmp`,
+  `__bincfi_ss_commit`; rt.c), at every exit of a function with P8's setjmp signature, which
+  requires that %rdi is never written there (`analysis/anchors.py` `is_setjmp_shape`). glibc's
+  own +0x58 stays as glibc writes it.
+- **Why:** +0x60 is free in every buffer setjmp is called on: a jmp_buf's `__saved_mask`
+  (128 bytes, of which `sigprocmask` writes the kernel's 8 at +0x48), and a pthread
+  cancellation buffer's `pad[3]` (104 bytes; glibc uses `pad[0..2]`). Taking glibc's field
+  would make glibc's CET code act on binCFI's data wherever it runs unguarded.
+- **Test:** `test_rewrite_coreutils` (`id root`, `id -G -n root`); `test_shadow_stack`
+  (`longjmp`, `xlongjmp`).
+- **Commit:** the M5d commit.
+
+### SS-5 pthread cancellation's longjmp to a cleanup buffer (glibc's `__longjmp_cancel`, and `longjmp`'s alias before 2.34)
+- **Transfer:** longjmp (M5d P2, P12).
+- **Where:** C cleanup buffers (`pthread_cleanup_push` without -fexceptions) and
+  start_thread's own buffer: cancellation longjmps to them through `__longjmp_cancel`
+  (glibc 2.34 and later) or `__libc_longjmp`, a GLIBC_PRIVATE alias at `longjmp`'s address
+  (2.28 to 2.33: RHEL 8, Debian 11, Ubuntu 20.04, Fedora 29–34).
+- **Shape:** every P8 longjmp's entry records the pending switch (stripped static programs
+  have no names to tell `__longjmp_cancel` apart), so these longjmps reach the commit, with
+  a buffer whose jmp_buf came from `__sigsetjmp`. `pthread_cleanup_push_defer_np` stores
+  `canceltype` (an int) at +0x58 after it.
+- **Symptom (plan):** the plan expected the switch to read `canceltype` (CET's field, +0x58)
+  for a shadow stack pointer, and wanted these longjmps told apart by name. Measured: only the
+  `_defer_np` variant writes `canceltype`; with binCFI's slot at +0x60 (SS-4), none does.
+- **Fix:** none needed beyond SS-4's slot and the commit's validation (`lookup.s`
+  `__bincfi_ss_commit`: above SSP and below HI on the current region; else rt.c, where a value
+  in no region, below SSP or misaligned changes nothing). The commit pops to the cleanup's
+  frame, dropping the frames the forced unwind left (CET's `__longjmp_cancel` leaves them;
+  they are never returned through).
+- **Why:** validation needs no names, so it holds whatever alias a version uses, and a wrong
+  value can only fail closed.
+- **Test:** `test_shadow_stack::test_cancellation_with_c_cleanup_buffers` (`pthread_cleanup_push`
+  and `pthread_cleanup_push_defer_np`, no event under the debug loader; every root, the
+  pre-2.34 ones included).
+- **Commit:** the M5d commit.
+
+### SS-6 A coroutine switch taken for libgcc's eh_return (modules without symbols)
+- **Transfer:** `mov REG,%rsp; ret` (M5d P9).
+- **Where:** `test_rewrite_shapes` shape programs (static, no dynamic symbols): a function
+  that switches stacks by `mov %r13,%rsp; ret`.
+- **Shape:** libgcc's `eh_return` exit without CET is `mov %rcx,%rsp; ret`; P9 looks for it
+  by shape when a module has no `_Unwind_*` symbols (stripped static programs).
+- **Symptom:** the shape matched the switch; its hook found no landing pad ("no frame lands
+  at the landing pad") and the return was taken for a jump.
+- **Fix:** without the names, only functions whose FDE saves %rax and %rdx are searched
+  (`analysis/eh.py` `saved_registers`, `analysis/anchors.py`): the exception data registers,
+  which GCC's prologue saves in every function that calls `__builtin_eh_return`, and in no
+  other.
+- **Why:** checked on libgcc_s 14 (the four `_Unwind_*` functions are exactly the FDEs that
+  save r0 and r1) and on a stripped static C++ program (the same four exits found).
+- **Test:** `test_rewrite_shapes::test_unfollowed_stack_switch_fails_closed`.
+- **Commit:** the M5d commit.
+
+### SS-7 Frame-pointer and VLA restores taken for stack switches
+- **Transfer:** `%rsp` loads (M5d D7's switch report).
+- **Where:** GCC's `.cold` parts and VLA functions in libc, libstdc++ and python3.12:
+  `lea -0x28(%rbp),%rsp` in a `.cold` part whose FDE has CFA = %rbp; `mov -0x80(%rbp),%rsp`
+  and `mov %rbx,%rsp` after `mov SLOT,%rbx`, restoring a %rsp saved in a stack slot. glibc
+  2.31's ld.so (Ubuntu 20.04, at 0x193e1) saves it through a register: `mov %rsp,%rcx` ...
+  `mov %rcx,-0x98(%rbp)` ... `mov -0x98(%rbp),%rsp`.
+- **Shape:** the restore's value came from %rsp, through %rbp or a slot, possibly in another
+  part of the function (a `.cold` part has its own FDE and no `mov %rsp,%rbp`).
+- **Symptom:** hundreds of reported "switches"; also `loads_rsp` took the store
+  `mov %rsp,-0x78(%rbp)` for a load (its first register operand is %rsp).
+- **Fix:** `analysis/anchors.py` `_switches`: %rbp counts as derived from %rsp in a function
+  with a frame pointer or where the CFA is %rbp-based (`EhInfo.frame_state`); stores of %rsp,
+  or of a register set from it, to slots, and registers loaded from them, count too; no instruction of a CET block
+  (`__push___start_context`) or of a followed function (makecontext's `__start_context`) is
+  reported. `loads_rsp` reads the destination from the operand string.
+- **Why:** a restore returns to the stack the function was already on: the shadow stack
+  needs nothing there; only a value from elsewhere is a switch.
+- **Test:** host libc, ld.so, libgcc_s, libstdc++ and python3.12 report 0 switches, and
+  every root's glibc and libgcc (`scripts/anchor_report.py`);
+  `test_unfollowed_stack_switch_fails_closed` reports 1;
+  `test_anchors::test_restore_through_a_register_and_slot_is_no_switch`.
+- **Commit:** the M5d commit.
+
+### SS-8 glibc's forwarders reported as missing anchors (glibc 2.28 to 2.33)
+- **Transfer:** none at run time; the anchors M5d looks for (P2, P9).
+- **Where:** libpthread before glibc 2.34 (RHEL 8, Debian 11, Ubuntu 20.04, Fedora 29–34):
+  its exported `longjmp`/`siglongjmp` are `pop %rax; sub $8,%rsp; call
+  __libc_siglongjmp@plt`. libc and libpthread of the same versions have local
+  `_Unwind_Resume` and `_Unwind_ForcedUnwind` that call libgcc_s's through a mangled pointer.
+- **Shape:** an anchor's name without its body: no internal longjmp with glibc's signature,
+  no `eh_return` exit.
+- **Symptom:** the rewrite summary of these modules warned "anchors not found: longjmp ...,
+  eh_return ...", and `anchor_report.py` exited 1, though nothing was left unfollowed.
+- **Fix:** `analysis/anchors.py`: a longjmp entry that calls or jumps through a PLT entry is
+  a forwarder (libc's entry, which it reaches, is hooked); an unwinder is expected to have
+  an `eh_return` exit only if its FDE saves %rax and %rdx, as every function calling
+  `__builtin_eh_return` does (the same key as SS-6).
+- **Why:** the work happens in the module the forwarder reaches, whose anchors are found
+  there; a real longjmp or unwinder without its anchor is still reported.
+- **Test:** `tests/unit/test_anchors.py`; `anchor_report.py` on rocky8.
+- **Commit:** the M5d commit.
+
+### SS-9 vfork's return taken for a `push; ret` jump (glibc 2.28 to 2.33)
+- **Transfer:** return (M5d P7).
+- **Where:** libc's `vfork` in glibc 2.28 to 2.33 (RHEL 8, Debian 11, Ubuntu 20.04, Fedora
+  29–34): `pop %rdi; mov $0x3a,%eax; syscall; cmp; jae ERR; <CET block>; push %rdi; ret`.
+  glibc 2.34 and later push %rdi right after the `syscall`, so a branch separates it from
+  the `ret`.
+- **Shape:** `push REG; ret` in one basic block, the rule for a `push; ret` used as a jump
+  (`__bincfi_ret_jump`, design.md M5d item 3).
+- **Symptom:** vfork's own entry stayed on the shadow stack (a jump pops nothing), so its
+  caller's return failed: "CFI violation: ret (return address changed; shadow stack)" after
+  every vfork (posix_spawn's children, gdb starting a program, `test_children_run_protected[vfork]`).
+- **Fix:** `analysis/anchors.py` `context_returns`: a `push REG; ret` where REG holds the
+  return address the function popped at its entry (`pop REG` first, nothing between writing
+  REG) is an ordinary return.
+- **Why:** it returns to the function's caller, whose entry is on top: the strict check
+  holds. If REG had changed, the check would fail, closed.
+- **Test:** `test_rewrite_shapes::test_return_address_popped_and_pushed_back_is_a_return`;
+  `test_shadow_stack` (processes), `test_syscalls::test_children_run_protected[vfork]` and
+  the gdb app scenario on ubuntu20.04.
+- **Commit:** the M5d commit.
+
+### SS-10 Contexts of programs that do not show glibc 2.28 headers (P3)
+- **Transfer:** context switches (M5d P4–P6).
+- **Where:** a program built on RHEL 8 (glibc 2.28, GCC 8 without `-fcf-protection`) that
+  needs no symbol version newer than GLIBC_2.17: `test_shadow_stack`'s own program.
+- **Shape:** the plan's P3 gate read and wrote CET's `ucontext_t.__ssp` (+0x3a8, added in
+  glibc 2.28) only for modules showing 2.28 or later headers: a GLIBC_2.28 or later version,
+  a GNU property note, or a static glibc 2.28 or later. Headers leave no other trace, so a
+  program built against 2.28 headers could look older.
+- **Symptom:** its contexts were not followed: the setcontext section ended in "CFI
+  violation: ret".
+- **Fix:** binCFI keeps its three words {SSP, region base, size} at +0x378, +0x380, +0x388:
+  the last 48 bytes of `__fpregs_mem`, bytes 464–511 of the FXSAVE layout, which the
+  processor leaves to software and glibc's getcontext and swapcontext never write (they
+  store `fnstenv` and `mxcsr` only). Every glibc's `ucontext_t` has them, so the gate,
+  header flag 7 and the rewrite warning are gone.
+- **Why:** contexts are followed in every program, whatever headers it was built against,
+  without writing past a pre-2.28 `ucontext_t`. glibc's own CET code keeps `__ssp`; it runs
+  only under hardware CET, when binCFI's shadow stack is off (D8). Checked in the libc of 16
+  roots (glibc 2.28 to 2.44): getcontext, setcontext, swapcontext and makecontext access
+  nothing between +0x370 and +0x3a7; their only accesses near it are `__ssp` (+0x3a8) in
+  the CET blocks.
+- **Test:** `test_shadow_stack` on rocky8; the corpus built in manylinux2014 (glibc 2.17
+  headers) run in every root.
+- **Commit:** the M5d commit.
+
+### SS-11 A signal to a thread before it has a shadow stack of its own
+- **Transfer:** returns in the thread that creates another (M5d D3: threads).
+- **Where:** `pthread_create` in glibc 2.28 to 2.31, which blocks no signal around `clone`
+  (2.32 and later do; checked in rocky8, ubuntu20.04, fedora32 to 33, rocky9 and debian12),
+  and glibc's `clone()` in every version. Found by `test_kernel_interfaces`'
+  `test_rseq_critical_sections[static-pie]` on rocky8: SIGPROF every 200 µs while threads
+  are created; 1 run in 30.
+- **Shape:** a thread starts with its parent's `%gs` base, and gets a header of its own
+  only in its first code (rt.c `rt_clone_child`: the region's `mmap`, the registry, then
+  `arch_prctl(ARCH_SET_GS)`). A signal it takes before then goes through `rt_sig_enter` on
+  the parent's header: its frame (token, saved pending switch, restorer entry) goes below
+  the parent's SSP, and `rt_sigreturn` sets the parent's SSP back to what it was then.
+- **Symptom:** "CFI violation: ret (return address changed; shadow stack)" in the parent:
+  `__memset_sse2_unaligned_erms` returning to `calloc` (glibc 2.28's `pthread_create`
+  allocating the next thread's DTV) found the thread's frame on top, or its own entry gone.
+- **Fix:** the kernel gives a CET thread its shadow stack before the thread runs; binCFI
+  blocks every signal until the thread has its own. `BINCFI_CLONE` calls
+  `__bincfi_clone_parent` (lookup.s), which classifies the clone in the flags (SS-3) and,
+  for a thread with a stack of its own, blocks every signal and leaves the old mask in the
+  parent's header (offset 72) and in the word right below the thread's first stack pointer
+  (ZF). The parent puts its mask back after the system call (`__bincfi_clone_unblock`), the
+  thread once its header is in place (`rt_clone_child`). A thread without a stack of its own
+  (`CLONE_VM` with stack 0, which no working program uses: both would run on one stack) gets
+  SF and is not covered.
+- **Why:** the word below the first stack pointer is the thread's own memory, and nothing
+  runs there before the thread reads it (its path moves `%rsp` 128 bytes down first), so
+  SS-3 holds. glibc 2.32 and later block every signal around `clone` for the same reason.
+  Three system calls per thread created.
+- **Test:** `test_shadow_stack::test_signal_to_a_new_thread`: glibc's `clone()`, the thread
+  signalled as soon as `clone` returns, on one CPU, and the parent returning from a function
+  while the thread's handler runs; fails without the fix on the host (glibc 2.39). The
+  rseq program on rocky8: 100 runs clean.
+- **Commit:** the M5d commit.
+
+### SS-12 A clone in a signal handler saves over the interrupted clone's SSP
+- **Transfer:** the return after `vfork` (M5d D3: P7 and signals).
+- **Where:** a vfork whose child signals its parent or exits before `exec` (the parent's
+  SIGCHLD), with a handler that forks, vforks or spawns. Found by review (SS-11's code), no
+  program in the suites does it.
+- **Shape:** a clone saves the parent's SSP in the header's SAVED, and the parent gets it back
+  after the system call (`BINCFI_CLONE`): a vfork child moves the shared SSP. A signal
+  pending when vfork returns runs its handler before that restore; a clone in the handler
+  saves its own SSP over SAVED.
+- **Symptom:** "CFI violation: ret (return address changed; shadow stack)" at vfork's own
+  return: the parent restored the handler's SSP.
+- **Fix:** the signal frame keeps SAVED in the twin of its pending-switch word (unused
+  until now), and `rt_sigreturn` puts it back, as it does SSP and the pending switch (rt.c
+  `rt_sig_enter`, `rt_sigreturn_fix`).
+- **Why:** SAVED is the interrupted code's state, like the pending switch; a handler that
+  leaves by `siglongjmp` abandons the interrupted clone with it. A nested vfork in a vfork
+  child (no signal between them) still saves over its parent's (design.md M5d, limitations).
+- **Test:** `test_shadow_stack::test_vfork_in_a_handler_at_vfork_return`: the vfork child
+  signals its parent, whose handler vforks; fails without the fix.
+- **Commit:** the M5d commit.
 
 ## Deployment: what deny mode caught
 
@@ -1717,7 +1966,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   version table.
 - **Test:** `test_deploy::test_default_manifest_reads_nsswitch` (a stub and a real module);
   the rocky8 root (`test_syscalls`).
-- **Commit:** the M5e part 1 commit.
+- **Commit:** 4c74ccc.
 
 ### DEP-4 A plugin that needs its sibling by soname alone
 - **Where:** RHEL 8's python3: `site-packages/hawkey/test/_hawkey_test.so` has `NEEDED
@@ -1733,7 +1982,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   that nothing in the set provides is still reported.
 - **Test:** `test_deploy::test_prewarm_modules_needed_by_soname_of_a_sibling`; the rocky8
   root's app suite.
-- **Commit:** the M5e part 1 commit.
+- **Commit:** 4c74ccc.
 
 ## Toolchains and distributions (M5e)
 
@@ -1745,7 +1994,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
 - **Fix:** the option is passed only if gcc accepts it (`_cflags`, probed once).
 - **Why:** GCC 7 predates CET and emits no CET code, so there is nothing to turn off.
 - **Test:** the leap15.6 root (`scripts/roots.py pytest leap15.6`).
-- **Commit:** the M5e part 1 commit.
+- **Commit:** 4c74ccc.
 
 ### TC-2 GCC 16 calls `memcpy` through the GOT
 - **Where:** Fedora 45 (GCC 16.2): `rt_openat`'s 800-byte struct copy in rt.c.
@@ -1759,7 +2008,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
 - **Why:** the target is in the same assembly, so the direct call is what the hidden
   definition means; it covers every function GCC may call implicitly (memset, memmove).
 - **Test:** the fedora45 root.
-- **Commit:** the M5e part 1 commit.
+- **Commit:** 4c74ccc.
 
 ### TC-3 RHEL's annobin notes in the corpus ground truth
 - **Where:** the RHEL family and Fedora: gcc runs the annobin plugin, which writes
@@ -1769,7 +2018,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
 - **Fix:** `tests/groundtruth.py` skips relocations that apply to sections not loaded.
 - **Why:** a section not loaded never supplies a run-time pointer.
 - **Test:** the corpus ground-truth tests in the rocky8/9/10, al2023 and fedora45 roots.
-- **Commit:** the M5e part 1 commit.
+- **Commit:** 4c74ccc.
 
 ### TC-4 GCC 7 (openSUSE Leap 15.6)
 - **Where:** the tests and the corpus, built with Leap's system compiler, GCC 7.5.
@@ -1785,7 +2034,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   The hijack victims are entered through a few lines of assembly that start with the
   `endbr64` bytes and then run (or jump to) the body, whatever the compiler.
 - **Test:** the leap15.6 root.
-- **Commit:** the M5e part 1 commit.
+- **Commit:** 4c74ccc.
 
 ### TC-5 SUSE's assembler and a bare `call` to a global symbol
 - **Where:** binutils 2.45 on openSUSE Leap 15.6, in the shapes of `tests/unit/test_sweep.py`
@@ -1800,7 +2049,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   `test_targets::test_noreturn_call_does_not_fall_through_to_a_dispatch` and
   `test_rseq::test_untranslatable_sections_are_refused` and `test_ehframe` in the leap15.6
   root.
-- **Commit:** the M5e part 1 commit.
+- **Commit:** 4c74ccc.
 
 ### TC-6 C23 forms in rt.c that GCC 12 and older reject
 - **Where:** rt.c, compiled at rewrite time by each system's gcc with `-std=gnu11`. Found by
@@ -1814,7 +2063,21 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   `-Wc11-c2x-compat` (GCC 13 and later) reports such forms on the development system.
 - **Test:** `test_deploy::test_runtime_source_is_c11` (rt.c with `-Wc11-c2x-compat`: no
   warning); every root with a GCC older than 13.
-- **Commit:** the M5e part 2 commit.
+- **Commit:** 49a6947.
+
+### TC-7 GCC 8 and 9 warn that a struct filled by a called function may be uninitialized
+- **Where:** rt.c's shadow-stack code (M5d), compiled with `-Wall -Werror` by RHEL 8's GCC 8.5
+  and Ubuntu 20.04's GCC 9.4 (Fedora 29–31 too). Found by the M5d matrix: install-loader
+  failed, and so did every whole-process test.
+- **Shape:** `struct region r; if (!region_of(a, &r)) return 0; ... r.lo ...`: `region_of`,
+  inlined, writes `*out` only on the path that returns 1, which these versions do not follow.
+- **Symptom:** "‘r.hi’ may be used uninitialized in this function
+  [-Werror=maybe-uninitialized]".
+- **Fix:** the three such locals are zero-initialized.
+- **Why:** rt.c must build with every supported system's compiler (TC-6); the warning is a
+  false positive, and the zeroing costs nothing measurable.
+- **Test:** `runtime_source()` in every root (GCC 7.5 to 16.2); the matrix.
+- **Commit:** the M5d commit.
 
 ## Open cases and explained residue
 
@@ -1899,7 +2162,7 @@ Open:
 - **`PROT_EXEC` on a module's own original pages** (`mprotect`) is not refused; it would
   make original code executable again. M7, with the other self-protection items.
 - **An original library preloaded into a rewritten program** (`LD_PRELOAD` of a shim
-  built on the spot: 3 coreutils tests) faults in warn mode; on-demand rewriting is M6.
+  built on the spot: 4 coreutils tests, one of them only where df uses getmntent) faults in warn mode; on-demand rewriting is M6.
 - **`call *d(%rsp,%reg,s)`** with an index that makes the operand overlap the return
   address's bytes is not handled (RW-7 covers base-only `%rsp` operands); compilers do
   not emit it.
@@ -1907,5 +2170,5 @@ Open:
   the SHSTK and IBT bits cleared, so glibc runs them without CET.
 - **Tooling:** the pairing tracer follows the main thread only; `libstdcxx_check.py` counts
   the 328 tests that must abort (`dg-shouldfail`, `dg-xfail-run-if`) as "fail in both"
-  instead of expected failures; M5b's performance has not been measured yet
-  (`scripts/retbench/run.py --base REV`).
+  instead of expected failures. (M5b's performance was measured with M5c's: design.md, "M5c
+  performance", column "M5b + NX".)

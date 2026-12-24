@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: BSD-2-Clause
-// M5c: control flow that leaves frames without returning, run under binCFI's shadow stack
+// M5d: control flow that leaves frames without returning, run under binCFI's shadow stack
 // (tests/e2e/test_shadow_stack.py). `shadow_stack SECTION` runs one section in outer() and
 // prints its result; `shadow_stack SECTION attack` then overwrites outer()'s own return
-// address with another valid return site: a violation where the shadow stack still tracks
-// outer()'s frame, "reached the other return site" (exit 3) where only the table checks it.
-// `shadow_stack all` runs every section. `shadow_stack pivot` moves the stack pointer to
-// a buffer holding that return site and returns (`pivotbad`: one byte after it).
+// address with another valid return site: always a violation, whatever ran in the frame
+// before ("reached the other return site", exit 3, natively). `shadow_stack all` runs every
+// section. `shadow_stack pivot` moves the stack pointer to a buffer holding that return site
+// and returns (`pivotbad`: one byte after it).
+#include <atomic>
 #include <csetjmp>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <cerrno>
 #include <cstring>
+#include <execinfo.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <spawn.h>
@@ -245,14 +248,145 @@ static long s_processes() {
     return c;
 }
 
-// deeper than a small ring
+// deep recursion
 static long s_deep() { return rec(20000) & 0xffff; }
 
-// the program takes %gs: the shadow stack turns itself off, and everything goes on
+// longjmp from a coroutine's stack back to the main stack's jmp_buf: another shadow stack
+// region, found by the restore token the switch into the coroutine left (M5d, as CET's
+// longjmp); then the coroutine is given a new context on the same stack
+static jmp_buf xjb;
+static ucontext_t x_main, x_co;
+static void x_body(int n) {
+    rec(n % 9);
+    longjmp(xjb, n + 1);
+}
+static long s_xlongjmp() {
+    long c = 0;
+    for (int i = 0; i < 2000; i++) {
+        int r = setjmp(xjb);
+        if (r == 0) {
+            getcontext(&x_co);
+            x_co.uc_stack.ss_sp = co_stack;
+            x_co.uc_stack.ss_size = sizeof co_stack;
+            x_co.uc_link = &x_main;
+            makecontext(&x_co, (void (*)())x_body, 1, i);
+            swapcontext(&x_main, &x_co);
+            c += 1000000;  // not reached
+        } else {
+            c += r;
+        }
+    }
+    return c;
+}
+
+// a context resumed on another thread: the coroutine starts on this thread, and threads
+// take turns resuming it
+static ucontext_t m_co, m_back[4];
+static char m_stack[256 * 1024];
+static volatile long m_val;
+static std::atomic<int> m_turn;
+static void m_body() {
+    for (int k = 0;; k++) {
+        m_val = m_val + rec(k % 6);
+        swapcontext(&m_co, &m_back[k % 4]);
+    }
+}
+static void *m_thread(void *arg) {
+    long id = (long)arg;
+    for (int round = 0; round < 50; round++) {
+        while (m_turn.load() != round * 4 + id) sched_yield();
+        swapcontext(&m_back[id], &m_co);
+        m_turn.store(round * 4 + id + 1);
+    }
+    return nullptr;
+}
+static long s_migrate() {
+    getcontext(&m_co);
+    m_co.uc_stack.ss_sp = m_stack;
+    m_co.uc_stack.ss_size = sizeof m_stack;
+    m_co.uc_link = nullptr;
+    makecontext(&m_co, m_body, 0);
+    m_val = 0;
+    m_turn.store(0);
+    pthread_t t[4];
+    for (long i = 0; i < 4; i++) pthread_create(&t[i], nullptr, m_thread, (void *)i);
+    for (int i = 0; i < 4; i++) pthread_join(t[i], nullptr);
+    return m_val;
+}
+
+// exceptions, M5d P9's shapes: a catch in a recursive function (the deepest activation that
+// catches takes it, then a shallower one, rethrown), a frame holding a backtrace() buffer
+// between the throw and the catch, cleanups (destructors) that resume the unwinding
+struct Counted {
+    ~Counted() { sink = sink + 1; }
+};
+NOINLINE static void bt_frame(int n) {
+    void *buf[16];
+    int k = backtrace(buf, 16);
+    sink = sink + k;
+    Counted c;
+    throw_down(n);
+}
+NOINLINE static long catcher(int n) {
+    if (n == 0) {
+        Counted c;
+        bt_frame(n % 3);
+        return 0;
+    }
+    if (n % 3 == 0) {
+        try {
+            return catcher(n - 1);
+        } catch (const std::runtime_error &) {
+            if (n % 2) throw;  // to the next catching activation
+            return n;
+        }
+    }
+    Counted c;
+    return catcher(n - 1) + 1;
+}
+static long s_throw2() {
+    long c = 0;
+    for (int i = 0; i < 2000; i++) {
+        try {
+            c += catcher(i % 20);
+        } catch (const std::exception &) {
+            c += 7;
+        }
+    }
+    return c;
+}
+
+// pthread_cancel of threads blocked in a system call, with C++ cleanups (forced unwinding
+// through landing pads, M5d P9)
+static void *cancel_body(void *) {
+    Counted c;
+    for (;;) {
+        rec(3);
+        pause();
+    }
+    return nullptr;
+}
+static long s_cancel() {
+    long c = 0;
+    for (int i = 0; i < 50; i++) {
+        pthread_t t;
+        pthread_create(&t, nullptr, cancel_body, nullptr);
+        usleep(200);
+        pthread_cancel(t);
+        void *r;
+        pthread_join(t, &r);
+        c += r == PTHREAD_CANCELED;
+    }
+    return c;
+}
+
+// the program asks for %gs: refused under binCFI (M5d D7: %gs holds the shadow stack), and
+// everything goes on
 static long s_setgs() {
     static long gsarea[512];
     long r = syscall(SYS_arch_prctl, 0x1001 /* ARCH_SET_GS */, gsarea);
-    return r + s_throw() + thread_round() + s_longjmp();
+    printf("arch_prctl(ARCH_SET_GS): %s\n", r == 0 ? "ok" : strerror(errno));
+    return s_throw() + thread_round() + s_longjmp();
 }
 
 static const struct {
@@ -261,7 +395,8 @@ static const struct {
 } sections[] = {
     {"longjmp", s_longjmp},   {"siglongjmp", s_siglongjmp}, {"throw", s_throw},     {"time", s_time},
     {"setcontext", s_setcontext}, {"swapcontext", s_swapcontext}, {"signals", s_signals}, {"threads", s_threads},
-    {"processes", s_processes}, {"deep", s_deep},             {"setgs", s_setgs},
+    {"processes", s_processes}, {"deep", s_deep},             {"xlongjmp", s_xlongjmp}, {"migrate", s_migrate},
+    {"throw2", s_throw2},     {"cancel", s_cancel},         {"setgs", s_setgs},
 };
 
 static void *other;  // a return address: a valid return target
@@ -282,7 +417,8 @@ NOINLINE static void landing() {
     other = x;
 }
 
-// A stack pivot: the return address is read from memory the shadow stack has no entry for.
+// A stack pivot: the return address is read from memory the shadow stack has no entry for:
+// the shadow stack's top is pivot()'s own entry, and the return is a violation.
 NOINLINE static void pivot(void **to) {
     __asm__ volatile("mov %0, %%rsp\n\tret" ::"r"(to) : "memory");
     __builtin_unreachable();

@@ -6,7 +6,7 @@ For how binCFI works inside, see [design.md](design.md).
 
 ## What binCFI does
 
-binCFI writes a **rewritten copy** of an x86-64 ELF program or library. In the copy, every `ret`, indirect `call` and indirect `jmp` is checked against the targets the binary analysis found. A hijacked transfer, for example a corrupted function pointer or return address, stops the process instead of running the attacker's choice of code. Returns are checked more strictly still: under the binCFI loader each thread keeps a **shadow stack** of the return addresses its calls pushed, and a return must go back exactly where its call came from.
+binCFI writes a **rewritten copy** of an x86-64 ELF program or library. In the copy, every `ret`, indirect `call` and indirect `jmp` is checked against the targets the binary analysis found. A hijacked transfer, for example a corrupted function pointer or return address, stops the process instead of running the attacker's choice of code. Returns are checked more strictly still: under the binCFI loader each thread keeps a **shadow stack** of the return addresses its calls pushed, and a return to a frame it tracks must go back exactly where its call came from (section 9 lists where it falls back to the target check).
 
 Three things make it work:
 
@@ -90,9 +90,10 @@ bincfi rewrite /usr/bin/sort -o sort.cfi --prewarm
 ```
 /usr/bin/sort -> sort.cfi
   15931 instructions: call 930, copy 11740, icall 22, ijmp 2, jcc 1610, jmp 760, jtab 10, plt 122, ret 116, riprel 619
-  new segment 0x1b000, translated code + tables 123136 bytes
+  new segment 0x1b000, translated code + tables 128960 bytes
   original code: 66810 bytes, unchanged and not executable; 1093 targets
-  time analyze 0.29s, emit 0.04s, assemble 0.02s, write 0.00s
+  unwind tables: 118 translated FDEs, 12336 bytes
+  time analyze 0.39s, emit 0.11s, assemble 0.04s, write 0.03s
   interpreter: /lib64/ld-bincfi64.so.2
   store: 6 modules (6 rewritten), /home/you/.cache/bincfi/store
 ```
@@ -105,7 +106,7 @@ Then run the copy like any program:
 printf 'b\na\nc\n' | ./sort.cfi          # a, b, c
 ```
 
-Each library is rewritten once and then reused by every program. The first `--prewarm` above took about 20 s, mostly for libc and libcrypto. Later programs that use the same libraries only rewrite what is new.
+Each library is rewritten once and then reused by every program. The first `--prewarm` above took about 40 s, mostly for libc and libcrypto. Later programs that use the same libraries only rewrite what is new.
 
 Without `--prewarm`, `rewrite` tells you which libraries the store lacks:
 
@@ -264,11 +265,13 @@ Aborted (core dumped)                     (exit status 134, SIGABRT)
 
 The message gives the kind of transfer, where it happened and where it tried to go. The kind is one of:
 
-- `ret`: the return address is not a valid return target;
-- `ret (return address changed; shadow stack)`: the return address is a valid return target, but not the one its call pushed;
+- `ret (return address changed; shadow stack)`: the return address is not the one its call pushed (binCFI keeps every return address on a shadow stack, as Intel CET does: no other value passes, a valid return target included);
+- `ret (a jump: push; ret)`: a `ret` used as a jump, to an address the same function pushed, to something that is not a valid target;
+- `signal restorer`, `rt_sigreturn`: a signal frame that the kernel did not build, or a handler changed into an address binCFI did not save (see Limitations);
 - `icall` (an indirect call);
 - `plt`;
-- a jump: `tail call`, `jump table` or `ijmp` (one the analysis could not label).
+- a jump: `tail call`, `jump table` or `ijmp` (one the analysis could not label);
+- `signal handler`: `sigaction` was given a handler that is not a valid indirect-call target.
 
 Both addresses are run-time addresses. Subtract the module's load address (from `/proc/PID/maps`, or from a core dump) to get the site's address in the file. That offset matches what `bincfi sites` lists; here it is `0x1096`. The process stops with SIGABRT, so a core dump, if enabled, shows the state at the moment of the attack.
 
@@ -304,8 +307,8 @@ An override applies to the store copy of the original you name. The store copy i
 - **Lookup:** copies are found by the original's **build-id**, a hash the linker records in each file. `bincfi store path FILE` shows a file's copy.
 - **Library upgrades:** an upgraded library has a new build-id, so its old copy is never used for it. The new version is simply missing from the store: `deny` stops the program with a message, `warn` loads the original with a warning and the program crashes at its first transfer through it. Run `bincfi prewarm` again for your programs after an upgrade.
 - **Pinned copies:** a copy written with `rewrite -o` keeps the program's code from when it was made. Rewrite it again after the program is upgraded.
-- **Permissions:** the loader ignores store files that aren't regular files owned by you (or root), or that are writable by others.
-- **New binCFI versions** sometimes change the format of rewritten files. The loader then ignores the old copies, and modules show up as not instrumented. After updating binCFI, run `sudo bincfi install-loader --if-stale` (it reinstalls the loader when the format changed) and `bincfi prewarm` your programs again.
+- **Permissions:** the loader ignores store files that aren't regular files owned by you (or root), or that are writable by their group or by others.
+- **New binCFI versions** sometimes change the format of rewritten files. The loader then ignores the old copies, and modules show up as not instrumented. After updating binCFI, run `sudo bincfi install-loader` and `bincfi prewarm` your programs again. Leave out `--if-stale` here: it compares only the system `ld.so` the loader was made from and the format number, so it keeps a loader whose runtime changed within the same format.
 
 ## 9. Limitations (current version)
 
@@ -319,10 +322,17 @@ The system calls binCFI intercepts, and those it leaves alone, are listed in [sy
 - **Under `bincfi run`,** the auxiliary-vector entry `AT_EXECFN` names the loader. `/proc/self/exe` names the program.
 - **setuid/setgid programs:** `rewrite` never copies the set-id bits; an administrator grants them if wanted. A set-id copy runs with the loader ignoring your environment and store, so its libraries load unprotected, and it crashes at the first transfer into one of them.
 - **Very large libraries** such as libLLVM are currently too slow and memory-hungry to rewrite.
-- **The shadow stack** checks returns exactly where it can and falls back to the target check elsewhere: after a context switch (`swapcontext`, `setcontext`, coroutine libraries) for the frames below it, in signal handlers on an alternate stack for the frames below them, and in threads with stacks larger than `RLIMIT_STACK` for their deepest frames. It is turned off (with a warning unless `quiet`) when the program sets the `%gs` register (`arch_prctl(ARCH_SET_GS)`) or loads a library that writes it; `bincfi rewrite` says when a module does. Tools that rewrite return addresses at run time are reported as violations: **uretprobes** (`perf probe -x … %return`, bpftrace `uretprobe:`) on a protected process, and gcc's split stacks (`-fsplit-stack`, `__morestack`).
+- **The shadow stack** works like Intel CET's: every return must go back where its call came from, with no fallback. It follows `setjmp`/`longjmp`, `getcontext`/`setcontext`/`swapcontext`/`makecontext` (coroutines, also resumed on another thread), `vfork`, signals and C++ exceptions and thread cancellation, as glibc and libgcc do under CET. What it cannot follow is admitted and stops at a violation if it runs, as under CET:
+  - **stack switches outside glibc and libgcc** (a coroutine library with its own switch, nongnu libunwind's `unw_resume`, Go's runtime): `bincfi rewrite` warns, "N stack switches binCFI does not follow";
+  - **a signal handler that changes the interrupted address into another address in binCFI's code**, for example one that skips a faulting instruction (`RIP += 2`): refused, so that a forged signal frame cannot enter binCFI's code anywhere (SROP). A handler may resume at a function or a label of the program;
+  - a `vfork` child that calls `vfork` again; a thread whose stack is larger than `RLIMIT_STACK` and that nests more than `RLIMIT_STACK`/8 calls (its shadow stack overflows first: SIGSEGV).
+
+  Each thread reserves address space for its shadow stack: twice its `RLIMIT_STACK`, at most 8 GiB (the shadow stack, up to 4 GiB as CET's, and its twin; `MAP_NORESERVE`, so no memory is committed). Under `ulimit -s unlimited` combined with an address-space limit (`ulimit -v`, systemd `LimitAS=`) below 8 GiB per thread, the process stops at start-up or at a thread's creation: "cannot map a shadow stack for a thread". Under `vm.overcommit_memory=2` the kernel ignores `MAP_NORESERVE`, so the reservation also counts against the commit limit.
+
+  The `%gs` register holds the shadow stack: `arch_prctl(ARCH_SET_GS)` fails with `EPERM` (with a warning unless `quiet`), and `bincfi rewrite` refuses a module that writes `%gs`. Tools that rewrite return addresses at run time are reported as violations: **uretprobes** (`perf probe -x … %return`, bpftrace `uretprobe:`) on a protected process, and gcc's split stacks (`-fsplit-stack`, `__morestack`). The shadow stack is ordinary memory at a random address: it is not write-protected as CET's is (M7).
 - **Signal handlers** see the interrupted address as the processor saved it: an address in binCFI's code for the program (its translated copy of the instruction, or binCFI's own code). Every rewritten file carries unwind tables for that code, so C++ exceptions thrown from handlers, `backtrace()` in handlers (profilers), and thread cancellation work as without binCFI. Return addresses above the interrupted frame are the program's own. `dladdr` of the interrupted address, and `si_addr` of a fault, name no function of the program: crash reporters show a binCFI address for the faulting frame.
 - **Kernel interfaces** binCFI handles in its own way ([syscalls.md](syscalls.md) §0): rseq critical sections work (librseq's layout; `bincfi rewrite` refuses a module whose sections it cannot translate completely, such as descriptors built at run time), and only the standard rseq signature can be registered; syscall user dispatch (`PR_SET_SYSCALL_USER_DISPATCH`) is refused; `personality(READ_IMPLIES_EXEC)` is ignored, and a program marked as needing an executable stack gets a non-executable one (code on the stack never runs under binCFI); seccomp filters that check the caller's address refuse binCFI's calls.
-- **Not supported:** 32-bit programs; modules built with kernel-style `-fsanitize=kcfi` (refused); the Intel CET shadow stack: rewritten copies are marked as not supporting it, so on a machine that enables it the protected process runs without it.
+- **Not supported:** 32-bit programs; modules built with kernel-style `-fsanitize=kcfi` (refused); the Intel CET shadow stack in hardware: rewritten copies are marked as not supporting it, so on a machine that enables it the protected process runs with binCFI's software shadow stack instead.
 - **Debugging:** gdb works on rewritten programs, but breakpoints on original addresses aren't redirected to the translated code yet.
 
 ## 10. Uninstall

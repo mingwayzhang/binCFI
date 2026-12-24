@@ -6,7 +6,7 @@ This page records which Linux systems binCFI supports and how that is tested. It
 
 binCFI supports **x86-64 Linux with glibc 2.28 (August 2018) or later**, up to the current release, 2.44.
 
-- **Why 2.28:** it is the first glibc with CET support: `ucontext_t.__ssp` and glibc's shadow-stack logic for `setjmp`/`longjmp`, contexts and `vfork`. binCFI's planned shadow stack (M5d) models itself on that logic. Programs built against older headers have a `ucontext_t` without `__ssp`, so their contexts cannot be followed that way.
+- **Why 2.28:** it is the first glibc with CET support: `ucontext_t.__ssp` and glibc's shadow-stack logic for `setjmp`/`longjmp`, contexts and `vfork`. binCFI's shadow stack (M5d) models itself on that logic. binCFI keeps its own context fields where every glibc's `ucontext_t` has room (cases.md SS-10), so programs built against older headers (manylinux2014 wheels, glibc 2.17) are followed too.
 - **Coverage:** every mainstream release still in standard support ships 2.28 or later.
 
 | glibc | Releases |
@@ -86,19 +86,67 @@ python3 -I scripts/roots.py pytest NAME [--corpus-from manylinux2014] [PYTEST AR
 - `scripts/fde_truth.py` on libc and libstdc++;
 - `scripts/anchor_report.py` (the patterns below).
 
-**CI:** the `roots` job of `.github/workflows/extended.yml` runs the default suite in roots on a GitHub runner. It runs tier 1 weekly, and tier 2 on demand.
+**CI:** the `roots` job of `.github/workflows/extended.yml` runs the default suite and the manylinux2014 corpus in roots on a GitHub runner. It runs tier 1 weekly, and tier 2 on demand.
 
 ## Results
 
-**Every suite passes on every root, tier 1 and tier 2.** The remaining differences from the original program are the ones the host has too:
+**With M5d's shadow stack (2026-12-24): every suite passes on every root, tier 1 and tier 2.** Each root ran `scripts/anchor_report.py`, `bincfi install-loader`, the default suite with `--apps --pairing`, the corpus built against glibc 2.17 (manylinux2014) and 2.28 (rocky8), coreutils `make check` and libstdc++'s test suite in both launches. Every return was checked against the shadow stack, with no table fallback.
+
+| Root | glibc | Missing anchors | pytest passed | Old-built 2.17 / 2.28 | coreutils known / unexpected | libstdc++ pass | libstdc++ known differences |
+|---|---|---|---|---|---|---|---|
+| rocky8 | 2.28 | 0 | 1036 | 325 / – | 5 / 0 | 4015 | |
+| ubuntu20.04 | 2.31 | 0 | 1148 | 325 / 649 | 5 / 0 | 4512 | self-move, 84110 |
+| debian11 | 2.31 | 0 | 1148 | 325 / 649 | 5 / 0 | 4756 | |
+| rocky9 | 2.34 | 0 | 1037 | 325 / 649 | 6 / 0 | 4909 | |
+| al2023 | 2.34 | 0 | 1035 | 325 / 649 | 6 / 0 | 4953 | |
+| ubuntu22.04 | 2.35 | 0 | 1150 | 325 / 649 | 5 / 0 | 4975 | |
+| debian12 | 2.36 | 0 | 1150 | 325 / 649 | 5 / 0 | 5029 | |
+| leap15.6 | 2.38 | 0 | 1031 | 325 / 649 | 5 / 0 | 3996 | self-move |
+| rocky10 | 2.39 | 0 | 1038 | 325 / 649 | 6 / 0 | 5125 | |
+| ubuntu24.04 | 2.39 | 0 | 1187 | 325 / 649 | 5 / 0 | 5187 | |
+| debian13 | 2.41 | 0 | 1184 | 325 / 649 | 5 / 0 | 5172 | |
+| ubuntu26.04 | 2.43 | 0 | 1039 | 325 / 649 | 5 / 0 | 5159 | |
+| fedora45 | 2.44 | 0 | 1038 | 325 / 649 | 6 / 0 | 5137 | |
+| fedora29 | 2.28 | 0 | 1034 | 325 / 649 | 5 / 0 | 3999 | self-move |
+| fedora30 | 2.29 | 0 | 1035 | 325 / 649 | 5 / 0 | 4484 | self-move, 84110 |
+| fedora31 | 2.30 | 0 | 1035 | 325 / 649 | 5 / 0 | 4484 | 84110 |
+| fedora32 | 2.31 | 0 | 1036 | 325 / 649 | 5 / 0 | 4747 | 84110 |
+| fedora33 | 2.32 | 0 | 1035 | 325 / 649 | 5 / 0 | 4749 | 84110, poll |
+| fedora34 | 2.33 | 0 | 1035 | 325 / 649 | 5 / 0 | 4879 | |
+| fedora35 | 2.34 | 0 | 1035 | 325 / 649 | 5 / 0 | 4879 | |
+| fedora36 | 2.35 | 0 | 1035 | 325 / 649 | 5 / 0 | 4997 | |
+| fedora37 | 2.36 | 0 | 1037 | 325 / 649 | 5 / 0 | 5017 | |
+| fedora38 | 2.37 | 0 | 1038 | 325 / 649 | 5 / 0 | 5131 | |
+| fedora39 | 2.38 | 0 | 1039 | 325 / 649 | 5 / 0 | 5145 | |
+| fedora40 | 2.39 | 0 | 1039 | 325 / 649 | 5 / 0 | 5129 | |
+| fedora41 | 2.40 | 0 | 1038 | 325 / 649 | 6 / 0 | 5128 | |
+| fedora42 | 2.41 | 0 | 1039 | 325 / 649 | 6 / 0 | 5121 | |
+| fedora43 | 2.42 | 0 | 1038 | 325 / 649 | 6 / 0 | 5117 | |
+| fedora44 | 2.43 | 0 | 1038 | 325 / 649 | 6 / 0 | 5137 | |
+
+- **Old-built:** rocky8's own build is the 2.28 corpus, so it runs only the 2.17 one.
+- **coreutils "known":** tests that also differ on the host: 3 or 4 that build an `LD_PRELOAD` shim (M6; `df/no-mtab-status` runs only where the root has what it needs), and 2 that set gdb breakpoints in `tail` (M7).
+- **libstdc++ known differences** (`scripts/libstdcxx_check.py` `KNOWN_ANY`, each varying natively too):
+  - "self-move": a use after free in older libstdc++'s self-move assignment (`unordered_set`; on Leap also `list`, which crashed natively 1 run in 40);
+  - "84110": an uninitialized read in GCC < 12's regex scanner;
+  - "poll": a timing ratio.
+
+  Tests whose output varies, flaky tests and tests that behave as under the system's `ld.so T` (AL2023's and Leap's newer libstdc++ with older headers) are not differences.
+- **Found on the way:** earlier runs of the matrix found two bugs, fixed with tests:
+  - SS-11, in M5d: a signal to a thread before it had its own shadow stack (glibc 2.28 to 2.31's `pthread_create`);
+  - JT-17, an older jump-table bug: the result depended on the hash seed.
+
+  A review then found SS-12, in M5d. cases.md has all three.
+
+**Before M5d (M5e, 2026-12-23): every suite passed on every root, tier 1 and tier 2.** The remaining differences from the original program were the ones the host has too:
 
 - coreutils tests that use `LD_PRELOAD` shims (M6);
 - gdb breakpoints in rewritten code (M7).
 - libstdc++ tests whose outcome varies natively too: undefined behaviour that depends on the heap's or the stack's layout in older libstdc++, and timing bounds. `scripts/libstdcxx_check.py` lists them with their reasons (`KNOWN_ANY`).
 
-The test counts per root differ with what each distribution ships: 1,030 to 1,185 pytest tests pass (the rest skip), and 4,400 to 5,500 libstdc++ tests run (the rest do not compile with older g++). PROGRESS.md has the run logs' summaries.
+The test counts per root differ with what each distribution ships: 1,030 to 1,190 pytest tests pass (the rest skip), and 4,400 to 5,500 libstdc++ tests run (the rest do not compile with older g++). PROGRESS.md has the run logs' summaries.
 
-**Static sweep, all 29 roots:**
+**Static sweep, all 29 roots** (M5e; M5d's one analysis change, JT-17, leaves libc, ld.so, libstdc++, python3.12, perl and seven other large modules unchanged):
 
 - no analysis failure;
 - 0 boundary differences and 0 missed return addresses against the unwind tables in libc and libstdc++;
@@ -140,19 +188,35 @@ Every difference below is handled: the fixes are in cases.md, with a test each.
 
 **Explained residue, not differences in behaviour**
 
-- **libgcc built without CET** (Debian 11's libgcc 10) installs a C++ landing pad with `mov %rcx,%rsp; ret`. The shadow stack then falls back to the RET table for the frames above the landing frame. M5d's P9 pops exactly the unwound frames for both forms.
 - **A function placed after a call to a noreturn function** is in the RET table: glibc 2.41 and 2.44, built without CET padding, put `_exit` right after `_Fork`'s `call __stack_chk_fail`.
 
 ## The glibc and libgcc patterns M5d relies on
 
-M5d (planned) follows `setjmp`/`longjmp`, contexts, `vfork`, signals and C++ unwinding on its software shadow stack.
+M5d follows `setjmp`/`longjmp`, contexts, `vfork`, signals and C++ unwinding on its software shadow stack (design.md, M5d; `analysis/anchors.py` finds the anchors, `scripts/anchor_report.py` reports them).
 
 **How it anchors:**
 
 - on exported entry points, public structure layouts and system-call numbers;
 - on instruction shapes only where no symbol exists, keyed on source-level constants.
 
-**When an anchor fails:** a build where an anchor does not verify gets that feature "not followed". It is admitted with a rewrite warning and fails closed. Patterns P1 to P12 and their rationale are in the M5d plan.
+**When an anchor fails:** a build where an anchor does not verify gets that feature "not followed". It is admitted with a rewrite warning and fails closed.
+
+**The patterns** (design.md, M5d):
+
+| # | What binCFI follows | Anchored on |
+|---|---|---|
+| P1 | `setjmp` saves the shadow-stack pointer | every exit of a function with P8's setjmp signature |
+| P2 | `longjmp` unwinds or switches the shadow stack | the exported `longjmp` family records it; the final jump of the internal `__longjmp` (P8) commits it |
+| P3 | the fields binCFI keeps beside CET's | in a `ucontext_t`, the last 48 bytes of `__fpregs_mem` (+0x378), in every glibc's layout, not CET's `__ssp` (+0x3a8, only with glibc 2.28 or later headers; cases.md SS-10). In a `jmp_buf`, +0x60, not CET's +0x58, which ld.so's and static libc's longjmp act on unguarded (cases.md SS-4) |
+| P4 | `getcontext` saves | its exported entry |
+| P5 | `setcontext`, `swapcontext` switch | their entries record; the context return (`push; ret`) commits |
+| P6 | `makecontext` builds a new shadow stack | its entry and exits, ABI fields only |
+| P7 | `vfork` | system call 58 |
+| P8 | glibc's pointer-mangling signature | `rol`/`ror $0x11` with the pointer guard |
+| P9 | libgcc drops the frames an exception unwinds | the `eh_return` exit (`mov REG,%rsp`, then `pop %rcx; jmp *%rcx` or `ret`) and the call-site tables |
+| P10 | libgcc's phase-2 return-address check | not reproduced: strict returns enforce the same |
+| P11 | signals | the kernel's signal frame |
+| P12 | pthread cancellation's C cleanup buffers | they reach P2's hooks (`__longjmp_cancel`, or `longjmp`'s alias before 2.34); the saved value is validated (cases.md SS-5) |
 
 **What `scripts/anchor_report.py` found, static, per root:**
 
@@ -171,9 +235,11 @@ M5d (planned) follows `setjmp`/`longjmp`, contexts, `vfork`, signals and C++ unw
 - The guard is `%fs:0x30` up to 2.43.
 - libgcc exits by `pop %rcx; jmp *%rcx` everywhere (Fedora's libgcc has CET from GCC 8).
 
-**Consequences for M5d:**
+**What M5d does with them:**
 
-- **P8:** the guard operand may be `%fs:0x30`, a RIP-relative global (ld.so) or a GOT-loaded pointer.
-- **P9:** both exit forms must be handled.
-- **P12:** before 2.34, cancellation reaches the exported `longjmp`'s address through the GLIBC_PRIVATE alias. M5d must tell the two apart.
+- **P8:** the guard operand may be `%fs:0x30`, a RIP-relative global (ld.so) or a GOT-loaded pointer; the signature is keyed on `rol`/`ror $0x11` and the jmp_buf offsets only.
+- **P9:** both exit forms are handled: after `mov REG,%rsp` binCFI pops the unwound frames; the `ret` form is then checked as a jump.
+- **P12:** cancellation's longjmps are treated as any other; the saved value is validated, so no name is needed.
 - **P5:** in builds without CET, `setcontext`'s final `ret` lies past its first FDE, so the anchor uses the symbol's size too.
+- **P7:** glibc 2.28 to 2.33's `vfork` ends in `push %rdi; ret` after popping its return address into %rdi at entry: an ordinary return (cases.md SS-9).
+- **libpthread before 2.34:** its `longjmp` and `_Unwind_Resume` forward to libc's and libgcc's, which carry the anchors (cases.md SS-8).

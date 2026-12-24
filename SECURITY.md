@@ -24,6 +24,6 @@ Reports are handled on a best-effort basis.
 ## Known limits (no report needed)
 
 - **The self-protection gaps** listed in [docs/syscalls.md](docs/syscalls.md) §9, together with its residual risks. Fixes are planned for milestone M7.
-- **Attacks that stay within the policy.** BinCFI is coarse-grained by design, as described in the paper: any target in the CALL or RET table is allowed.
+- **Attacks that stay within the policy.** BinCFI is coarse-grained by design, as described in the paper: an indirect call or jump may reach any target in its table, and a return any target in the RET table where the shadow stack does not track the frame (docs/usage.md §9).
 - **Children binCFI cannot protect**, and the other deliberate limits in [docs/syscalls.md](docs/syscalls.md) §8.
 - **Unprotected modules and generated code in `warn` mode.** `warn` lets them run by design; the guarantees hold in `deny` mode.

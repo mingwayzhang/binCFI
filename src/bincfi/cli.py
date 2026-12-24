@@ -368,8 +368,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--debug-options",
         action="store_true",
-        help="internal: the runtime in the copy (ld.so, a static program) honours BINCFI_DEBUG_RET=table|shadow"
-        " and BINCFI_DEBUG_RING=<entries> (tests, measurements)",
+        help="internal: the runtime in the copy (ld.so, a static program) honours BINCFI_DEBUG_SS=1:"
+        " it reports shadow stack switches it does not follow (tests)",
     )
     p.add_argument("-q", "--quiet", action="store_true", help="print nothing on success")
     p.set_defaults(func=cmd_rewrite)
