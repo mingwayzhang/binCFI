@@ -313,6 +313,20 @@ class EhInfo:
             return FrameState(None, None, ra_offset)
         return FrameState(cfa.reg, cfa.offset, ra_offset)
 
+    def saved_registers(self, addr: int) -> set[int]:
+        """The DWARF registers the FDE covering `addr` saves in a stack slot anywhere in its
+        range (empty if no FDE covers it or it cannot be decoded)."""
+        frames = self.frame_entries_containing(addr)
+        if not frames:
+            return set()
+        fde = self._fde_at[max(frames, key=lambda f: f.start).start]
+        fde.instructions = [i for i in fde.instructions if i.opcode != DW_CFA_GNU_ARGS_SIZE]
+        try:
+            decoded = fde.get_decoded()
+        except (DWARFError, ValueError, KeyError):
+            return set()
+        return {k for row in decoded.table for k, v in row.items() if isinstance(k, int) and getattr(v, "type", None) == "OFFSET"}
+
     @cached_property
     def _sorted_frames(self) -> tuple[list[int], list[FrameEntry]]:
         frames = [f for f in self.frame_entries if f.end > f.start]

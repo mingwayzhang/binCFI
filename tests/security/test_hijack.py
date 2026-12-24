@@ -221,12 +221,16 @@ def ret_victim() -> str:
     return next(n for n in ("_exit", "exit", "quick_exit") if n in names and not a.targets.classes.get(names[n], 0) & ret)
 
 
+# Every changed return address is a violation on the shadow stack (M5d: no table fallback).
+RET = "ret (return address changed; shadow stack)"
+
+
 @pytest.mark.parametrize("variant", VARIANTS)
 @pytest.mark.parametrize(
     "scenario,branch,original_says",
     [
         ("fp", "icall", b"body ran\n"),
-        ("ret", "ret", b"landed\n"),
+        ("ret", RET, b"landed\n"),
         ("icall-ra", "icall", b"second pass\n"),
         ("tail-ra", "tail call", b"second pass\n"),
     ],
@@ -244,13 +248,14 @@ def test_hijack_is_stopped(programs, cfi_runtime, variant, scenario, branch, ori
 @pytest.mark.parametrize("variant", VARIANTS)
 def test_return_into_another_module_is_stopped(programs, cfi_runtime, variant, ret_victim):
     """With ld.so and libc rewritten, a return into libc's _exit (an exported function, not a
-    return target) is checked against libc's RET table by the loader's dispatcher."""
+    return target) is a violation: the shadow stack's entry says otherwise (M5d; before it, the
+    loader's dispatcher checked libc's RET table)."""
     exe, copy = programs[variant]
     before = run(exe, "ret-libc", ret_victim)
     assert (before.returncode, before.stdout) == (0, b""), before
     after = cfi_runtime.run([copy, "ret-libc", ret_victim])
     assert after.returncode == -signal.SIGABRT, after
-    assert b"binCFI: CFI violation: ret at 0x" in after.stderr, after.stderr
+    assert f"binCFI: CFI violation: {RET} at 0x".encode() in after.stderr, after.stderr
 
 
 @pytest.mark.parametrize("variant", VARIANTS)
@@ -261,9 +266,9 @@ def test_whole_process_hijacks_are_stopped(programs, cfi_runtime, variant, ret_v
     cfi_runtime.put(exe)
     for scenario, branch in [
         ("fp", "icall"),
-        ("ret", "ret"),
+        ("ret", RET),
         ("icall-ra", "icall"),
-        ("ret-libc", "ret"),
+        ("ret-libc", RET),
         ("tail-ra", "tail call"),
     ]:
         after = cfi_runtime.run([exe, scenario, *([ret_victim] if scenario == "ret-libc" else [])])

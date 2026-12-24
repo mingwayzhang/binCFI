@@ -99,6 +99,10 @@ KNOWN_ANY = {
     # aborts depends on the stack layout, which the environment's size and the executed
     # file's path (a store copy's) change.
     "23_containers/unordered_set/cons/self_move.cc": "use after free in an older self-move",
+    # The same in GCC 7's std::list (Leap): malloc usually notices the freed nodes ("unaligned
+    # tcache chunk detected", SIGABRT), not always (SIGSEGV): natively 1 run in 40, through
+    # the loader 3 in 40.
+    "23_containers/list/cons/self_move.cc": "use after free in an older self-move",
     # GCC < 12's mask_array has no size check (the test expects that assertion): `m += v1`
     # scans the mask of a destroyed temporary, past its end, for nonzero bytes and adds at
     # the same offsets into v0. Whether that corrupts the heap depends on the heap's address:

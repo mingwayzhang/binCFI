@@ -19,9 +19,10 @@
 #
 #   ret      call __bincfi_ret; nopl; ret [$n]                     F = rsp+16
 #            8(%rsp) := the return address's translation, which the original `ret` pops
-#            (__bincfi_ret_sw in functions that switch stacks: see the shadow stack below)
-#   call     call .Lk_S; .Lr_S: ...   with the stub .Lk_S (rewrite/emit.py): in mode 1 it
-#            pushes on the shadow stack (call __bincfi_ss_push), then
+#            (from the shadow stack below; __bincfi_ret_ctx and __bincfi_ret_jump for the
+#            returns that are context switches or jumps)
+#   call     call .Lk_S; .Lr_S: ...   with the stub .Lk_S (rewrite/emit.py): it pushes on
+#            the shadow stack (call __bincfi_ss_push), then
 #            subq $(R'-R),(%rsp) sets the original return address R and the stub goes to
 #            the callee (jmp f', or the icall check below)
 #   plt      pushq OP; call __bincfi_plt; nopl;                    F = rsp+16
@@ -72,32 +73,33 @@
 # so the routine's scratch slots survive. A null link pointer means the module was not
 # loaded by the binCFI loader: the target is let through.
 #
-# The shadow stack (M5c; docs/design.md). The link page's byte __bincfi_link_mode is the
-# process-wide return mode, written by the loader: 1, the shadow stack; 0, the table check
-# alone (no binCFI loader, a %gs conflict, or the debug loader's BINCFI_DEBUG_RET=table).
-# In mode 1 every thread has a ring at its %gs base: a header page (BINCFI_SS_* offsets)
-# and then 16-byte entries {u64 R', u32 R'-R, u32 slot}, where slot is the low 32 bits of
-# the address of the return-address slot. The header's `top` is the byte offset of the top
-# entry from the first one, masked by `mask` (the ring wraps; the oldest entries are lost).
-# A popped or discarded entry gets slot 0, which marks "nothing below is known": a ring
-# whose entries all went never loops. A call stub pushes (after discarding entries at or
-# below the new slot: frames that are gone); a return whose slot is the top entry's and
-# whose R matches pops and goes to R' without a table lookup; an R that differs is a
-# violation; a frame the ring does not track (a signal handler's return to the restorer)
-# gets the table check. Returns in functions that switch stacks (setcontext, swapcontext,
-# code without unwind information: analysis/targets.py switch_returns) call
-# __bincfi_ret_sw, which is lenient: an R that differs is dropped and table-checked, and a
-# return that matches no entry hides the whole ring under an empty entry (its entries may
-# belong to another stack). __bincfi_ij also drops the entries below its F (longjmp,
-# exception landing pads). Clone-family `syscall`s are inline (BINCFI_CLONE): a thread gets
-# its own ring, a vfork child an empty entry over its parent's. Comparisons of slots are
-# signed 32-bit differences: a thread's stack is far smaller than 2 GiB.
-	.set	BINCFI_SS_TOP, 0
-	.set	BINCFI_SS_MASK, 8
-	.set	BINCFI_SS_SAVED, 16		# top saved by the parent around a clone (vfork)
-	.set	BINCFI_SS_ENT, 4096		# entries: R' at +0, R'-R at +8, slot at +12
-	.set	BINCFI_SS_DELTA, BINCFI_SS_ENT+8
-	.set	BINCFI_SS_SLOT, BINCFI_SS_ENT+12
+# The shadow stack (M5d; docs/design.md): a software shadow stack that works like CET's.
+# Every thread has a header page at its %gs base (BINCFI_SS_* offsets; rt.c) and a shadow
+# stack region: 8-byte entries R, the original return addresses, growing down from the
+# region's end (HI) towards LO, the top one at SSP, with the region's twin at SSP + TWIN
+# holding R', the translation the return goes to. The region's last slot (HI - 8) holds 0,
+# which no return address matches. A call stub pushes (__bincfi_ss_push: SSP -= 8, then R and
+# R'); a return whose R is the top entry's pops it and goes to R'; any other return is a
+# violation: there is no table fallback. Entries pair by order, as in CET, not by stack slot.
+# Words with bit 63 set are never return addresses: a signal frame's token (rt.c), a saved
+# pending switch. A restore token ((its address + 8) | 1, as CET's) marks where a stack was
+# left: a switch back to it (setcontext, swapcontext, longjmp) must find one (rt.c).
+#
+# binCFI follows what moves frames without returning through them with its own versions of
+# glibc's, libgcc's and the kernel's CET logic, at the anchors analysis/anchors.py finds:
+# setjmp saves SSP in jmp_buf+0x60 at its exits; glibc's internal longjmp records the
+# jmp_buf at its entry (the pending switch) and its final jump commits it; contexts and
+# libgcc's eh_return go to rt.c (__bincfi_ss_* hooks below, through the link page); the
+# kernel's signal frames are rt.c's (the signal trampoline). Clone-family `syscall`s are
+# inline (BINCFI_CLONE): a thread gets its own shadow stack, a vfork child a copy of the top
+# entry, which its return from vfork pops.
+	.set	BINCFI_SS_SSP, 0		# the top entry
+	.set	BINCFI_SS_TWIN, 8		# from an entry to its R'
+	.set	BINCFI_SS_PEND, 16		# the pending switch: jmp_buf | 1, a ucontext | 2 or 3
+	.set	BINCFI_SS_SAVED, 24		# SSP saved by the parent around a clone (vfork)
+	.set	BINCFI_SS_LO, 32		# the current region: its lowest slot
+	.set	BINCFI_SS_HI, 40		# and its end
+	.set	BINCFI_SS_MASK, 72		# the signal mask, while a thread is created
 
 	.balign 16
 
@@ -199,115 +201,195 @@
 	.cfi_endproc
 .endm
 
-	BINCFI_BOUNDARY __bincfi_ret_table, .Lbincfi_kind_ret, __bincfi_mtt_ret, __bincfi_ret_shift, __bincfi_ret_mask, __bincfi_link_ret
-
-# Returns: `call __bincfi_ret; nopl; ret` (8(%rsp) = R at slot p = %rsp+8). Mode 1 checks
-# the ring first. `lenient` is for returns in functions that switch stacks (setcontext,
-# swapcontext, coroutine switches) and in code without unwind information
-# (analysis.targets.switch_returns): there a top entry at p with another R belongs to a frame
-# the switch abandoned, so it is dropped and the table check decides.
-.macro BINCFI_SS_RET name, lenient
-	.type	\name, @function
-\name:
+# Returns: `call __bincfi_ret; nopl; ret [$n]` (8(%rsp) = R). The top entry must be R: it
+# is popped, and the original `ret` pops its R'. Any other R is a violation (CET's #CP).
+	.type	__bincfi_ret, @function
+__bincfi_ret:
 	.cfi_startproc
-	cmpb	$1, __bincfi_link_mode(%rip)
-	jne	__bincfi_ret_table
+	mov	%rax, -8(%rsp)
+	mov	%rcx, -16(%rsp)
+	mov	%gs:BINCFI_SS_SSP, %rax
+	mov	8(%rsp), %rcx			# R
+	cmp	(%rax), %rcx
+	jne	.Lbincfi_ss_bad
+	mov	%gs:BINCFI_SS_TWIN, %rcx
+	mov	(%rax,%rcx), %rcx		# R'
+	mov	%rcx, 8(%rsp)			# the original ret pops R'
+	add	$8, %rax
+	mov	%rax, %gs:BINCFI_SS_SSP	# pop
+	mov	-8(%rsp), %rax
+	mov	-16(%rsp), %rcx
+	ret
+.Lbincfi_ss_bad:
+	lea	.Lbincfi_kind_ss(%rip), %rdi
+	jmp	.Lbincfi_report
+	.cfi_endproc
+
+# setcontext's and swapcontext's context return (`push RIP; ret`, analysis/anchors.py P5):
+# the pending switch is made first (rt.c), then, as glibc's CET code does, a return that
+# matches the top entry (a context swapcontext saved) is a return, and anything else a jump
+# checked by the forward policy (glibc's `jmp *%r10`: a context getcontext or makecontext made).
+	.type	__bincfi_ret_ctx, @function
+__bincfi_ret_ctx:
+	.cfi_startproc
+	call	.Lbincfi_ss_ctx_commit
+	mov	%rax, -8(%rsp)
+	mov	%rcx, -16(%rsp)
+	mov	%gs:BINCFI_SS_SSP, %rax
+	mov	8(%rsp), %rcx
+	cmp	(%rax), %rcx
+	jne	1f
+	mov	%gs:BINCFI_SS_TWIN, %rcx
+	mov	(%rax,%rcx), %rcx
+	mov	%rcx, 8(%rsp)
+	add	$8, %rax
+	mov	%rax, %gs:BINCFI_SS_SSP
+	mov	-8(%rsp), %rax
+	mov	-16(%rsp), %rcx
+	ret
+1:	mov	-8(%rsp), %rax
+	mov	-16(%rsp), %rcx
+	jmp	__bincfi_ret_jump
+	.cfi_endproc
+
+# A `ret` that is a jump: to the value the same function pushed (`push REG; ret`), or
+# libgcc's landing-pad `ret` (P9). The shadow stack is not involved; the target is checked as
+# an unlabelled indirect jump's: the CALL table, then the RET table. 8(%rsp) := the translation.
+	.type	__bincfi_ret_jump, @function
+__bincfi_ret_jump:
+	.cfi_startproc
 	mov	%rax, -8(%rsp)
 	mov	%rcx, -16(%rsp)
 	mov	%rdx, -24(%rsp)
-	mov	%gs:BINCFI_SS_TOP, %rax
-	lea	8(%rsp), %rcx			# p
-1:	mov	%gs:BINCFI_SS_SLOT(%rax), %edx
-	sub	%ecx, %edx			# slot - p
-	jne	3f
-	mov	%gs:BINCFI_SS_ENT(%rax), %rdx	# R'
-	mov	%gs:BINCFI_SS_DELTA(%rax), %ecx
-	neg	%rcx
-	add	%rdx, %rcx			# R' - (R' - R) = R
-	cmp	%rcx, 8(%rsp)
-	jne	5f
-	mov	%rdx, 8(%rsp)			# the original ret pops R'
-	movl	$0, %gs:BINCFI_SS_SLOT(%rax)	# pop
-	sub	$16, %rax
-	and	%gs:BINCFI_SS_MASK, %rax
-	mov	%rax, %gs:BINCFI_SS_TOP
+	mov	8(%rsp), %rax
+	BINCFI_LOOKUP __bincfi_mtt_call, __bincfi_call_shift, __bincfi_call_mask, .Lrj_other, .Lrj_ret
+.Lrj_found:
+	mov	%rax, 8(%rsp)
 	mov	-8(%rsp), %rax
 	mov	-16(%rsp), %rcx
 	mov	-24(%rsp), %rdx
 	ret
-3:	jg	6f				# slot above p: a frame the ring does not track
-	cmpl	$0, %gs:BINCFI_SS_SLOT(%rax)
-	je	6f				# nothing below is known
-4:	movl	$0, %gs:BINCFI_SS_SLOT(%rax)	# below p: a frame that is gone (longjmp, a
-	sub	$16, %rax			# callee that left by a jump): drop it
-	and	%gs:BINCFI_SS_MASK, %rax
-	mov	%rax, %gs:BINCFI_SS_TOP
-	jmp	1b
-5:
-.if \lenient
-	movl	$0, %gs:BINCFI_SS_SLOT(%rax)
-	sub	$16, %rax
-	and	%gs:BINCFI_SS_MASK, %rax
-	mov	%rax, %gs:BINCFI_SS_TOP
-.else
-	lea	.Lbincfi_kind_ss(%rip), %rdi	# the return address was changed: a violation
+.Lrj_ret:
+	mov	8(%rsp), %rax
+	BINCFI_LOOKUP __bincfi_mtt_ret, __bincfi_ret_shift, __bincfi_ret_mask, .Lrj_bad, .Lrj_inside
+	jmp	.Lrj_found
+.Lrj_other:
+	BINCFI_OTHER __bincfi_link_ijmp, .Lrj_bad
+	jmp	.Lrj_found
+.Lrj_inside:
+	BINCFI_INSIDE __bincfi_link_ijmp, .Lrj_bad
+	jmp	.Lrj_found
+.Lrj_bad:
+	lea	.Lbincfi_kind_retjmp(%rip), %rdi
 	jmp	.Lbincfi_report
-.endif
-6:
-.if \lenient
-	cmpl	$0, %gs:BINCFI_SS_SLOT(%rax)	# a switch to a frame the ring does not track:
-	je	7f				# hide every entry under an empty one. They may
-	add	$16, %rax			# belong to another stack, or to a dead frame at
-	and	%gs:BINCFI_SS_MASK, %rax	# the very slot of a frame no call made (a
-	movl	$0, %gs:BINCFI_SS_SLOT(%rax)	# makecontext entry returning to
-	mov	%rax, %gs:BINCFI_SS_TOP		# __start_context; docs/cases.md SS-2)
-7:
-.endif
-	mov	-8(%rsp), %rax
-	mov	-16(%rsp), %rcx
-	mov	-24(%rsp), %rdx
-	jmp	__bincfi_ret_table
 	.cfi_endproc
-.endm
 
-	BINCFI_SS_RET __bincfi_ret, 0
-	BINCFI_SS_RET __bincfi_ret_sw, 1
-
-# A call stub's push (rewrite/emit.py _call_with_stub): entered by
-# `call` from the stub, whose next instruction is `subq $(R'-R), (%rsp)` with a 32-bit
-# immediate (48 81 2c 24 imm32). (%rsp) = that instruction, 8(%rsp) = R', the new slot s =
-# %rsp+8. First drops the entries at or below s (frames that are gone), then pushes.
+# A call stub's push (rewrite/emit.py _call_with_stub): entered by `call` from the stub,
+# whose next instruction is `subq $(R'-R), (%rsp)` with a 32-bit immediate (48 81 2c 24
+# imm32). (%rsp) = that instruction, 8(%rsp) = R'. SSP moves first: a signal frame pushed in
+# between goes below the new entry.
 	.type	__bincfi_ss_push, @function
 __bincfi_ss_push:
 	.cfi_startproc
 	mov	%rax, -8(%rsp)
 	mov	%rcx, -16(%rsp)
 	mov	%rdx, -24(%rsp)
-	lea	8(%rsp), %rcx			# s
-	mov	%gs:BINCFI_SS_TOP, %rax
-1:	mov	%gs:BINCFI_SS_SLOT(%rax), %edx
-	sub	%ecx, %edx
-	jg	2f				# a live frame above
-	cmpl	$0, %gs:BINCFI_SS_SLOT(%rax)
-	je	2f
-	movl	$0, %gs:BINCFI_SS_SLOT(%rax)
-	sub	$16, %rax
-	and	%gs:BINCFI_SS_MASK, %rax
-	jmp	1b
-2:	add	$16, %rax			# top first, then the entry
-	and	%gs:BINCFI_SS_MASK, %rax
-	mov	%rax, %gs:BINCFI_SS_TOP
-	mov	8(%rsp), %rdx
-	mov	%rdx, %gs:BINCFI_SS_ENT(%rax)
+	mov	%gs:BINCFI_SS_SSP, %rax
+	sub	$8, %rax
+	mov	%rax, %gs:BINCFI_SS_SSP
+	mov	8(%rsp), %rcx			# R'
+	mov	%gs:BINCFI_SS_TWIN, %rdx
+	mov	%rcx, (%rax,%rdx)
 	mov	(%rsp), %rdx
-	mov	4(%rdx), %edx			# the stub's subq immediate: R' - R
-	mov	%edx, %gs:BINCFI_SS_DELTA(%rax)
-	mov	%ecx, %gs:BINCFI_SS_SLOT(%rax)
+	movslq	4(%rdx), %rdx			# the stub's subq immediate: R' - R, as subq extends it
+	sub	%rdx, %rcx
+	mov	%rcx, (%rax)			# R
 	mov	-8(%rsp), %rax
 	mov	-16(%rsp), %rcx
 	mov	-24(%rsp), %rdx
 	ret
 	.cfi_endproc
+
+# P1: at every exit of glibc's setjmp (%rdi = the jmp_buf, never written by setjmp):
+# jmp_buf+0x60 := SSP (glibc's CET code saves `rdssp` at +0x58, which ld.so's and static
+# libc's longjmp act on without a CET check: docs/cases.md SS-4). The top entry is setjmp's own,
+# as `rdssp` sees it inside setjmp; longjmp goes back to one entry above.
+	.type	__bincfi_ss_setjmp, @function
+__bincfi_ss_setjmp:
+	.cfi_startproc
+	mov	%rax, -8(%rsp)
+	mov	%gs:BINCFI_SS_SSP, %rax
+	mov	%rax, 0x60(%rdi)
+	mov	-8(%rsp), %rax
+	ret
+	.cfi_endproc
+
+# P2: at the entry of glibc's internal longjmp (%rdi = the jmp_buf): the pending switch,
+# which its final jump commits (__bincfi_ss_commit). Signal frames save and restore it (rt.c).
+	.type	__bincfi_ss_jmp, @function
+__bincfi_ss_jmp:
+	.cfi_startproc
+	mov	%rax, -8(%rsp)
+	lea	1(%rdi), %rax
+	mov	%rax, %gs:BINCFI_SS_PEND
+	mov	-8(%rsp), %rax
+	ret
+	.cfi_endproc
+
+# P2: before glibc's longjmp's final jump: a pending longjmp goes to jmp_buf+0x60 + 8, the
+# shadow stack pointer of setjmp's caller. Popping entries on the same stack is done here;
+# anything else (another stack, through its restore token, or a saved value that is no shadow
+# stack address, which changes nothing) in rt.c. Every P8 longjmp's entry records it,
+# pthread cancellation's __longjmp_cancel included (docs/cases.md SS-5); a final jump with
+# nothing pending changes nothing.
+# The flags are dead (the target follows a call to setjmp); every register is preserved.
+	.type	__bincfi_ss_commit, @function
+__bincfi_ss_commit:
+	.cfi_startproc
+	mov	%rax, -8(%rsp)
+	mov	%rcx, -16(%rsp)
+	mov	%gs:BINCFI_SS_PEND, %rax
+	mov	%eax, %ecx
+	and	$3, %ecx
+	cmp	$1, %ecx
+	jne	1f				# not a longjmp
+	mov	0x5f(%rax), %rax		# jmp_buf+0x60 (%rax = jmp_buf + 1)
+	add	$8, %rax
+	cmp	%gs:BINCFI_SS_SSP, %rax
+	jb	2f
+	cmp	%gs:BINCFI_SS_HI, %rax
+	jae	2f
+	movq	$0, %gs:BINCFI_SS_PEND
+	mov	%rax, %gs:BINCFI_SS_SSP	# pop to it
+1:	mov	-8(%rsp), %rax
+	mov	-16(%rsp), %rcx
+	ret
+2:	mov	-8(%rsp), %rax
+	mov	-16(%rsp), %rcx
+	jmp	.Lbincfi_ss_commit_slow
+	.cfi_endproc
+
+# Hooks made in the loader's runtime (rt.c rt_ss_hook, through rt.s __bincfi_ss_entry, whose
+# address the loader writes into the link page): the operation is pushed, every register and
+# the flags are preserved. Called at a function's entry or exit, or right after libgcc moves
+# %rsp to a landing pad's frame: memory below %rsp is dead there.
+.macro BINCFI_SS_HOOK name, op
+	.type	\name, @function
+\name:
+	.cfi_startproc
+	pushq	$\op
+	.cfi_adjust_cfa_offset 8
+	jmp	*__bincfi_link_ss(%rip)
+	.cfi_endproc
+.endm
+	BINCFI_SS_HOOK __bincfi_ss_getctx, 1		# P4: getcontext's entry
+	BINCFI_SS_HOOK __bincfi_ss_setctx, 2		# P5: setcontext's entry
+	BINCFI_SS_HOOK __bincfi_ss_swapctx, 3		# P5: swapcontext's entry
+	BINCFI_SS_HOOK __bincfi_ss_mkctx, 4		# P6: makecontext's entry
+	BINCFI_SS_HOOK __bincfi_ss_mkctx_exit, 5	# P6: makecontext's exits
+	BINCFI_SS_HOOK __bincfi_ss_eh, 6		# P9: libgcc's eh_return exit
+	BINCFI_SS_HOOK .Lbincfi_ss_commit_slow, 7	# P2: a longjmp __bincfi_ss_commit does not make
+	BINCFI_SS_HOOK .Lbincfi_ss_ctx_commit, 8	# P5: before a context return
 
 	BINCFI_BOUNDARY __bincfi_plt, .Lbincfi_kind_plt, __bincfi_mtt_call, __bincfi_call_shift, __bincfi_call_mask, __bincfi_link_call
 	BINCFI_BOUNDARY __bincfi_icall, .Lbincfi_kind_icall, __bincfi_mtt_call, __bincfi_call_shift, __bincfi_call_mask, __bincfi_link_call
@@ -334,27 +416,6 @@ __bincfi_ss_push:
 .endif
 .Ljfound\@:					# %rax = translation: go there
 	mov	%rax, 8(%rsp)
-.if \both
-	# An unlabelled jump may switch stacks (longjmp, an unwinder installing a landing pad's
-	# context): the frames below its stack pointer F are gone. Their entries are dropped
-	# now, so a frame the ring does not track (a signal frame placed over them) cannot meet
-	# a stale entry at its slot later.
-	cmpb	$1, __bincfi_link_mode(%rip)
-	jne	72f
-	lea	144(%rsp), %rcx			# F
-	mov	%gs:BINCFI_SS_TOP, %rax
-71:	mov	%gs:BINCFI_SS_SLOT(%rax), %edx
-	test	%edx, %edx
-	jz	72f
-	sub	%ecx, %edx
-	jge	72f				# at or above F: live
-	movl	$0, %gs:BINCFI_SS_SLOT(%rax)
-	sub	$16, %rax
-	and	%gs:BINCFI_SS_MASK, %rax
-	mov	%rax, %gs:BINCFI_SS_TOP
-	jmp	71b
-72:
-.endif
 	mov	-32(%rsp), %rax
 	add	$0x7f, %al			# OF := (%al == 1)
 	sahf
@@ -454,41 +515,41 @@ __bincfi_ss_push:
 	hlt
 
 # A clone-family `syscall` (clone, vfork, clone3), inline at its site (rewrite/emit.py) or in
-# __bincfi_syscall: in mode 1 the parent saves its ring's top and the number first, and
-# restores the top afterwards (a vfork child shares the ring and the parent's memory); the
+# __bincfi_syscall: __bincfi_clone_parent saves the parent's SSP, which the parent gets back
+# afterwards (a vfork child shares the header and the shadow stack, and its own return from
+# vfork moves SSP), and classifies the clone in the flags, which the child inherits. A thread
+# starts with its parent's %gs base, so it must take no signal before it has a header of its
+# own: for one, every signal is blocked first, and the parent unblocks after the system call
+# (__bincfi_clone_unblock), the child once its header is in place (docs/cases.md SS-11). The
 # child (%rax = 0) runs __bincfi_clone_child before anything else, below the red zone. %rcx,
-# %r11 and the flags are free around a `syscall`. cfi128, cfi136, cfi0: unwind rows for the
-# child's path, after %rsp moves by 128, then 136, then back (rewrite/emit.py at a site;
-# __bincfi_syscall below).
-.macro BINCFI_CLONE nr, cfi128="", cfi136="", cfi0=""
-	cmpb	$1, __bincfi_link_mode(%rip)
-	jne	83f
-	mov	%gs:BINCFI_SS_TOP, %rcx
-	mov	%rcx, %gs:BINCFI_SS_SAVED
-.if \nr == 56
-	mov	%rdi, %rcx			# clone's flags
-.elseif \nr == 435
-	mov	(%rdi), %rcx			# clone3's: clone_args.flags
-.else
-	mov	$0x4100, %ecx			# vfork: CLONE_VM | CLONE_VFORK
-.endif
-	and	$0x4100, %ecx
-	cmp	$0x100, %ecx			# the child inherits these flags: CF a copy (no
-	syscall					# CLONE_VM), ZF a thread, neither a vfork child
+# %r11 and the flags are free around a `syscall`. cfi128, cfi136, cfi0: unwind rows for when
+# %rsp moves by 128 (around the calls), then 136 (the child's), then back (rewrite/emit.py at
+# a site; __bincfi_syscall below).
+.macro BINCFI_CLONE cfi128="", cfi136="", cfi0=""
+	lea	-128(%rsp), %rsp
+	\cfi128
+	call	__bincfi_clone_parent
+	lea	128(%rsp), %rsp
+	\cfi0
+	syscall
 	mov	%rax, %rcx
 	jrcxz	82f
 	mov	%gs:BINCFI_SS_SAVED, %rcx	# the parent, or an error
-	mov	%rcx, %gs:BINCFI_SS_TOP
+	mov	%rcx, %gs:BINCFI_SS_SSP
+	jnz	84f
+	lea	-128(%rsp), %rsp		# ZF: a thread, signals blocked
+	\cfi128
+	call	__bincfi_clone_unblock
+	lea	128(%rsp), %rsp
+	\cfi0
 	jmp	84f
 82:	lea	-128(%rsp), %rsp		# the child. Nothing it reads may be in memory
 	\cfi128
-	pushfq					# its parent can change meanwhile (clone_args,
+	pushfq					# its parent can change meanwhile (clone_args;
 	\cfi136
-	call	__bincfi_clone_child		# the parent's ring header; docs/cases.md SS-3)
+	call	__bincfi_clone_child		# docs/cases.md SS-3)
 	lea	136(%rsp), %rsp
 	\cfi0
-	jmp	84f
-83:	syscall
 84:
 .endm
 
@@ -502,9 +563,9 @@ __bincfi_syscall:
 	cmp	$56, %eax			# clone, vfork, clone3 with a number that is not
 	je	3f				# a constant (syscall(SYS_clone, ...)): the child
 	cmp	$58, %eax			# returns on the same stack, so it can come back
-	je	4f				# through this routine
+	je	3f				# through this routine
 	cmp	$435, %eax
-	je	5f
+	je	3f
 	mov	__bincfi_link_sys(%rip), %rcx
 	test	%rcx, %rcx
 	jz	1f
@@ -514,18 +575,159 @@ __bincfi_syscall:
 	lea	136(%rsp), %rsp
 2:	syscall
 	ret
-3:	BINCFI_CLONE 56, ".cfi_remember_state; .cfi_adjust_cfa_offset 128", ".cfi_adjust_cfa_offset 8", ".cfi_restore_state"
+3:	BINCFI_CLONE ".cfi_remember_state; .cfi_adjust_cfa_offset 128", ".cfi_adjust_cfa_offset 8", ".cfi_restore_state"
 	ret
-4:	BINCFI_CLONE 58, ".cfi_remember_state; .cfi_adjust_cfa_offset 128", ".cfi_adjust_cfa_offset 8", ".cfi_restore_state"
+	.cfi_endproc
+
+# The parent's side of a clone-family system call (BINCFI_CLONE), 128 bytes below the site's
+# stack pointer, with the system call's registers (%eax the number, as the kernel reads it).
+# Saves SSP, and returns with the flags classifying the clone: CF a copy of the parent's
+# memory (no CLONE_VM), ZF a thread (CLONE_VM without CLONE_VFORK) whose signals are blocked,
+# SF one whose are not (no stack of its own to pass the mask on, or no binCFI loader), none a
+# vfork child. For a thread every signal is blocked, as the kernel gives a CET thread its
+# shadow stack before it runs: the old mask goes into the header (__bincfi_clone_unblock) and
+# into the word right below the thread's first stack pointer, its own memory, where it finds
+# it, and clone3's stack size into the word below that (rt.c rt_clone_child; docs/cases.md
+# SS-3, SS-11, SS-13). Preserves every register.
+	.type	__bincfi_clone_parent, @function
+__bincfi_clone_parent:
+	.cfi_startproc
+	push	%rax
+	.cfi_adjust_cfa_offset 8
+	push	%rcx
+	.cfi_adjust_cfa_offset 8
+	push	%rdx
+	.cfi_adjust_cfa_offset 8
+	push	%rsi
+	.cfi_adjust_cfa_offset 8
+	push	%rdi
+	.cfi_adjust_cfa_offset 8
+	push	%r8
+	.cfi_adjust_cfa_offset 8
+	push	%r10
+	.cfi_adjust_cfa_offset 8
+	push	%r11
+	.cfi_adjust_cfa_offset 8
+	mov	%gs:BINCFI_SS_SSP, %rcx
+	mov	%rcx, %gs:BINCFI_SS_SAVED
+	xor	%r8d, %r8d			# the thread's first stack pointer
+	cmp	$56, %eax
+	jne	1f
+	mov	%rdi, %rcx			# clone(flags, stack, ...)
+	mov	%rsi, %r8
+	jmp	3f
+1:	cmp	$435, %eax
+	jne	2f
+	mov	(%rdi), %rcx			# clone3(struct clone_args *): flags
+	mov	40(%rdi), %r8			# stack
+	test	%r8, %r8
+	jz	3f
+	add	48(%rdi), %r8			# + stack_size
+	jmp	3f
+2:	mov	$0x4100, %ecx			# vfork: CLONE_VM | CLONE_VFORK
+3:	and	$0x4100, %ecx
+	cmp	$0x100, %ecx
+	jne	5f				# CF a copy, neither a vfork child
+	test	%r8, %r8
+	jz	4f
+	cmpq	$0, __bincfi_link_child(%rip)
+	je	4f
+	pushq	$-1				# every signal
+	.cfi_adjust_cfa_offset 8
+	mov	%rsp, %rsi
+	push	%rsi				# the old mask's place
+	.cfi_adjust_cfa_offset 8
+	mov	%rsp, %rdx
+	mov	$2, %edi			# SIG_SETMASK
+	mov	$8, %r10d
+	mov	$14, %eax			# rt_sigprocmask
+	syscall
+	pop	%rcx
+	.cfi_adjust_cfa_offset -8
+	add	$8, %rsp
+	.cfi_adjust_cfa_offset -8
+	mov	%rcx, %gs:BINCFI_SS_MASK
+	mov	%rcx, -8(%r8)
+	xor	%edx, %edx			# below the mask, the thread's stack size: clone3's,
+	cmpl	$435, 56(%rsp)			#   else 0 (RLIMIT_STACK), as the kernel sizes a CET
+	jne	6f				#   thread's shadow stack (docs/cases.md SS-13)
+	mov	24(%rsp), %rdx			# the caller's struct clone_args
+	mov	48(%rdx), %rdx			# stack_size
+6:	mov	%rdx, -16(%r8)
+	xor	%ecx, %ecx			# ZF
+	jmp	5f
+4:	or	$-1, %ecx			# SF
+5:	pop	%r11
+	.cfi_adjust_cfa_offset -8
+	pop	%r10
+	.cfi_adjust_cfa_offset -8
+	pop	%r8
+	.cfi_adjust_cfa_offset -8
+	pop	%rdi
+	.cfi_adjust_cfa_offset -8
+	pop	%rsi
+	.cfi_adjust_cfa_offset -8
+	pop	%rdx
+	.cfi_adjust_cfa_offset -8
+	pop	%rcx
+	.cfi_adjust_cfa_offset -8
+	pop	%rax
+	.cfi_adjust_cfa_offset -8
 	ret
-5:	BINCFI_CLONE 435, ".cfi_remember_state; .cfi_adjust_cfa_offset 128", ".cfi_adjust_cfa_offset 8", ".cfi_restore_state"
+	.cfi_endproc
+
+# The parent's side after creating a thread (BINCFI_CLONE, ZF), 128 bytes below the site's
+# stack pointer: the signal mask __bincfi_clone_parent saved comes back. Preserves every
+# register but the flags.
+	.type	__bincfi_clone_unblock, @function
+__bincfi_clone_unblock:
+	.cfi_startproc
+	push	%rax
+	.cfi_adjust_cfa_offset 8
+	push	%rcx
+	.cfi_adjust_cfa_offset 8
+	push	%rdx
+	.cfi_adjust_cfa_offset 8
+	push	%rsi
+	.cfi_adjust_cfa_offset 8
+	push	%rdi
+	.cfi_adjust_cfa_offset 8
+	push	%r10
+	.cfi_adjust_cfa_offset 8
+	push	%r11
+	.cfi_adjust_cfa_offset 8
+	pushq	%gs:BINCFI_SS_MASK
+	.cfi_adjust_cfa_offset 8
+	mov	%rsp, %rsi
+	xor	%edx, %edx
+	mov	$2, %edi			# SIG_SETMASK
+	mov	$8, %r10d
+	mov	$14, %eax			# rt_sigprocmask
+	syscall
+	add	$8, %rsp
+	.cfi_adjust_cfa_offset -8
+	pop	%r11
+	.cfi_adjust_cfa_offset -8
+	pop	%r10
+	.cfi_adjust_cfa_offset -8
+	pop	%rdi
+	.cfi_adjust_cfa_offset -8
+	pop	%rsi
+	.cfi_adjust_cfa_offset -8
+	pop	%rdx
+	.cfi_adjust_cfa_offset -8
+	pop	%rcx
+	.cfi_adjust_cfa_offset -8
+	pop	%rax
+	.cfi_adjust_cfa_offset -8
 	ret
 	.cfi_endproc
 
 
-# The child of a clone-family system call in mode 1 (%rax = 0; every other register as the
-# kernel left it; 8(%rsp) = the flags BINCFI_CLONE set at the system call): the loader's handler (link page)
-# gives a thread its own ring, and a vfork child an empty top over the shared ring.
+# The child of a clone-family system call (%rax = 0; every other register as the kernel left
+# it; 8(%rsp) = the flags __bincfi_clone_parent set, 144(%rsp) its first stack pointer): the
+# loader's handler (link page) gives a thread its own shadow stack and its signal mask back,
+# and a vfork child a copy of the top entry.
 # Preserves every register and the flags.
 	.type	__bincfi_clone_child, @function
 __bincfi_clone_child:
@@ -614,6 +816,7 @@ __bincfi_clone_child:
 .Lbincfi_kind_tail:	.asciz	"tail call"
 .Lbincfi_kind_jtab:	.asciz	"jump table"
 .Lbincfi_kind_ss:	.asciz	"ret (return address changed; shadow stack)"
+.Lbincfi_kind_retjmp:	.asciz	"ret (a jump: push; ret)"
 .Lbincfi_msg_loader:	.ascii	"binCFI: WARNING: not loaded by the binCFI loader: "
 			.ascii	"control transfers to other modules are not checked\n"
 .Lbincfi_msg_loader_end:

@@ -311,7 +311,7 @@ inside:
     .cfi_endproc
     .size body, .-body
 """
-    check_violation(assemble, tmp_path, body, kind, "ret")
+    check_violation(assemble, tmp_path, body, kind, "ret (return address changed; shadow stack)")
 
 
 @pytest.mark.parametrize("kind", KINDS)
@@ -661,47 +661,67 @@ f:  cmp (%rsp), %r12                # the original return address
 
 
 @pytest.mark.parametrize("kind", KINDS)
-def test_context_switch_hides_entries_of_other_frames(assemble, tmp_path, kind):
-    # docs/cases.md SS-2. f runs on a second stack T (here above the main frames, so the
-    # slots compare the same way whatever the layout) and leaves it by a stack-switching
-    # return without returning from its call: the shadow stack keeps an entry for the slot
-    # T-8. Then a frame at T-8 that no call made (as makecontext makes one) is entered by a
-    # jump: its return address is ra_b, and its strict `ret` must not take the dead entry
-    # for its own. The switching return hides every entry it does not match.
+def test_unfollowed_stack_switch_fails_closed(assemble, tmp_path, kind):
+    # M5d D7: f leaves its stack by `mov ..., %rsp; ret` (as nongnu libunwind's resume or a
+    # coroutine library binCFI has no anchor for). The rewrite reports the switch; at run
+    # time its return finds the entry of `call f` on top of the shadow stack, not back_a: a
+    # violation, as CET raises #CP there. (Superseded M5c's lenient switch returns, SS-1/SS-2.)
     body = r"""
     .globl _start
 _start:
-    lea -64(%rsp), %r14             # T, the second stack's top
-    lea -4096(%rsp), %rsp           # the main frames, below T
+    lea -4096(%rsp), %rsp
     lea back_a(%rip), %rax
     push %rax
     mov %rsp, %r13                  # f's switch returns here, to back_a
-    mov %r14, %rsp
-    call f                          # the shadow stack: an entry for the slot T-8
+    lea -1024(%rsp), %rsp
+    call f
     EXIT 2
 back_a:
-    lea ra_b(%rip), %rax
-    mov %rax, -8(%r14)              # a frame at T-8 that no call made
-    lea -8(%r14), %rsp
-    lea h(%rip), %rax
-    jmp *%rax
-ra_b:
     SAY ok
     EXIT 0
 
     .type f, @function
 f:  .cfi_startproc
-    mov %r13, %rsp                  # back to the main stack, as swapcontext does
+    mov %r13, %rsp                  # to another frame, as swapcontext does
+    ret
+    .cfi_endproc
+"""
+    r = check_violation(assemble, tmp_path, body, kind, "ret (return address changed; shadow stack)")
+    f = next(s.value for s in r.analysis.image.static_symbols if s.name == "f")
+    assert r.anchors.switches == [f]
+    assert "1 stack switches binCFI does not follow" in r.summary()
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_return_address_popped_and_pushed_back_is_a_return(assemble, tmp_path, kind):
+    # glibc 2.28 to 2.33's vfork: `pop %rdi; syscall; ... push %rdi; ret`. The `push; ret`
+    # puts back the function's own return address: an ordinary return, which pops vfork's
+    # entry. Taken for a jump, it left the entry, and g's return failed (docs/cases.md SS-9).
+    body = r"""
+    .globl _start
+_start:
+    call g
+    SAY ok
+    EXIT 0
+
+    .type g, @function
+g:  .cfi_startproc
+    call f
     ret
     .cfi_endproc
 
-    .type h, @function
-h:  .cfi_startproc
-    ret                             # strict: R is ra_b, the dead entry says otherwise
+    .type f, @function
+f:  .cfi_startproc
+    pop %rdi
+    .cfi_adjust_cfa_offset -8
+    mov $39, %eax                   # getpid: the kernel keeps %rdi
+    syscall
+    push %rdi
+    .cfi_adjust_cfa_offset 8
+    ret
     .cfi_endproc
 """
-    r = check_same(assemble, tmp_path, body, kind)
-    assert r.stats.kinds["ret_switch"] == 1 and r.stats.kinds["ret"] == 2
+    check_same(assemble, tmp_path, body, kind)
 
 
 @pytest.mark.parametrize("kind", KINDS)

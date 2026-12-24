@@ -76,6 +76,7 @@ The full guide covers protecting installed programs without copies, deny mode, r
 - [docs/design.md](docs/design.md): the design and milestones.
 - [docs/syscalls.md](docs/syscalls.md): every system call binCFI handles, what it leaves alone, and the known gaps.
 - [docs/cases.md](docs/cases.md): every binary-specific case the analysis and rewriting handle, with the reason.
+- [docs/compat.md](docs/compat.md): supported systems (glibc 2.28 and later), how the distribution releases test binCFI, and what differs between versions.
 
 ## Development
 
@@ -89,7 +90,8 @@ uv run ruff check                  # lint (pyflakes and syntax errors)
 
 GitHub Actions runs the lint, the test suite (corpus built, debug symbols and the binCFI
 loader installed) and the app suite on every push and pull request, and coreutils' and
-libstdc++'s own test suites under binCFI every week: [.github/workflows/](.github/workflows/).
+libstdc++'s own test suites under binCFI every week, with the default suite inside the tier-1
+distribution releases: [.github/workflows/](.github/workflows/).
 
 binCFI was developed with the help of Claude (Anthropic); commits carry Co-Authored-By lines.
 

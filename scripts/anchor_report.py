@@ -2,15 +2,20 @@
 # SPDX-License-Identifier: BSD-2-Clause
 """Report the anchors M5d's software shadow stack relies on, in this system's glibc and libgcc.
 
-    uv run scripts/anchor_report.py [--json OUT] [--libc F] [--ldso F] [--libgcc F] [--libpthread F]
+    uv run scripts/anchor_report.py [--json OUT] [--libc F] [--ldso F] [--libgcc F] [--libpthread F] [FILE...]
     python3 -I scripts/roots.py run NAME -- python scripts/anchor_report.py   # inside a root
 
-The anchors are the patterns P1-P12 of the M5d plan (exported entry points, glibc's
+The anchors are the patterns P1-P12 of M5d (docs/compat.md: exported entry points, glibc's
 pointer-mangling signature, the context return, libgcc's eh_return exit, aliases at hooked
 addresses). Each is "found", with where, or "missing", with why: M5d treats a missing anchor
 as "not followed" (admitted, failing closed, with a warning), so a missing one here is a
 feature M5d would not follow on this glibc. Nothing is executed. Modules are found the way
 binCFI finds libraries; libpthread only matters before glibc 2.34.
+
+Then, for those modules and every FILE, what the rewriter itself finds
+(`analysis/anchors.py`, the hooks `bincfi rewrite` inserts): the anchors found, the
+missing ones, and the stack switches it does not follow (D7; 0 expected in glibc, libgcc,
+libstdc++). Exit status 1 if anything is missing or a switch is reported in glibc or libgcc.
 """
 
 from __future__ import annotations
@@ -114,7 +119,22 @@ def glibc_version(m: Module) -> str | None:
 
 
 def writes_rsp(i: Insn) -> bool:
-    return i.mnemonic == "mov" and i.reg_ops[:1] == ("rsp",) and not (len(i.reg_ops) > 1 and i.reg_ops[1] == "rsp")
+    # the destination is the first operand in Intel syntax (reg_ops would also list a store of %rsp)
+    return i.mnemonic == "mov" and i.op_str.split(",", 1)[0].strip() == "rsp" and i.op_str.split(",", 1)[-1].strip() != "rsp"
+
+
+def rewriter_anchors(path: str) -> dict:
+    """What `bincfi rewrite` finds and hooks in this module (analysis/anchors.py)."""
+    from bincfi.analysis.anchors import find_anchors
+    from bincfi.analysis.module import analyze
+
+    an = find_anchors(analyze(ElfImage.from_path(path)))
+    return {
+        "found": {k: [hex(x) for x in v] for k, v in sorted(an.found.items())},
+        "missing": an.missing,
+        "context_returns": len([r for r, k in an.rets.items() if k == "__bincfi_ret_ctx"]),
+        "switches": [hex(x) for x in an.switches],
+    }
 
 
 def guard(i: Insn, prev: list[Insn]) -> str | None:
@@ -272,7 +292,10 @@ def report(libc: Module, ldso: Module | None, libgcc: Module | None, libpthread:
         undefined = {s.name for s in libpthread.image.dynamic_symbols if not s.defined}
         pt = {"separate": bool(libpthread.addr("pthread_create")),
               "uses": sorted(undefined & {"__libc_longjmp", "__libc_siglongjmp", "longjmp", "siglongjmp"})}
-    r["P12"] = (missing("a GLIBC_PRIVATE alias at a hooked address", private=private, libpthread=pt)
+    # An alias at longjmp's address (glibc < 2.34: cancellation's __libc_longjmp) enters the
+    # same hooked longjmp; its buffer's slot is validated at the commit (docs/cases.md SS-5).
+    r["P12"] = (found("GLIBC_PRIVATE aliases at hooked addresses, followed as the hooked function (SS-5)",
+                      private=private, libpthread=pt)
                 if private else found("no GLIBC_PRIVATE alias at a hooked address", libpthread=pt))
     r["aliases"] = aliases
 
@@ -291,6 +314,7 @@ def main() -> int:
     ap.add_argument("--libgcc")
     ap.add_argument("--libpthread")
     ap.add_argument("--json", help="write the report here as JSON")
+    ap.add_argument("files", nargs="*", help="more modules for the rewriter's anchors")
     a = ap.parse_args()
     libc = a.libc or find_library("libc.so.6")
     if not libc:
@@ -307,9 +331,18 @@ def main() -> int:
             print(f"{k:9} {v['state']:8} {json.dumps(detail)}")
         elif k != "aliases":
             print(f"{k:9} {json.dumps(v)}")
+    bad = any(isinstance(v, dict) and v.get("state") == "missing" for v in r.values())
+    r["rewriter"] = {}
+    for path, glibc in [(libc, True), (ldso, True), (libgcc, True), (libpthread, True)] + [(f, False) for f in a.files]:
+        if not path:
+            continue
+        x = r["rewriter"][str(path)] = rewriter_anchors(str(path))
+        print(f"rewriter  {path}: found {json.dumps(x['found'])}, context returns {x['context_returns']},"
+              f" missing {x['missing']}, switches {x['switches']}")
+        bad |= bool(x["missing"]) or (glibc and bool(x["switches"]))
     if a.json:
         Path(a.json).write_text(json.dumps(r, indent=2) + "\n")
-    return 1 if any(isinstance(v, dict) and v.get("state") == "missing" for v in r.values()) else 0
+    return 1 if bad else 0
 
 
 if __name__ == "__main__":

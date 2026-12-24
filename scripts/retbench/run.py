@@ -6,17 +6,12 @@ process under the rewritten loader.
     uv run scripts/retbench/run.py                 # the working tree
     uv run scripts/retbench/run.py --base HEAD     # also a revision, side by side
     uv run scripts/retbench/run.py --runs 5 --only map_string,throw_catch
-    uv run scripts/retbench/run.py --modes shadow,table   # M5c configurations
 
 Workloads: cxxbench.cc (built with g++ -O2; each section prints its time) and a CPU-bound
 python loop. For each tree (the working tree, and `--base REV` exported with `git archive`)
 it rewrites ld.so and prewarms the programs into a store of its own, then runs every
 workload `--runs` times and prints the median time per section and its ratio to the
 original. Work directories go under --work (default: a temporary directory).
-
---modes measures the working tree in several configurations (default: shadow): `shadow`,
-the shadow stack; `table`, returns checked by table only (a loader rewritten with
---debug-options, run with BINCFI_DEBUG_RET=table; the shadow store).
 
 --macro adds whole programs, each timed as a whole run (start-up included): python (json,
 re, classes), perl (hashes, regexes, subs), a bash function loop, sqlite (inserts through
@@ -175,12 +170,8 @@ def main() -> int:
     ap.add_argument("--runs", type=int, default=3)
     ap.add_argument("--only", help="comma-separated sections to print")
     ap.add_argument("--work", help="work directory (kept); default: temporary")
-    ap.add_argument("--modes", default="shadow", help="working-tree configurations: shadow, table (comma-separated)")
     ap.add_argument("--macro", action="store_true", help="also time whole programs (python, perl, bash, sqlite, sort, xz, gzip, openssl)")
     args = ap.parse_args()
-    modes = args.modes.split(",")
-    if not set(modes) <= {"shadow", "table"}:
-        ap.error("--modes: shadow, table")
 
     tmp = tempfile.mkdtemp(prefix="bincfi-retbench-") if not args.work else None
     work = Path(args.work or tmp)
@@ -197,16 +188,7 @@ def main() -> int:
         if args.base:
             loader, store = prepare(export(args.base, work / "base"), work / "base_tree", programs)
             results[args.base] = run(loader, store)
-        src = REPO / "src"
-        shadow = None
-        if "shadow" in modes or "table" in modes:
-            shadow = prepare(src, work / "working_tree", programs)
-        if "shadow" in modes:
-            results["shadow" if len(modes) > 1 or args.base else "working tree"] = run(*shadow)
-        if "table" in modes:
-            debug_loader = work / "working_tree" / "ld.so.debug"
-            bincfi(src, "rewrite", LDSO, "-o", str(debug_loader), "--debug-options")
-            results["table"] = run(debug_loader, shadow[1], {"BINCFI_DEBUG_RET": "table"})
+        results["working tree"] = run(*prepare(REPO / "src", work / "working_tree", programs))
         only = set(args.only.split(",")) if args.only else None
         names = [n for n in results["original"] if only is None or n in only]
         cols = list(results)

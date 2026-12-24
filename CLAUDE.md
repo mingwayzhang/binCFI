@@ -23,9 +23,9 @@ binCFI is a new implementation, written from the published paper and this reposi
 ## Project Structure
 
 ```
-src/bincfi/      the tool: cli.py, store.py, deploy.py, elf/ (reader, writer), disasm/, analysis/, rewrite/ (emit, mtt, assemble, rewriter, ldso, libffi, ehframe: translated FDEs and LSDAs, rseq: translated rseq descriptors), runtime/ (lookup.s; ldso/rt.c + rt.s: the loader's runtime), daemon/ (later)
+src/bincfi/      the tool: cli.py, store.py, deploy.py, elf/ (reader, writer), disasm/, analysis/ (anchors: M5d shadow stack hooks), rewrite/ (emit, mtt, assemble, rewriter, ldso, libffi, ehframe: translated FDEs and LSDAs, rseq: translated rseq descriptors), runtime/ (lookup.s; ldso/rt.c + rt.s: the loader's runtime), daemon/ (later)
 tests/unit/      unit tests
-tests/e2e/       harness.py (run original vs rewritten, hash originals) and end-to-end tests; test_shadow_stack.py + shadow_stack.cc (M5c: longjmp, signals, contexts, threads, vfork in shadow, table and small-ring modes)
+tests/e2e/       harness.py (run original vs rewritten, hash originals) and end-to-end tests; test_shadow_stack.py + shadow_stack.cc (M5d: longjmp, signals, contexts and coroutines, threads, vfork, exceptions, cancellation; strict returns, the debug loader reports unfollowed switches)
                  test_kernel_interfaces.py: every way a code address passes between a process and the kernel (docs/syscalls.md §0, cases A1–A12 and B1–B6)
 tests/analysis/  ground-truth tests (corpus .gt builds, libc6-dbg, debuginfod symbols); helper in tests/groundtruth.py
 tests/security/  hijack tests: corrupted pointers must end in a CFI violation (within and across modules)
@@ -76,11 +76,11 @@ uv run bincfi --help             # the CLI
 uv run bincfi analyze /usr/bin/ls [-o ls.json]   # M1: disassembly, targets by class, jump tables
 uv run bincfi rewrite /usr/bin/ls -o /tmp/ls.cfi [--prewarm] [--keep-asm DIR] [--loader PATH] [--relax SITE]
                                  # executables get PT_INTERP /lib64/ld-bincfi64.so.2: they run as ./ls.cfi. A copy's original code is
-                                 # not executable: it runs only under the binCFI loader, among rewritten modules (format 7)
+                                 # not executable: it runs only under the binCFI loader, among rewritten modules (format 9)
                                  # (--prewarm: also rewrite what it loads into the store; otherwise a note names what is missing)
 uv run bincfi rewrite /lib64/ld-linux-x86-64.so.2 -o /tmp/ld.so.cfi   # the instrumented loader (or: sudo .venv/bin/bincfi install-loader)
-uv run bincfi rewrite /lib64/ld-linux-x86-64.so.2 -o /tmp/ld.dbg --debug-options   # internal: a loader that honours BINCFI_DEBUG_RET=table|shadow
-                                 # and BINCFI_DEBUG_RING=<entries> (not under AT_SECURE; banner on stderr)
+uv run bincfi rewrite /lib64/ld-linux-x86-64.so.2 -o /tmp/ld.dbg --debug-options   # internal: a loader that honours BINCFI_DEBUG_SS=1:
+                                 # reports shadow stack switches it does not follow (not under AT_SECURE; banner on stderr)
 sudo bincfi install-loader [--if-stale] [--apt-hook]   # install /lib64/ld-bincfi64.so.2; --apt-hook: reinstall after libc6 upgrades (needs a root-owned bincfi)
 uv run bincfi store put /lib/x86_64-linux-gnu/libc.so.6 [--store DIR]   # rewritten copy into the store (default ~/.cache/bincfi/store)
 BINCFI_STORE=DIR /tmp/ld.so.cfi /usr/bin/ls      # whole process under binCFI (or: bincfi run --loader /tmp/ld.so.cfi ls)
@@ -98,17 +98,19 @@ uv run scripts/compare_analysis.py --base HEAD FILE...   # analysis diff against
 uv run scripts/fde_truth.py FILE...                      # boundaries/RAs vs FDE+dynsym truth, for modules without debug symbols
 uv run scripts/scan_system.py /usr/bin /usr/lib/x86_64-linux-gnu [--limit N]   # analysis failures, unlabelled jumps, misaligned candidates
 uv run scripts/endbr_check.py FILE...                    # endbr64 placement vs the CALL table (IBT modules)
-uv run scripts/retbench/run.py [--base HEAD] [--runs 3] [--modes shadow,table]  # overhead per C++ microbenchmark and a python loop
-                                 # (working tree, its M5c configurations, a revision)
+uv run scripts/retbench/run.py [--base HEAD] [--runs 3] [--macro]  # overhead per C++ microbenchmark and a python loop
+                                 # (working tree, a revision; --macro: whole programs)
 python3 -I scripts/roots.py list [--tier 0|1|2|all] [--json]   # M5e (docs/compat.md): distribution roots (glibc 2.28-2.44) and which are fetched
 python3 -I scripts/roots.py fetch NAME [--tier 2]   # pull the official image into ~/.cache/bincfi/roots, install the toolchain (network)
 python3 -I scripts/roots.py venv                 # the portable Python 3.12 environment bind-mounted into roots (BINCFI_ROOTS_VENV: elsewhere)
+python3 -I scripts/roots.py extras [NAME...] [--tier N]   # the packages the app suite needs inside roots (network)
 python3 -I scripts/roots.py run NAME -- CMD...   # a command inside a root (unshare + chroot; the repository is mounted)
 python3 -I scripts/roots.py run NAME -- make -C $PWD/tests/corpus -j4   # the corpus, built by the root's compilers
 python3 -I scripts/roots.py pytest NAME [PYTEST ARGS]   # the test suite inside a root
 python3 -I scripts/roots.py run manylinux2014 -- make -C $PWD/tests/corpus -j4 CONFIGS="gcc-pie-O0 gcc-pie-O2 gcc-nopie-O0 gcc-nopie-O2"
 python3 -I scripts/roots.py pytest NAME --corpus-from manylinux2014 tests/e2e/test_rewrite_corpus.py   # programs built against glibc 2.17, run in NAME
-uv run scripts/anchor_report.py [--libc F] [--ldso F] [--libgcc F] [--libpthread F] [--json OUT]   # M5d anchors P1-P12, static
+uv run scripts/anchor_report.py [--libc F] [--ldso F] [--libgcc F] [--libpthread F] [--json OUT] [FILE...]   # M5d anchors P1-P12, static,
+                                 # and what the rewriter hooks (analysis/anchors.py): found, missing, unfollowed switches
 ```
 
 <!-- The workflow section below is generated by the init-coding-project skill; keep it. -->

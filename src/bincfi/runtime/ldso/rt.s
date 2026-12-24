@@ -122,10 +122,9 @@ __bincfi_vdso_tramp:
 	ret
 	.cfi_endproc
 
-# A clone-family child's first code in mode 1 (lookup.s __bincfi_clone_child jumps here
-# through the link page): rt_clone_child gives a thread its own ring, or a vfork child an
-# empty top. %rdi is the system call's first argument (clone's flags, clone3's arguments).
-# Preserves every register and the flags.
+# A clone-family child's first code (lookup.s __bincfi_clone_child jumps here through the
+# link page): rt_clone_child gives a thread its own shadow stack and its signal mask back, or
+# a vfork child a copy of the top entry. Preserves every register and the flags.
 	.type	__bincfi_child_init, @function
 __bincfi_child_init:
 	.cfi_startproc
@@ -135,12 +134,42 @@ __bincfi_child_init:
 	mov	%rsp, %rbp
 	.cfi_def_cfa_register rbp
 	mov	96(%rsp), %rdi			# the flags the site pushed (lookup.s BINCFI_CLONE)
+	lea	224(%rsp), %rsi			# the word below the first stack pointer (a thread's mask,
+						#   and below it its stack size)
 	and	$-16, %rsp
 	call	rt_clone_child
 	mov	%rbp, %rsp
 	.cfi_def_cfa_register rsp
 	BINCFI_POP %rbp, %r11, %r10, %r9, %r8, %rdi, %rsi, %rdx, %rcx, %rax
 	popf
+	.cfi_adjust_cfa_offset -8
+	ret
+	.cfi_endproc
+
+# The shadow stack's hooks (lookup.s BINCFI_SS_HOOK jumps here through the link page, with
+# the operation pushed above its call's return address): rt_ss_hook(op, %rdi, %rsi, the
+# site's %rsp). Preserves every register and the flags.
+	.type	__bincfi_ss_entry, @function
+__bincfi_ss_entry:
+	.cfi_startproc
+	.cfi_def_cfa_offset 16			# the operation, then the return address
+	pushf
+	.cfi_adjust_cfa_offset 8
+	BINCFI_PUSH %rax, %rcx, %rdx, %rsi, %rdi, %r8, %r9, %r10, %r11, %rbp
+	mov	%rsp, %rbp
+	.cfi_def_cfa_register rbp
+	mov	%rsi, %rdx
+	mov	%rdi, %rsi
+	mov	88(%rbp), %rdi			# the operation
+	lea	104(%rbp), %rcx			# the site's %rsp
+	and	$-16, %rsp
+	call	rt_ss_hook
+	mov	%rbp, %rsp
+	.cfi_def_cfa_register rsp
+	BINCFI_POP %rbp, %r11, %r10, %r9, %r8, %rdi, %rsi, %rdx, %rcx, %rax
+	popf
+	.cfi_adjust_cfa_offset -8
+	lea	8(%rsp), %rsp			# the operation
 	.cfi_adjust_cfa_offset -8
 	ret
 	.cfi_endproc
