@@ -1,6 +1,6 @@
 [project]
 name = "bincfi"
-version = "0.1.0"
+version = "0.2.0"
 description = "Control-flow integrity for x86-64 ELF binaries by static binary rewriting (a clean implementation of BinCFI, USENIX Security 2013, written from the paper)"
 readme = "README.md"
 license = "BSD-2-Clause AND 0BSD"
