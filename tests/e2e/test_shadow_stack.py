@@ -255,7 +255,7 @@ NEW_THREAD_SIGNAL_C = r"""
 #include <unistd.h>
 static volatile int entered, go;
 static void on_usr1(int s) { (void)s; entered = 1; while (!go) sched_yield(); }
-static int body(void *arg) { return (int)(long)arg; }
+static int body(void *arg) { while (!entered) sched_yield(); return (int)(long)arg; }  /* exit after the handler */
 __attribute__((noinline)) static void wait_entered(void) { while (!entered) sched_yield(); }
 int main(void) {
     cpu_set_t one;
@@ -289,7 +289,9 @@ def test_signal_to_a_new_thread(ss, tmp_path):
     # frame on the parent's shadow stack, and the parent's next return would find the frame's
     # entry on top. glibc's clone() blocks no signal (pthread_create does from glibc 2.32 on):
     # the thread is signalled as soon as clone returns, before it runs, and the parent returns
-    # from a function while the thread's handler runs.
+    # from a function while the thread's handler runs. The thread exits only after its handler
+    # ran: one scheduled before the parent's tgkill would otherwise be gone by then (seen on
+    # CI's AMD runners), and the parent would wait for the handler forever.
     (tmp_path / "newthread.c").write_text(NEW_THREAD_SIGNAL_C)
     prog = tmp_path / "newthread"
     subprocess.run(["gcc", "-O1", "-o", prog, tmp_path / "newthread.c"], check=True)

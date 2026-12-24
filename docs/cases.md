@@ -1908,7 +1908,9 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
 - **Test:** `test_shadow_stack::test_signal_to_a_new_thread`: glibc's `clone()`, the thread
   signalled as soon as `clone` returns, on one CPU, and the parent returning from a function
   while the thread's handler runs; fails without the fix on the host (glibc 2.39). The
-  rseq program on rocky8: 100 runs clean.
+  thread exits only after its handler ran: on CI's AMD runners the thread was sometimes
+  scheduled before the parent's `tgkill` and was gone by then, a race in the test, which
+  the original program has too. The rseq program on rocky8: 100 runs clean.
 - **Commit:** b2910dd.
 
 ### SS-12 A clone in a signal handler saves over the interrupted clone's SSP
