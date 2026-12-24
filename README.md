@@ -10,7 +10,8 @@ Control-flow integrity (CFI) for **x86-64 ELF** binaries, PIE and non-PIE, added
 This is a clean, from-scratch implementation of BinCFI (Mingwei Zhang and R. Sekar,
 "Control Flow Integrity for COTS Binaries", USENIX Security 2013). The original
 supported only 32-bit x86. This version targets current x86-64 Linux systems
-(developed on Ubuntu 24.04, glibc 2.39). It rewrites executables, all their shared
+(glibc 2.28 and later: RHEL 8 to 10, Debian 11 to 13, Ubuntu 20.04 to 26.04, Fedora and
+others). It rewrites executables, all their shared
 libraries, and the dynamic loader `ld.so`, and checks every indirect branch of the
 whole process against the paper's Bin-CFI policy.
 
@@ -53,8 +54,9 @@ Next: a software shadow stack for precise returns (M5c), on-demand rewriting thr
 
 ## Requirements and quick start
 
-- x86-64 Linux; tested on Ubuntu 24.04 (glibc 2.39, kernel 6.x).
-- Python 3.12 with [uv](https://docs.astral.sh/uv/); gcc and GNU binutils (`as`, `ld`).
+- x86-64 Linux with glibc 2.28 or later. Every glibc from 2.28 to 2.44 is tested, in 29
+  distribution releases ([docs/compat.md](docs/compat.md)); developed on Ubuntu 24.04.
+- Python 3.12 with [uv](https://docs.astral.sh/uv/); gcc and GNU binutils 2.30 or later (`as`, `ld`).
 
 ```bash
 uv sync                                    # create .venv and install dependencies

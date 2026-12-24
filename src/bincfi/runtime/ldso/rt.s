@@ -12,6 +12,8 @@
 # stack rt_init returns (the same, or above a `--argv0 A` it took off: docs/cases.md LDR-13).
 	.type	__bincfi_rt_start, @function
 __bincfi_rt_start:
+	.cfi_startproc
+	.cfi_undefined rip			# the outermost frame
 	mov	%rdx, %rbx			# callee-saved: survives rt_init
 	mov	%rsp, %rdi
 	and	$-16, %rsp
@@ -20,6 +22,49 @@ __bincfi_rt_start:
 	mov	%rbx, %rdx
 	xor	%ebx, %ebx			# the registers the kernel zeroed
 	jmp	__bincfi_rt_entry
+	.cfi_endproc
+
+# push and pop with their unwind rows: the slot of each saved register (an unwinder takes
+# the caller's %rbp from there; docs/cases.md LDR-17), dropped at the pop, where the slot
+# goes below %rsp and a signal frame may overwrite it
+.macro BINCFI_PUSH regs:vararg
+	.irp	r, \regs
+	push	\r
+	.cfi_adjust_cfa_offset 8
+	.cfi_rel_offset \r, 0
+	.endr
+.endm
+.macro BINCFI_POP regs:vararg
+	.irp	r, \regs
+	pop	\r
+	.cfi_adjust_cfa_offset -8
+	.cfi_restore \r
+	.endr
+.endm
+
+# The handler the kernel enters for every handler of a rewritten module (rt.c
+# sigaction_hook). rt_sig_enter shows a system call the generic hook makes as made at its site
+# (docs/cases.md LDR-18), and returns the handler's translation, entered with the frame as the kernel built it (%rsp at
+# the restorer's address, the handler's return address) and the registers as the kernel set
+# them (%rdi, %rsi, %rdx; %rax = 0), and %r10 as a libffi closure's entry expects it.
+	.type	__bincfi_sig_tramp, @function
+__bincfi_sig_tramp:
+	.cfi_startproc				# the return address is the restorer's (a signal frame)
+	BINCFI_PUSH %rdi, %rsi, %rdx, %rbp
+	mov	%rsp, %rbp
+	.cfi_def_cfa_register rbp
+	and	$-16, %rsp
+	lea	40(%rbp), %rsi			# the frame's ucontext, above the restorer's address
+	call	rt_sig_enter			# (%rdi = the signal)
+	mov	%rax, %r11			# the handler's translation
+	mov	%rdx, %r10			# a libffi closure's trampoline, else 0 (docs/cases.md LDR-21)
+	mov	%rbp, %rsp
+	.cfi_def_cfa_register rsp
+	BINCFI_POP %rbp, %rdx, %rsi, %rdi
+	xor	%eax, %eax
+	jmp	*%r11
+	.cfi_endproc
+
 
 # Cross-module dispatchers, called from every rewritten module's lookup routines (through
 # its link page) 128 bytes below their stack pointer. %rax = target in; translated target
@@ -29,28 +74,20 @@ __bincfi_rt_start:
 .macro BINCFI_DISPATCH name, cls
 	.type	\name, @function
 \name:
-	push	%rsi
-	push	%rdi
-	push	%r8
-	push	%r9
-	push	%r10
-	push	%r11
-	push	%rbp
+	.cfi_startproc
+	BINCFI_PUSH %rsi, %rdi, %r8, %r9, %r10, %r11, %rbp
 	mov	%rsp, %rbp
+	.cfi_def_cfa_register rbp
 	and	$-16, %rsp
 	mov	%rax, %rdi
 	mov	$\cls, %esi
 	lea	16(%rbp), %rdx			# the saved %r10
 	call	rt_dispatch
 	mov	%rbp, %rsp
-	pop	%rbp
-	pop	%r11
-	pop	%r10
-	pop	%r9
-	pop	%r8
-	pop	%rdi
-	pop	%rsi
+	.cfi_def_cfa_register rsp
+	BINCFI_POP %rbp, %r11, %r10, %r9, %r8, %rdi, %rsi
 	ret
+	.cfi_endproc
 .endm
 	BINCFI_DISPATCH __bincfi_dispatch_ret, 0
 	BINCFI_DISPATCH __bincfi_dispatch_call, 1
@@ -66,6 +103,7 @@ __bincfi_rt_start:
 # %rax and %r11 are free at a function's entry; __bincfi_ret preserves %rax and %rdx.
 	.balign	16
 __bincfi_vdso_tramp:
+	.cfi_startproc
 	.irp	i, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
 	.balign	16				# each entry is at most 11 bytes
 	mov	$\i, %r11d
@@ -74,12 +112,15 @@ __bincfi_vdso_tramp:
 .Lbincfi_vdso_common:				# %rsp = 8 mod 16, as at any function's entry
 	lea	__bincfi_rt_state+16(%rip), %rax	# rt.c struct state.vdso_fn
 	sub	$8, %rsp
+	.cfi_adjust_cfa_offset 8
 	call	*(%rax,%r11,8)
 	add	$8, %rsp			# (%rsp) = the caller's original return address
+	.cfi_adjust_cfa_offset -8
 	call	__bincfi_ret
 	.byte	0x0f, 0x1f, 0x80		# nopl: the site, for a violation report
 	.long	.Lbincfi_vdso_common-__bincfi_base
 	ret
+	.cfi_endproc
 
 # A clone-family child's first code in mode 1 (lookup.s __bincfi_clone_child jumps here
 # through the link page): rt_clone_child gives a thread its own ring, or a vfork child an
@@ -87,34 +128,22 @@ __bincfi_vdso_tramp:
 # Preserves every register and the flags.
 	.type	__bincfi_child_init, @function
 __bincfi_child_init:
+	.cfi_startproc
 	pushf
-	push	%rax
-	push	%rcx
-	push	%rdx
-	push	%rsi
-	push	%rdi
-	push	%r8
-	push	%r9
-	push	%r10
-	push	%r11
-	push	%rbp
+	.cfi_adjust_cfa_offset 8
+	BINCFI_PUSH %rax, %rcx, %rdx, %rsi, %rdi, %r8, %r9, %r10, %r11, %rbp
 	mov	%rsp, %rbp
+	.cfi_def_cfa_register rbp
 	mov	96(%rsp), %rdi			# the flags the site pushed (lookup.s BINCFI_CLONE)
 	and	$-16, %rsp
 	call	rt_clone_child
 	mov	%rbp, %rsp
-	pop	%rbp
-	pop	%r11
-	pop	%r10
-	pop	%r9
-	pop	%r8
-	pop	%rdi
-	pop	%rsi
-	pop	%rdx
-	pop	%rcx
-	pop	%rax
+	.cfi_def_cfa_register rsp
+	BINCFI_POP %rbp, %r11, %r10, %r9, %r8, %rdi, %rsi, %rdx, %rcx, %rax
 	popf
+	.cfi_adjust_cfa_offset -8
 	ret
+	.cfi_endproc
 
 # Replacements for ld.so's `syscall` instructions (openat, mmap, munmap, close), called
 # 128 bytes below the site's stack pointer. Same contract as `syscall`: arguments in %rdi,
@@ -122,26 +151,18 @@ __bincfi_child_init:
 .macro BINCFI_SYSHOOK name, fn
 	.type	\name, @function
 \name:
-	push	%rdi
-	push	%rsi
-	push	%rdx
-	push	%r8
-	push	%r9
-	push	%r10
-	push	%rbp
+	.cfi_startproc
+	BINCFI_PUSH %rdi, %rsi, %rdx, %r8, %r9, %r10, %rbp
 	mov	%rsp, %rbp
+	.cfi_def_cfa_register rbp
 	and	$-16, %rsp
 	mov	%r10, %rcx
 	call	\fn
 	mov	%rbp, %rsp
-	pop	%rbp
-	pop	%r10
-	pop	%r9
-	pop	%r8
-	pop	%rdx
-	pop	%rsi
-	pop	%rdi
+	.cfi_def_cfa_register rsp
+	BINCFI_POP %rbp, %r10, %r9, %r8, %rdx, %rsi, %rdi
 	ret
+	.cfi_endproc
 .endm
 	BINCFI_SYSHOOK __bincfi_sys_openat, rt_openat
 	BINCFI_SYSHOOK __bincfi_sys_mmap, rt_mmap
@@ -149,20 +170,31 @@ __bincfi_child_init:
 	BINCFI_SYSHOOK __bincfi_sys_close, rt_close
 
 # Every module's hooked system calls (lookup.s __bincfi_syscall jumps here through the link
-# page; ld.so's own execve calls its __bincfi_syscall too). The `syscall` contract, with the
-# number in %rax: rt_syscall(nr, a1, a2, a3, a4, a5, a6).
+# page; ld.so's own execve calls its __bincfi_syscall too), with the `syscall` contract and
+# the number in %rax. The system call itself is made here, at __bincfi_sys_plain, with the
+# site's registers but %rsp, %rcx and the flags, below its red zone and return address: for a
+# number rt_syscall does not handle (rt.c rt_followed; the sites whose number is not a
+# constant, among them the one glibc 2.41 and later make every cancellable system call at),
+# and for one it passes on unchanged (RT_PASS, -4096). A signal that interrupts it shows its
+# handler the site's state (rt.c rt_sig_enter). rt_syscall(nr, a1, a2, a3, a4, a5, a6) makes
+# the others. The kernel takes the number from %eax.
 	.type	__bincfi_sys_generic, @function
 __bincfi_sys_generic:
+	.cfi_startproc
 	cmp	$15, %eax
 	je	.Lbincfi_sigreturn
-	push	%rdi
-	push	%rsi
-	push	%rdx
-	push	%r8
-	push	%r9
-	push	%r10
-	push	%rbp
+	cmp	$384, %eax			# rt_followed's bits
+	jae	__bincfi_sys_plain
+	mov	%eax, %ecx
+	bt	%rcx, rt_followed(%rip)
+	jc	1f
+	.type	__bincfi_sys_plain, @function
+__bincfi_sys_plain:
+	syscall
+	ret
+1:	BINCFI_PUSH %rax, %rdi, %rsi, %rdx, %r8, %r9, %r10, %rbp
 	mov	%rsp, %rbp
+	.cfi_def_cfa_register rbp
 	and	$-16, %rsp
 	sub	$8, %rsp
 	push	%r9				# a6, on the stack
@@ -171,17 +203,22 @@ __bincfi_sys_generic:
 	mov	%rdx, %rcx
 	mov	%rsi, %rdx
 	mov	%rdi, %rsi
-	mov	%rax, %rdi
+	mov	%eax, %edi			# the number the kernel would see
 	call	rt_syscall
 	mov	%rbp, %rsp
-	pop	%rbp
-	pop	%r10
-	pop	%r9
-	pop	%r8
-	pop	%rdx
-	pop	%rsi
-	pop	%rdi
+	.cfi_def_cfa_register rsp
+	BINCFI_POP %rbp, %r10, %r9, %r8, %rdx, %rsi, %rdi
+	cmp	$-4096, %rax			# RT_PASS
+	je	2f
+	.cfi_remember_state
+	lea	8(%rsp), %rsp			# the number
+	.cfi_adjust_cfa_offset -8
 	ret
+	.cfi_restore_state
+2:	pop	%rax
+	.cfi_adjust_cfa_offset -8
+	jmp	__bincfi_sys_plain
+	.cfi_endproc
 	.balign 16
 
 # rt_sigreturn (15): the kernel reads the signal frame at %rsp, so the system call must be

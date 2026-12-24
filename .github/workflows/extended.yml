@@ -2,7 +2,8 @@
 # Long checks, weekly and on demand: all 35 app-suite scenarios (CI runs 15), and GNU
 # coreutils' and libstdc++'s own test suites, each test run as the original and as a whole
 # process under binCFI (both scripts exit 1 on any unexpected difference; a failure on both
-# sides is not one).
+# sides is not one); the default suite inside other distributions' roots (docs/compat.md:
+# tier 1 weekly, tier 2 on demand), with programs built against glibc 2.17.
 # Note: GitHub disables scheduled workflows after 60 days without repository activity.
 name: Extended checks
 
@@ -10,6 +11,12 @@ on:
   schedule:
     - cron: "17 3 * * 0" # Sundays 03:17 UTC
   workflow_dispatch:
+    inputs:
+      roots:
+        description: "Distribution roots to test (docs/compat.md): tier 1, tier 2 (Fedora 29-44), all, or none"
+        type: choice
+        options: ["1", "2", "all", "none"]
+        default: "1"
 
 permissions:
   contents: read
@@ -142,3 +149,53 @@ jobs:
             ~/.cache/bincfi/libstdcxx/bincfi.log
             ~/.cache/bincfi/libstdcxx/results.json
           if-no-files-found: ignore
+
+  roots-list:
+    runs-on: ubuntu-24.04
+    outputs:
+      roots: ${{ steps.list.outputs.roots }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: list
+        env:
+          TIER: ${{ github.event_name == 'workflow_dispatch' && inputs.roots || '1' }}
+        run: |
+          if [ "$TIER" = none ]; then echo 'roots=[]' >> "$GITHUB_OUTPUT"; exit 0; fi
+          echo "roots=$(python3 -I scripts/roots.py list --tier "$TIER" --json)" >> "$GITHUB_OUTPUT"
+
+  roots:
+    # Each root is the distribution's official image, unpacked and run under unshare + chroot
+    # with the checkout and a portable Python mounted (scripts/roots.py; no container runtime).
+    # The network is used to fetch it only; the tests themselves do not use it.
+    needs: roots-list
+    if: needs.roots-list.outputs.roots != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        root: ${{ fromJSON(needs.roots-list.outputs.roots) }}
+    env:
+      ROOT: ${{ matrix.root }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+      - name: Unprivileged user namespaces (Ubuntu 24.04 restricts them through AppArmor)
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Fetch the root and the glibc 2.17 build root
+        run: |
+          python3 -I scripts/roots.py fetch "$ROOT" manylinux2014
+          python3 -I scripts/roots.py venv
+          python3 -I scripts/roots.py list
+      - name: Corpus, built by the root's compilers
+        run: python3 -I scripts/roots.py run "$ROOT" -- make -C "$PWD/tests/corpus" -j"$(nproc)"
+      - name: Default suite inside the root
+        run: python3 -I scripts/roots.py pytest "$ROOT" -q -rfEs -p no:cacheprovider --durations=10
+      - name: Programs built against glibc 2.17 (manylinux2014), run in the root
+        run: |
+          python3 -I scripts/roots.py run manylinux2014 -- make -C "$PWD/tests/corpus" -j"$(nproc)" \
+            CONFIGS="gcc-pie-O0 gcc-pie-O2 gcc-nopie-O0 gcc-nopie-O2"
+          python3 -I scripts/roots.py pytest "$ROOT" --corpus-from manylinux2014 -q -rfE -p no:cacheprovider \
+            tests/e2e/test_rewrite_corpus.py tests/e2e/test_corpus_baseline.py tests/analysis/test_groundtruth.py

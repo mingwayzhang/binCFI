@@ -24,8 +24,8 @@
 4. Runs each test in fresh directories holding the data files it names (and its .in
    file on stdin for the interactive *_xin tests, which the DejaGnu harness skips): as the
    original program, and protected with BINCFI_UNINSTRUMENTED=deny, launched as `--launch`
-   says: `loader` runs `ld.so.cfi T` as `bincfi run` does (a static T is re-executed by the
-   loader's execve as its store copy, where glibc's loader can do that: 2.33 and RHEL 8), `direct` runs the test's store
+   says: `loader` runs `ld.so.cfi T` as `bincfi run` does (for a static T, the loader runs
+   its store copy when it opens T: docs/cases.md LDR-15), `direct` runs the test's store
    copy itself with argv[0] T (the kernel starts the loader from its PT_INTERP, a short
    /tmp symlink standing in for /lib64/ld-bincfi64.so.2), `both` does both. With
    --libs-only the program stays original, the mode is quiet and only `loader` applies. Compares exit status,
@@ -35,9 +35,8 @@
    apart: the original crashed at a bad transfer and the protected program stopped there
    too (a fault, or a CFI violation report: `crash-both`), and a loader launch that
    behaves as the original started the same way, `ld.so T` (`as ld.so T`: /proc/self/exe
-   and the initial stack are the loader's, and before glibc 2.33 ld.so cannot run a
-   static program). Most tests that fail in both runs are meant to: the debug-mode and *_neg tests
-   abort on purpose.
+   and the initial stack are the loader's). Most tests that fail in both runs are meant to:
+   the debug-mode and *_neg tests abort on purpose.
 
 Exit status 0 when every test behaves the same in both runs.
 """
@@ -91,11 +90,6 @@ KNOWN = {
 }
 # Differences in any launch that are not binCFI's doing.
 KNOWN_ANY = {
-    # A thread cancelled while it waits in pthread_cond_wait gets the cancellation as a
-    # signal, and binCFI cannot yet unwind past a signal frame (docs/usage.md, limitations):
-    # the thread ends without unwinding its C++ frames. With GCC < 12, whose
-    # condition_variable::wait is noexcept, the original calls std::terminate there.
-    "30_threads/condition_variable/members/103382.cc": "unwinding past a signal frame",
     # GCC < 12's regex scanner leaves _M_token unset for a '\0' outside ECMAScript
     # (regex_scanner.tcc, __glibcxx_assert(false) without assertions): the result depends
     # on stack contents.
@@ -105,6 +99,12 @@ KNOWN_ANY = {
     # aborts depends on the stack layout, which the environment's size and the executed
     # file's path (a store copy's) change.
     "23_containers/unordered_set/cons/self_move.cc": "use after free in an older self-move",
+    # GCC < 12's mask_array has no size check (the test expects that assertion): `m += v1`
+    # scans the mask of a destroyed temporary, past its end, for nonzero bytes and adds at
+    # the same offsets into v0. Whether that corrupts the heap depends on the heap's address:
+    # on Fedora 30 about 1 run in 10 crashes, the original and the copy alike, and none under
+    # `ld.so T` or `bincfi run`, where the heap follows ld.so's image.
+    "26_numerics/valarray/mask-7_neg.cc": "use after free in GCC < 12's mask_array",
     # Timing ratios: on Debian 11 (GCC 10) the original is at 88x of a 100x bound between a
     # wait through libstdc++ and clock_gettime, which binCFI slows, and an inline one.
     "30_threads/future/members/poll.cc": "timing ratio",

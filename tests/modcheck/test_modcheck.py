@@ -370,6 +370,68 @@ def test_rewritten_program_runs_as_it_is(progs, cfi_runtime, short_loader_path, 
     assert hijack.stderr.startswith(b"binCFI: CFI violation: icall at 0x"), hijack.stderr
 
 
+# Prints the pages inside the program's own span that nothing maps, and VmSize. A section
+# that is not loaded makes the file far longer than the image, so the copy's appended
+# segments (at the same offset from the image as in the file, docs/cases.md LDR-10) leave a
+# 4 MiB hole after the original segments.
+SPAN_MAIN = r"""
+#include <stdio.h>
+#include <string.h>
+__asm__(".section .pad,\"\",@progbits\n.fill 0x400000,1,0x55\n.previous");
+int main(void) {
+    char line[512], self[512] = "";
+    unsigned long lo = ~0UL, hi = 0, at = 0, unmapped = 0, span[512][2];
+    int n = 0;
+    FILE *f = fopen("/proc/self/maps", "r");
+    while (f && n < 512 && fgets(line, sizeof line, f)) {
+        char path[400] = "";
+        if (sscanf(line, "%lx-%lx %*s %*s %*s %*s %399s", &span[n][0], &span[n][1], path) < 2) continue;
+        if (!*self && *path == '/') strcpy(self, path);
+        if (*self && !strcmp(path, self)) { if (span[n][0] < lo) lo = span[n][0]; if (span[n][1] > hi) hi = span[n][1]; }
+        n++;
+    }
+    for (int i = 0, first = 1; i < n; i++) {
+        if (span[i][1] <= lo || span[i][0] >= hi) continue;
+        if (first) at = lo, first = 0;
+        if (span[i][0] > at) unmapped += span[i][0] - at;
+        if (span[i][1] > at) at = span[i][1];
+    }
+    if (at < hi) unmapped += hi - at;
+    long vm = 0;
+    FILE *st = fopen("/proc/self/status", "r");
+    while (st && fgets(line, sizeof line, st)) sscanf(line, "VmSize: %ld", &vm);
+    printf("unmapped %lu vm %ld\n", unmapped / 4096, vm);
+    return 0;
+}
+"""
+
+
+@pytest.mark.parametrize("pie", ["-no-pie", "-pie"])
+def test_both_launches_reserve_a_programs_holes(cfi_runtime, short_loader_path, tmp_path, pie):
+    """docs/cases.md LDR-9, LDR-26: no page inside the program's span is left unmapped, and
+    both launches use the same address space: the kernel's (rt_init reserves the holes) and
+    ld.so's, which reserves an ET_DYN image's holes itself but maps a non-PIE program segment
+    by segment (the runtime reserves them). coreutils' dd/no-allocate measures `ulimit -v`
+    through one launch and runs the program through the other."""
+    if shutil.which("gcc") is None:
+        pytest.skip("needs gcc")
+    (tmp_path / "span.c").write_text(SPAN_MAIN)
+    prog = tmp_path / "span"
+    pic = ["-fPIE"] if pie == "-pie" else []  # RHEL's gcc does not build PIE code by default
+    subprocess.run(["gcc", pie, *pic, "-O2", "-o", prog, tmp_path / "span.c"], check=True, capture_output=True)
+    cfi_runtime.put(prog)
+    exe = tmp_path / "span.cfi"
+    rewrite(prog, exe, interp=str(short_loader_path))
+    env = cfi_runtime.env(BINCFI_UNINSTRUMENTED="deny")
+    out = {}
+    for how, r in (("kernel", original(exe, env=env)), ("loader", cfi_runtime.run([prog], env=env))):
+        assert r.returncode == 0 and r.stderr == b"", (how, r)
+        _, unmapped, _, vm = r.stdout.split()
+        out[how] = int(unmapped), int(vm)
+    assert out["kernel"][0] == out["loader"][0] == 0, out
+    assert abs(out["kernel"][1] - out["loader"][1]) < 1024, out  # KiB; the hole is 4 MiB
+
+
 def test_installed_loader(progs, cfi_runtime, tmp_path):
     """With /lib64/ld-bincfi64.so.2 installed (`sudo bincfi install-loader`), a `bincfi
     rewrite` output with its default interpreter runs as `./host.cfi`."""

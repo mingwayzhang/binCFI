@@ -26,7 +26,6 @@ import pytest
 
 from bincfi import deploy
 from bincfi.rewrite.rewriter import rewrite
-from tests.system import LOADER
 
 PARENT = r"""
 #define _GNU_SOURCE
@@ -98,6 +97,10 @@ int main(int argc, char **argv) {
     } else if (!strcmp(how, "execvp")) {
         execvp(argv[2], argv + 2);
         printf("execvp: error %d\n", errno);
+    } else if (!strcmp(how, "cleared")) { /* as `env -i`: an empty environment */
+        char *none[] = {NULL};
+        execve(argv[2], argv + 2, none);
+        printf("cleared: error %d\n", errno);
     } else if (!strcmp(how, "exe")) {
         char buf[512];
         ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
@@ -156,7 +159,8 @@ __attribute__((used)) static const char tag[] = "another build";
 #endif
 
 int main(int argc, char **argv) {
-    const char *store = getenv("BINCFI_STORE");
+    /* The store, from the environment or, for a child with an empty one, `--store DIR` */
+    const char *store = argc > 2 && !strcmp(argv[1], "--store") ? argv[2] : getenv("BINCFI_STORE");
     FILE *f = fopen("/proc/self/maps", "r");
     char line[1024];
     int protected = 0;
@@ -329,13 +333,25 @@ def test_fork_during_executable_memory_updates(progs, cfi_runtime):
     assert (r.returncode, r.stdout) == (0, b"jitfork: 0 bad\n"), r
 
 
+@pytest.mark.parametrize("which", ["original", "copy"])
+def test_child_with_a_cleared_environment(progs, cfi_runtime, which):
+    """docs/cases.md LDR-16: a child started with an empty environment (`env -i`, coreutils'
+    env/env-null) is redirected because the parent's store has its copy; the parent tells its
+    loader that store, so its modules come from there although its environment names none.
+    The same for a rewritten copy started directly (its interpreter, the binCFI loader, is
+    not installed in roots: this loader runs it)."""
+    from bincfi import store as bstore
+
+    store = str(cfi_runtime.store)
+    child = progs.child if which == "original" else bstore.lookup(store, progs.child)
+    r = run(cfi_runtime, progs.parent, "cleared", child, "--store", store)
+    assert (r.returncode, r.stdout, r.stderr) == (0, f"child protected: {child} --store {store}\n".encode(), b""), r
+
+
 def test_ldso_runs_static_program_from_the_store(progs, cfi_runtime):
-    """docs/cases.md LDR-4: glibc's loader re-executes a static program by its path; the
-    binCFI loader's execve runs its store copy; without one, deny stops when the loader opens
-    it and warn runs it as it is."""
-    stock = subprocess.run([str(LOADER), progs.static_cached, "x"], capture_output=True, timeout=30, check=False)
-    if stock.returncode < 0:
-        pytest.skip("this glibc's own ld.so cannot run a static program (2.28 to 2.33 crash; RHEL 8's 2.28 can)")
+    """docs/cases.md LDR-4, LDR-15: the binCFI loader runs a static program's store copy when
+    it opens the program, on every glibc (2.34 and later execute it again by its path, earlier
+    ones crash on it); without one, deny stops it and warn runs it as it is."""
     r = run(cfi_runtime, progs.static_cached, "x")
     assert (r.returncode, r.stderr) == (0, b""), r
     assert r.stdout.decode().startswith("child protected:"), r

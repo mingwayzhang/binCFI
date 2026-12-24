@@ -165,6 +165,68 @@ inner3: mov $23, %eax
     assert a.branches[second.site] is BranchKind.IJ
 
 
+def test_jump_through_the_register_a_table_set(assemble):
+    """docs/cases.md JT-16: glibc 2.28 to 2.35's __memmove_ssse3 enters each shl_N block
+    through a table with %r9 = the block's own address, adds the offset of the block's loop
+    to %r9, subtracts 7 more for the prefetching loop when the copy is large, and jumps
+    through %r9 (also at each loop's end). Each such jump's targets are its own block's two
+    loops."""
+    src = (
+        "    .text\n"
+        + labels("dispatch", "blk0", "blk1", "blk2", "jmp1", "jmp2", "back1", "back2",
+                 "loop1_a", "loop1_b", "loop2_a", "loop2_b")
+        + FUNC.format("f_shl")
+        + """
+    lea .Lshl(%rip), %r11
+    cmp $2, %edi
+    ja .Lret
+    movslq (%r11,%rdi,4), %r9
+    lea (%r11,%r9), %r9
+dispatch:
+    jmp *%r9
+.Lret: ret
+blk0: mov $1, %eax
+    ret
+"""
+        + "".join(f"""
+blk{n}:
+    lea loop{n}_a-blk{n}(%r9), %r9
+    cmp %rcx, %rdx
+    jb 1f
+    lea loop{n}_b-loop{n}_a(%r9), %r9
+1:
+jmp{n}:
+    jmp *%r9
+    ud2
+loop{n}_b: prefetchnta 0x1c0(%rsi)
+loop{n}_a: sub $0x40, %rdx
+    movaps 0x{n}f(%rsi), %xmm1
+    lea 0x40(%rsi), %rsi
+    movaps %xmm1, (%rdi)
+    lea 0x40(%rdi), %rdi
+    jb .Ldone{n}
+back{n}:
+    jmp *%r9
+.Ldone{n}: ret
+""" for n in (1, 2))
+        + END
+        + """
+    .section .rodata
+    .p2align 2
+.Lshl: .long blk0-.Lshl, blk1-.Lshl, blk2-.Lshl
+    .text
+"""
+    )
+    a = analyze(ElfImage.from_path(assemble(src)))
+    img = a.image
+    for n in (1, 2):
+        loops = {sym(img, f"loop{n}_a"), sym(img, f"loop{n}_b")}
+        for site in (f"jmp{n}", f"back{n}"):
+            found = {t for jt in a.jump_tables if jt.site == sym(img, site) for t in jt.targets}
+            assert found == loops, site
+        assert loops <= a.targets.of_class(TargetClass.CC)
+
+
 def test_index_normalised_before_the_load(assemble):
     # glibc: `sub $3,%edx; cmp $0xa,%edx; ja; lea; movsxd; add; jmp`. The table base must not
     # absorb the -3; the bound applies to the normalised index.

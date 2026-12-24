@@ -29,7 +29,7 @@ from collections import deque
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 
-from bincfi.disasm.insn import LEGACY_PREFIXES, Flow, Insn, from_capstone, make_decoder, prefix_insn
+from bincfi.disasm.insn import LEGACY_PREFIXES, Flow, Insn, decode, make_decoder, prefix_insn
 from bincfi.elf import CodeRange, ElfImage
 
 
@@ -247,7 +247,7 @@ class Disassembler:
         if cached is not None:
             return cached
         code = self.image.read(start, end - start)
-        insns = [from_capstone(ci) for ci in self.md.disasm(code, start)]
+        insns = decode(self.md, code, start)
         pos = insns[-1].end if insns else start
         stopped: int | None = pos if pos < end else None
         if stopped is not None:

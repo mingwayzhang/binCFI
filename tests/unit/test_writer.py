@@ -90,3 +90,33 @@ def test_atomic_write_preserves_mode(tmp_path):
     writer.write_file(dst, b"abc", 0o755)
     assert dst.read_bytes() == b"abc" and (dst.stat().st_mode & 0o777) == 0o755
     assert [p.name for p in tmp_path.iterdir()] == ["f"]  # no temporary file left behind
+
+
+@pytest.mark.parametrize("marker", ["executable", "missing", "read-write"])
+def test_copies_never_ask_for_an_executable_stack(tmp_path, assemble, marker):
+    """docs/cases.md LDR-24: a copy's PT_GNU_STACK has no PF_X, and one is added if the
+    original had none (glibc takes a missing one as executable). Thread stacks would
+    otherwise be mapped executable, which deny mode refuses, and kernels before 5.8 would set
+    READ_IMPLIES_EXEC for the program."""
+    from bincfi.rewrite.rewriter import rewrite
+
+    elf = assemble("\t.globl _start\n_start:\n\tmov $60, %eax\n\txor %edi, %edi\n\tsyscall\n", kind="exec")
+    data = bytearray(elf.read_bytes())
+    phoff, phnum = int.from_bytes(data[32:40], "little"), int.from_bytes(data[56:58], "little")
+    for i in range(phnum):
+        at = phoff + i * writer.PHDR.size
+        p = list(writer.PHDR.unpack_from(data, at))
+        if p[0] == writer.PT_GNU_STACK:
+            if marker == "executable":
+                p[1] |= C.PF_X
+            elif marker == "missing":
+                p[0] = 0  # PT_NULL: ignored by the kernel and ld.so
+            writer.PHDR.pack_into(data, at, *p)
+    original = tmp_path / "prog"
+    original.write_bytes(bytes(data))
+    original.chmod(0o755)
+    before = [s for s in ElfImage.from_path(original).segments if s.type == "PT_GNU_STACK"]
+    assert len(before) == (marker != "missing")
+    rewrite(original, tmp_path / "copy")
+    after = [s for s in ElfImage.from_path(tmp_path / "copy").segments if s.type == "PT_GNU_STACK"]
+    assert len(after) == 1 and after[0].flags == C.PF_R | C.PF_W, after

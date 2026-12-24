@@ -7,15 +7,81 @@ binCFI changes no system call in the kernel and installs no seccomp filter. It h
 | Where | Which | Handler | Since |
 |---|---|---|---|
 | the loader (ld.so) | `openat`, `mmap`, `munmap`, `close` | `rt_openat`, `rt_mmap`, `rt_munmap`, `rt_close` | M3/M4 |
-| every rewritten module (libc, the program, all libraries; ld.so only for `execve`/`execveat`) | `execve`, `execveat`, `readlink`, `readlinkat`, `open`, `openat`, `mmap`, `mprotect`, `pkey_mprotect`, `munmap`; `rt_sigaction`, `rt_sigreturn` (format 6); `exit`, `arch_prctl` (format 7); and any site whose number is not a constant | `rt_syscall` | M5 |
+| every rewritten module (libc, the program, all libraries; ld.so only for `execve`/`execveat` and `rseq`) | `execve`, `execveat`, `readlink`, `readlinkat`, `open`, `openat`, `mmap`, `mprotect`, `pkey_mprotect`, `munmap`; `rt_sigaction`, `rt_sigreturn` (format 6); `exit`, `arch_prctl` (format 7); `prctl`, `personality`, `rseq` (M5e part 2); and any site whose number is not a constant | `rt_syscall` | M5 |
 | every rewritten module | `clone`, `vfork`, `clone3` (also with a number that is not a constant) | inline at the site (`lookup.s` `BINCFI_CLONE`), then rt.c `rt_clone_child` in the child | M5c |
+
+## 0. Code addresses between a process and the kernel
+
+Decided 2026-12-23 (M5e part 2). Every way a code address passes between a rewritten process and the kernel, and what binCFI does with it.
+
+**Rules:**
+1. The kernel only ever jumps into binCFI code: a translation or a loader wrapper. Never into original code, which is not executable (format 6).
+2. An original code address the program gives the kernel for later use is checked as a code pointer of the right class, against the MTTs, as an indirect transfer to it would be.
+3. An address the kernel hands back (captured) is never trusted as a target.
+4. What binCFI cannot follow fails closed (refused, or a violation) and is reported. It never runs unchecked, and is never silently wrong.
+
+The two MTTs (RET: RA, EH, CK, CC; CALL: ES, CK, CC) are the only tables any check uses. `.bincfi.map`, the (original, translated) pair of every instruction, is an **unloaded** section: it is in the file for tools (gdb, M7), in no `PT_LOAD`, and never read by the runtime.
+
+### Addresses the program gives the kernel
+
+The kernel enters user code only at signal delivery, signal return, an rseq abort, exec, the instruction after a `syscall` (clone, vfork, restarts), and a RIP set by a tracer. Every case:
+
+| # | Interface | What binCFI does | Status |
+|---|---|---|---|
+| A1 | `rt_sigaction` handler | The kernel gets the loader trampoline (`__bincfi_sig_tramp`), which enters the handler's translation. The handler must be a CALL-class target. A libffi closure (a ctypes callback) is entered with its `%r10`, kept per signal. `oldact` returns the program's address. | done; libffi closures: M5e part 2 |
+| A2 | `sa_restorer` | Passed as it is: the kernel only pushes it as the handler's return address. The handler's checked `ret` translates it (RET table). | done; M5d pushes its shadow-stack entry |
+| A3 | `rt_sigreturn` RIP | A translated RIP stays. An original RIP must be a CALL or RET target, and becomes its translation; or it is a generic system-call site the trampoline showed (A3a). Any other original address stays, and faults. | M5e part 2; M5d: a translated RIP must be the one the kernel saved (signal-frame token), against SROP |
+| A3a | glibc 2.41+ cancellation | glibc cancels a blocked thread only if the interrupted RIP is inside its own `__syscall_cancel_arch`. A call the generic hook makes at `__bincfi_sys_plain` is shown as made at its site, found in a per-module table of generic-hook sites (cases.md LDR-18). | M5e part 2 (the site table) |
+| A4 | rseq critical sections | Supported with translated descriptors: the range is translated, and the abort address is the translated abort handler, with the signature before it. See "rseq" below (cases.md LDR-25). | M5e part 2 |
+| A5 | `prctl(PR_SET_SYSCALL_USER_DISPATCH)` | Refused (`EINVAL`) with a report, in every mode. binCFI makes system calls from its own addresses, so the program's SIGSYS handler would get binCFI's calls. | M5e part 2 |
+| A6 | seccomp filters that read `instruction_pointer` | Not followed: calls run at their translations or in binCFI's code, so a filter that allows a call from one instruction refuses it (fails closed): `SECCOMP_RET_ERRNO` gives its error, `SECCOMP_RET_TRAP` sends the program's handler a SIGSYS whose `si_call_addr` is the translated address (B3). M7's seccomp hook will warn about such filters. | documented, tested |
+| A7 | exec: `e_entry`, `PT_INTERP`, `AT_ENTRY` | Static copies and ld.so's copy have a translated `e_entry`; their entry stub gives the program the original entry in `AT_ENTRY` (cases.md LDR-1), a code pointer (CK) like any other. A dynamic program's entry is reached through ld.so's checked jump, which goes to its translation. | done |
+| A8 | `clone`, `clone3`, `vfork` | No address: the child resumes after the `syscall`, which stays at its site (§5b). glibc calls the thread function through a checked call. | done |
+| A9 | ptrace on a rewritten process | A tracer sees translated addresses. Breakpoints written into original code are never hit, and a RIP set to an original address faults. | documented, tested; debugging: M7 |
+| A10 | uprobes, USDT, perf probes | Never fire: the process maps the copy, whose original code never runs. | documented, tested (as root); M7 |
+| A11 | memory the kernel makes executable | `mmap`/`mprotect`/`pkey_mprotect` with `PROT_EXEC`: §5. `shmat(SHM_EXEC)`, `mremap`, executable stacks: not registered, so a transfer there is a violation (tested). `personality(READ_IMPLIES_EXEC)` is stripped, with a warning unless `quiet` (cases.md LDR-23); a 64-bit exec clears it, and no copy is marked as needing an executable stack, for which kernels before 5.8 would set it at exec (LDR-24). So original code stays non-executable. | `READ_IMPLIES_EXEC`, stack markers: M5e part 2; the rest done |
+| A12 | the vDSO | Only its exported functions, through loader trampolines (cases.md LDR-5). `__vdso_sgx_enter_enclave` is left out (it takes a callback): a call to it is a violation, as is one into the vsyscall page. | done, tested |
+
+### Addresses the kernel hands back
+
+| # | Where | What the program sees | Status |
+|---|---|---|---|
+| B1 | the interrupted RIP in a signal frame | The translated address: translated code, a stub, a lookup routine or the runtime. Each copy carries translated FDEs and LSDAs, and binCFI's own code has FDEs, so libgcc unwinds through signal frames (backtraces, exceptions thrown by handlers, the destructors of a cancelled thread). The only exception is a generic-hook system call, shown at its site (A3a). Return addresses above the interrupted frame are original, as always. | M5e part 2 (replaces LDR-17's per-instruction mapping) |
+| B2 | `si_addr` of SIGILL, SIGFPE, SIGTRAP | The translated address of the instruction, like B1. | documented |
+| B3 | `si_call_addr` of SIGSYS | A binCFI address, equal to the frame's RIP (A5, A6). | documented, tested |
+| B4 | `%rcx` after `syscall` | A binCFI address. The ABI says the register is clobbered. | documented |
+| B5 | restarted system calls | The kernel runs the `syscall` instruction again, at RIP−2, with `restart_syscall` (219) for a restart block. Every `syscall` binCFI makes can run again with the site's registers: copied sites, `BINCFI_CLONE`, `__bincfi_sys_plain`, rt.c's own. | done |
+| B6 | core dumps, `/proc/PID/stat` and `syscall`, perf samples, ptrace registers | Translated addresses. | documented; tooling: M7 |
+
+`dladdr` and crash reporters name binCFI's code for the interrupted address (B1, B2), and the frames above it correctly.
+
+### rseq
+
+- **How it works:**
+  - The program stores a descriptor's address (version, flags, start_ip, post_commit_offset, abort_ip) into its thread's rseq area, with a plain store.
+  - When the kernel preempts, migrates or signals the thread, it checks the RIP against [start_ip, start_ip + post_commit_offset). If it is inside, the kernel checks that the 4 bytes before abort_ip are the registered signature, and sets RIP = abort_ip.
+  - Under binCFI the RIP is translated, so an original range never contains it. Current kernels (the reworked `rseq_update_user_cs`) then clear the descriptor without any check. A descriptor binCFI missed would make its section silently non-atomic, so missed descriptors are caught at rewrite time.
+- **At rewrite time** (`rewrite/rseq.py`; cases.md LDR-25):
+  - **Abort handlers:** the code-pointer targets (CK) with RSEQ_SIG (0x53053053, the x86-64 signature of glibc and librseq) in the 4 bytes before them.
+  - **Descriptors:** data records that name an abort handler as abort_ip, with version 0, start_ip and start_ip + post_commit_offset at instruction boundaries, and abort_ip outside the range.
+  - **Translated descriptors** live in the module's link page, from offset 2048, at their distances from the first descriptor (so the descriptors keep their relative places):
+    - start' is the translation of start_ip;
+    - post_commit' is the length of the section's translation;
+    - abort' is the translation of the abort handler, which the copy precedes with RSEQ_SIG (jumped over).
+    
+    The rewriter writes them module-relative. The loader adds the load base when it fills the link page, before sealing it (rt.c `fill_link`).
+  - **Redirection:** every operand that takes exactly a descriptor's address takes its translation's instead: a rip-relative `lea`, and in position-dependent code an immediate or a `lea` displacement, which may index the descriptors (cases.md LDR-27). Code that reads or writes a descriptor, or addresses a field inside one, is refused. A data word pointing at a descriptor is allowed only in `__rseq_cs_ptr_array`, a list for tools.
+  - **Sections translate one for one:** no calls, system calls or indirect branches, and nothing (no call stub) is placed inside a section's translation. So the kernel's range covers exactly the section, and an abort sees the original state.
+  - **Completeness:** an abort handler that no descriptor in data names, or whose address code takes, means a descriptor built at run time. The module is refused, with a report, rather than left silently non-atomic.
+  - **RSEQ_SIG** appears in the executable segment only before translated abort handlers. A copied `mov $RSEQ_SIG, %reg` (glibc's registration) becomes `mov $(RSEQ_SIG-1), %reg; lea 1(%reg), %reg`, and `ud0`/`ud1` become `ud2` (librseq puts the signature in `ud1`'s operand). rt.c never encodes it. The rewriter reports any other occurrence. So a forged descriptor can send the kernel only to a translated abort handler; the original code is not executable.
+- **At run time:** the `rseq` system call (334) is followed in every module and in ld.so (glibc 2.35 and later register the main thread there). Registrations with RSEQ_SIG pass. Another signature gets `ENOSYS`, with a warning unless `quiet`, and the program does without rseq.
 
 ## 1. How a site is chosen and called
 
 - **Number.** A site's number is the last `mov $n` to `%eax`/`%rax`, or `xor %eax,%eax` (n = 0), in the same straight-line run before the `syscall` (`ldso.syscall_numbers`). If no constant is found, as in glibc's `syscall()` and its futex wrappers, the site is hooked as "unknown". In libc about 50 of 565 sites are hooked; the rest are copied unchanged and cost nothing.
 - **Call path.** A hooked site becomes `lea -128(%rsp),%rsp; call __bincfi_syscall; lea 128(%rsp),%rsp`, which keeps the red zone intact. Each module has its own `__bincfi_syscall` stub (`lookup.s`). The stub reads **link-page slot 32**:
   - null, because the module was not loaded by the binCFI loader: it makes the plain `syscall` and returns, so behaviour is as before (`rt_sigreturn` first drops the stub's own frame: the kernel reads the signal frame at `%rsp`). Since format 6 a copy under another loader faults before it gets here; the slot can still be emptied at run time (§9, hole 1);
-  - otherwise: it jumps to `__bincfi_sys_generic` (`rt.s`), which moves the registers into the C calling convention and calls `rt_syscall(nr, a1..a6)`.
+  - otherwise: it jumps to `__bincfi_sys_generic` (`rt.s`). For a number `rt_syscall` handles (`rt_followed`, the table above), it moves the registers into the C calling convention and calls `rt_syscall(nr, a1..a6)`, which handles the call or returns `RT_PASS` to pass it on unchanged. Every other call is made by `rt.s` itself, at one instruction (`__bincfi_sys_plain`), with the site's registers except `%rsp`, `%rcx` and the flags. That covers numbers `rt_syscall` does not handle (glibc 2.41 and later make every cancellable call at one such site, `__syscall_cancel_arch`) and calls it passes on. A signal that interrupts it is shown to its handler as the site's own state (§5a; cases.md LDR-18). The number is taken from `%eax`, as the kernel takes it.
 - Register contract: the kernel's own. `%rax` returns the result or `-errno`, and `%rcx`/`%r11` are clobbered, so callers see what a real `syscall` would give them.
 - **ld.so's own sites.** `openat`/`mmap`/`munmap`/`close` call `__bincfi_sys_<name>` hooks directly, the M3 mechanism; its `execve`/`execveat` use the generic path.
 
@@ -23,7 +89,7 @@ binCFI changes no system call in the kernel and installs no seccomp filter. It h
 
 | Call | What binCFI does |
 |---|---|
-| `openat` (`rt_openat`) | Real `openat` first. If the file is ELF, it reads the build-id and looks up `<store>/f7/<2hex>/<rest>`. If a copy is found (regular file, owned by the user or root, not group- or other-writable, matching build-id in its binCFI header), it is `dup3`ed over the same fd: ld.so maps the rewritten copy while `l_name` keeps the original path. If not, the fd is recorded as *original*. While ld.so runs as the program, the first ELF it opens is the program, and its `/proc/self/fd/N` name is saved (§4). |
+| `openat` (`rt_openat`) | Real `openat` first. If the file is ELF, it reads the build-id and looks up `<store>/f8/<2hex>/<rest>`. If a copy is found (regular file, owned by the user or root, not group- or other-writable, matching build-id in its binCFI header), it is `dup3`ed over the same fd: ld.so maps the rewritten copy while `l_name` keeps the original path. If not, the fd is recorded as *original*. While ld.so runs as the program, the first ELF it opens is the program, and its `/proc/self/fd/N` name is saved (§4). |
 | `mmap` (`rt_mmap`) | A mapping of a recorded fd registers the module in the GTT: a rewritten module with its tables, an original one as `K_ORIGINAL`. Mapping the writable segment also fills the module's link page (lookup routines, slot 32). Originals follow the mode: `deny` exits 127 ("denied: not instrumented") **before** mapping; `warn` warns once per path; `quiet` says nothing. Since format 6 a mapped original faults at its first transfer to or from rewritten code. |
 | `munmap` (`rt_munmap`) | Real `munmap`, then the range is removed from the GTT (`dlclose`). |
 | `close` (`rt_close`) | The fd's record is dropped. |
@@ -39,11 +105,11 @@ binCFI changes no system call in the kernel and installs no seccomp filter. It h
 
 | Target | Action |
 |---|---|
-| not ELF, or ELF with a non-system interpreter, or already rewritten (`PT_BINCFI`) | execve as is |
+| not ELF, or ELF with a non-system interpreter (not rewritten) | execve as is |
 | set-id file (mode 06000) or file capabilities (`security.capability` xattr) | execve as is, in every mode, with a warning unless `quiet` ("set-id or capabilities"). Running it through the loader would drop its privileges. |
-| dynamic, with a system interpreter (`/lib64/ld-linux-x86-64.so.2` and its 3 other spellings), with a store copy (or already rewritten) | `execve(loader, [loader, "--argv0", argv[0], path, argv[1..]])`, the same launch as `bincfi run`, so the store copy and the mode apply to the child and its libraries. For a script: `[loader, --argv0, interp, interp, (arg), path, argv[1..]]`. |
+| dynamic, with a system interpreter (`/lib64/ld-linux-x86-64.so.2` and its 3 other spellings) and a store copy, or already rewritten (`PT_BINCFI`, whatever its interpreter) | `execve(loader, [loader, "--bincfi-store", store, "--argv0", argv[0], path, argv[1..]])`, the same launch as `bincfi run`, so the store copy and the mode apply to the child and its libraries; the store is the parent's, whatever the child's environment says (cases.md LDR-16). For a script: `[loader, --bincfi-store, store, --argv0, interp, interp, (arg), path, argv[1..]]`. |
 | dynamic, with a system interpreter, without a store copy | execve as is (the system loader and original libraries), in every mode, with a warning unless `quiet` ("not in the store"). Under the binCFI loader it would be an original among rewritten libraries, and its first call into one would fault (format 6). |
-| the system ld.so itself (build-id equal to the one this loader was made from), e.g. `ldd` | this loader, argv unchanged |
+| the system ld.so itself (build-id equal to the one this loader was made from), e.g. `ldd` | this loader, argv unchanged but for `--bincfi-store store` after argv[0] |
 | static (no `PT_INTERP`) with a store copy | `execve(copy, argv)` |
 | static without a store copy | execve as is, as for set-id ("static, not in the store") |
 
@@ -82,12 +148,13 @@ Matching is on the literal path string: `openat(fd_of_/proc/self, "exe")` and re
 
 ## 5a. Signals: `rt_sigaction`, `rt_sigreturn` (format 6)
 
-A rewritten module's original code is not executable, so the kernel must never enter it (cases.md LDR-6).
+A rewritten module's original code is not executable, so the kernel must never enter it (cases.md LDR-6). Handlers see the interrupted RIP as the kernel saved it, a translated address, and every copy carries translated FDEs that describe it (§0, B1 and F; cases.md LDR-17).
 
 | Call | What binCFI does |
 |---|---|
-| `rt_sigaction` | A handler that is a user address (not `SIG_DFL`/`SIG_IGN`, and not `SIG_ERR` or another value with bit 63 set, which is passed through and faults at delivery as in the original) must be a CALL-class target; the kernel gets its translation, and the original and the translation are kept per signal (1–64) in the state, under the update lock. `oldact` returns the address the program gave. Anything else (not a target, a libffi closure, which needs `%r10`) is a violation ("CFI violation: signal handler to 0x…"). `sa_restorer` is passed as it is: it is the handler's return address, which the handler's checked `ret` translates. |
-| `rt_sigreturn` | Made at the site's own stack pointer, where the kernel reads the signal frame: the generic hook drops its frame, translates the frame's RIP if a handler set it to an original address in a rewritten module (CALL, then RET table; a translated RIP stays), and makes the call. |
+| `rt_sigaction` | A handler that is a user address must be a CALL-class target. That excludes `SIG_DFL`/`SIG_IGN`, and `SIG_ERR` or any other value with bit 63 set, which is passed through and faults at delivery as in the original. The kernel gets the loader's trampoline (`rt.s` `__bincfi_sig_tramp`). The handler's original address and translation are kept per signal (1–64) in the state, under the update lock, and written before the system call. `oldact` returns the address the program gave. Anything else is a violation ("CFI violation: signal handler to 0x…"): an address that is not a target. A libffi closure (a ctypes callback) is a CALL-class target through the dispatcher, which also gives the `%r10` its trampoline would set: that value is kept per signal too, and the loader's trampoline sets `%r10` before entering the handler (cases.md LDR-21). `sa_restorer` is passed as it is: it is the handler's return address, which the handler's checked `ret` translates. |
+| delivery | The trampoline calls `rt_sig_enter` with the kernel's frame, then enters the handler's translation with the frame as the kernel built it. `rt_sig_enter` changes only a RIP at `__bincfi_sys_plain`'s `syscall` (or after it): it becomes the site's `syscall` (or the next instruction), with the site's `%rsp` and `%rcx`, found through the module's site table by the return address at `%rsp` (§1; cases.md LDR-18). So glibc 2.41's cancellation check holds. Every other RIP stays translated: libgcc unwinds through the signal frame with the copy's translated FDEs (LDR-17). |
+| `rt_sigreturn` | Made at the site's own stack pointer, where the kernel reads the signal frame: the generic hook drops its frame, translates the frame's RIP, and makes the call. A translated RIP stays. An original address in a rewritten module resumes at its translation if it is a generic-hook site or the instruction after one (what `rt_sig_enter` showed), or a CALL or RET target (a function, a label a handler set; §0, A3). Any other original address stays, and faults: the original code is not executable. |
 
 Signals arriving while a vfork or posix_spawn child resets its handlers to `SIG_DFL` write nothing (only an address is recorded).
 
@@ -115,9 +182,9 @@ Raw `clone` in code binCFI did not rewrite would give a thread its parent's ring
 
 - Calls from code binCFI did not rewrite: uninstrumented libraries in `warn` mode, JIT code making raw `syscall`s. These are not intercepted.
 - `fork`, `vfork`, `clone`, `clone3`: only the shadow stack's work at the site (§5b); the GTT needs nothing beyond §6.
-- `rt_sigaction`/`rt_sigreturn` only translate handler addresses and the resumed RIP (§5a); binCFI installs no signal handler of its own. SROP (forged signal frames) and `ptrace` are out of scope (§9). `process_vm_writev` respects page protection.
+- `rt_sigaction`/`rt_sigreturn` only translate handler addresses and the resumed state, and show a generic-hook system call at its site (§5a). SROP (forged signal frames) and `ptrace` are out of scope (§9). `process_vm_writev` respects page protection.
 - `io_uring`, writes to `/proc/self/mem`, `madvise`, `mremap`, `shmat`, `seccomp`: not checked yet; planned for M7 (§9).
-- Executable memory made by `mremap`, `shmat(SHM_EXEC)` or `personality(READ_IMPLIES_EXEC)`: not registered. This fails closed: transfers into such memory are violations.
+- Executable memory made by `mremap` or `shmat(SHM_EXEC)`: not registered. This fails closed: transfers into such memory are violations. (`personality(READ_IMPLIES_EXEC)` is stripped: §0, A11.)
 - `mprotect` that removes `PROT_EXEC` from a `K_ANON` range: the entry stays until `munmap`. This is harmless, because the CPU faults on executing it anyway.
 - The GTT holds 512 entries. A JIT making many separate regions fills it ("too many modules; not tracked"), and calls into the untracked regions are violations.
 
@@ -127,7 +194,7 @@ binCFI's job is to protect **the process itself**: control flow inside it cannot
 
 1. **A failed redirect falls back to the original exec**, in every mode (§3 step 5). If the loader or the store copy can't be executed (deleted, `E2BIG`, `ENOEXEC`), the child runs as it is, unprotected, even in `deny`.
 2. **An empty loader path skips redirection** without a warning (§3, "Loader path"). Dynamic children then run as they are.
-3. **A child started with a cleared environment** (`env -i`, `execle` with a minimal environment) does not inherit `BINCFI_UNINSTRUMENTED`, `BINCFI_STORE` or `BINCFI_FOLLOW_EXEC`. It runs with the defaults: `warn`, `follow`, and the store found from `$XDG_CACHE_HOME` or `$HOME`. The parent still redirects it when the parent's store has its copy; if the child's environment names no store (no `HOME`), its libraries load as originals and it faults at its first call into one (coreutils `env/env-null`, a known difference in `scripts/coreutils_check.py`).
+3. **A child started with a cleared environment** (`env -i`, `execle` with a minimal environment) does not inherit `BINCFI_UNINSTRUMENTED` or `BINCFI_FOLLOW_EXEC`: it runs with the defaults, `warn` and `follow`. Its store is the parent's: the parent redirects it because its store has the child's copy, and passes that store to the child's loader (`--bincfi-store DIR`, taken off the argument vector at start-up; cases.md LDR-16), whatever the child's environment says.
 4. **Children binCFI cannot protect run as they are, in every mode:** no store copy, static without one, set-id or file capabilities, `execveat` relative to a directory fd and `fexecve` (`AT_EMPTY_PATH`). `warn` and `deny` print one warning each, `quiet` nothing.
 5. **`/proc/self/exe` in a direct launch** (`./prog.cfi`, kernel `PT_INTERP`) names the rewritten file, because the kernel answers and binCFI doesn't redirect it (§4). Programs that checksum themselves, or read a payload appended to their own file (PyInstaller, makeself archives), see the rewritten copy. Through the loader (`bincfi run`, followed children) the name is the original.
 

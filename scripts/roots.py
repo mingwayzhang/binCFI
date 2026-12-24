@@ -2,12 +2,12 @@
 # SPDX-License-Identifier: BSD-2-Clause
 """Distribution roots: binCFI on every glibc from 2.28 to the current one (M5e, docs/compat.md).
 
-    uv run scripts/roots.py list
+    uv run scripts/roots.py list [--tier 0|1|2|all] [--json]
     uv run scripts/roots.py fetch NAME... | --tier 1|2|all
     uv run scripts/roots.py extras NAME... | --tier 1|2|all
-    uv run scripts/roots.py venv
-    uv run scripts/roots.py run NAME [-- CMD...]
-    uv run scripts/roots.py pytest NAME [PYTEST ARGS...]
+    uv run scripts/roots.py venv            (BINCFI_ROOTS_VENV: where; default BINCFI_ROOTS/_venv)
+    uv run scripts/roots.py run NAME [--corpus-from OTHER] [-- CMD...]
+    uv run scripts/roots.py pytest NAME [--corpus-from OTHER] [PYTEST ARGS...]
 
 A root is the file system of a distribution release, unpacked from its official container
 image into BINCFI_ROOTS (default ~/.cache/bincfi/roots, outside the repository), with that
@@ -33,6 +33,11 @@ release's compilers installed from its own repositories:
 
 Tier 1 is the releases users run (each with its own glibc patches, GCC and build flags);
 tier 2 is Fedora 29-44, one release per glibc version from 2.28 (with fedora45 in tier 1).
+Build roots (tier 0, fetched by name only) only build programs for the others to run:
+manylinux2014 (CentOS 7's glibc 2.17 headers, GCC 10 from devtoolset, the toolchain already
+in the image; its PATH comes from the image's configuration). `--corpus-from OTHER` mounts
+OTHER's corpus build instead of the root's own: programs built against an older glibc, by
+an older compiler, rewritten and run on a newer one (M5e, old-built programs).
 """
 
 from __future__ import annotations
@@ -75,7 +80,7 @@ EXTRAS = {
 class Root:
     name: str
     image: str
-    pm: str  # apt, dnf or zypper
+    pm: str  # apt, dnf, zypper, or none (a build root whose image has its toolchain)
     tier: int
     repos: tuple[str, ...] = ()  # extra repositories to enable (dnf)
     archive: str = ""  # mirror for an end-of-life release, used when the normal one fails
@@ -98,6 +103,7 @@ ROOTS = [
     Root("leap15.6", "docker.io/opensuse/leap:15.6", "zypper", 1),
     Root("fedora45", "docker.io/library/fedora:45", "dnf", 1),
     *[Root(f"fedora{v}", f"docker.io/library/fedora:{v}", "dnf", 2, archive=FEDORA_ARCHIVE) for v in range(29, 45)],
+    Root("manylinux2014", "quay.io/pypa/manylinux2014_x86_64:latest", "none", 0),
 ]
 BY_NAME = {r.name: r for r in ROOTS}
 
@@ -119,7 +125,9 @@ def record_path(name: str) -> Path:
 
 
 def venv_path() -> Path:
-    return roots_dir() / "_venv"
+    """BINCFI_ROOTS_VENV, or _venv beside the roots. An environment is made from one checkout
+    (editable): a copy of the checkout, run while the original changes, needs its own."""
+    return Path(os.environ.get("BINCFI_ROOTS_VENV") or roots_dir() / "_venv")
 
 
 # -- registry ---------------------------------------------------------------------------------
@@ -476,18 +484,27 @@ def fetch(r: Root, keep: bool = False) -> None:
     shutil.copyfile("/etc/resolv.conf", resolv)
     (root / "tmp").mkdir(exist_ok=True)
     os.chmod(root / "tmp", 0o1777)
-    put_ignore_chown(root)
-    preload = {"LD_PRELOAD": IGNORE_CHOWN}
-    ok = shell_in_root(r.name, install_script(r, False), env=preload).returncode == 0
-    if not ok and r.archive:
-        print(f"{r.name}: retrying with the archive mirror", flush=True)
-        ok = shell_in_root(r.name, install_script(r, True), env=preload).returncode == 0
-    (root / IGNORE_CHOWN.lstrip("/")).unlink()
-    if not ok:
-        raise SystemExit(f"{r.name}: installing the toolchain failed")
+    image_path = ""
+    if r.pm == "none":  # a build root: the image has its toolchain, on the image's own PATH
+        cfg = manifest["config"]["digest"]
+        with open(reg.blob(cfg, blobs / cfg.replace(":", "-"))) as f:
+            env = json.load(f).get("config", {}).get("Env") or []
+        image_path = next((e[5:] for e in env if e.startswith("PATH=")), "")
+    else:
+        put_ignore_chown(root)
+        preload = {"LD_PRELOAD": IGNORE_CHOWN}
+        ok = shell_in_root(r.name, install_script(r, False), env=preload).returncode == 0
+        if not ok and r.archive:
+            print(f"{r.name}: retrying with the archive mirror", flush=True)
+            ok = shell_in_root(r.name, install_script(r, True), env=preload).returncode == 0
+        (root / IGNORE_CHOWN.lstrip("/")).unlink()
+        if not ok:
+            raise SystemExit(f"{r.name}: installing the toolchain failed")
     rec = {"name": r.name, "image": r.image, "digest": digest, "tier": r.tier, "fetched": time.strftime("%Y-%m-%d")}
+    if image_path:
+        rec["path"] = image_path
     for key, cmd in VERSIONS.items():
-        p = shell_in_root(r.name, cmd, capture=True)
+        p = shell_in_root(r.name, cmd, capture=True, env={"PATH": image_path or ROOT_PATH})
         rec[key] = p.stdout.strip() if p.returncode == 0 else None
     record_path(r.name).write_text(json.dumps(rec, indent=2) + "\n")
     print(f"{r.name}: glibc {rec['glibc']}, gcc {rec['gcc']}, {rec['binutils']}, {rec['clang']}", flush=True)
@@ -551,11 +568,19 @@ def python_home(venv: Path) -> Path:
     return home.parent
 
 
-def test_binds(name: str) -> list[tuple[Path, Path]]:
+def root_search_path(name: str) -> str:
+    """PATH inside the root: the image's own for a build root, else the usual one."""
+    rec = record_path(name)
+    return (json.loads(rec.read_text()).get("path") if rec.exists() else None) or ROOT_PATH
+
+
+def test_binds(name: str, corpus_from: str | None = None) -> list[tuple[Path, Path]]:
     venv = venv_path()
     if not (venv / "bin" / "python").exists():
         raise SystemExit("no environment yet (scripts/roots.py venv)")
-    work = roots_dir() / f"{name}.work"
+    if corpus_from and not root_path(corpus_from).is_dir():
+        raise SystemExit(f"{corpus_from}: not fetched")
+    work = roots_dir() / f"{corpus_from or name}.work"
     corpus = work / "corpus-build"
     corpus.mkdir(parents=True, exist_ok=True)
     (REPO / "tests" / "corpus" / "build").mkdir(exist_ok=True)
@@ -566,7 +591,9 @@ def test_binds(name: str) -> list[tuple[Path, Path]]:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("list", help="known roots and what is fetched")
+    li = sub.add_parser("list", help="known roots and what is fetched")
+    li.add_argument("--tier", choices=["0", "1", "2", "all"], help="only these (all: tiers 1 and 2)")
+    li.add_argument("--json", action="store_true", help="their names as a JSON array (the CI matrix)")
     f = sub.add_parser("fetch", help="pull an image, unpack it, install the toolchain")
     f.add_argument("names", nargs="*")
     f.add_argument("--tier", choices=["1", "2", "all"])
@@ -577,14 +604,30 @@ def main() -> int:
     sub.add_parser("venv", help="the portable Python environment for running binCFI inside roots")
     r = sub.add_parser("run", help="run a command inside a root (default: a shell)")
     r.add_argument("name")
+    r.add_argument("--corpus-from", metavar="OTHER", help="mount OTHER's corpus build instead of the root's own")
     r.add_argument("argv", nargs=argparse.REMAINDER)
     t = sub.add_parser("pytest", help="run the test suite inside a root")
     t.add_argument("name")
+    t.add_argument("--corpus-from", metavar="OTHER", help="mount OTHER's corpus build instead of the root's own")
     t.add_argument("args", nargs=argparse.REMAINDER)
     a = ap.parse_args()
+    if a.cmd in ("run", "pytest"):  # after NAME, argparse leaves --corpus-from in the remainder
+        rest = a.argv if a.cmd == "run" else a.args
+        if rest[:1] == ["--corpus-from"] and len(rest) > 1:
+            a.corpus_from, rest = rest[1], rest[2:]
+        elif rest[:1] and rest[0].startswith("--corpus-from="):
+            a.corpus_from, rest = rest[0].split("=", 1)[1], rest[1:]
+        if a.cmd == "run":
+            a.argv = rest
+        else:
+            a.args = rest
 
     if a.cmd == "list":
-        for x in ROOTS:
+        shown = [x for x in ROOTS if not a.tier or (a.tier == "all" and x.tier) or str(x.tier) == a.tier]
+        if a.json:
+            print(json.dumps([x.name for x in shown]))
+            return 0
+        for x in shown:
             rec = json.loads(record_path(x.name).read_text()) if record_path(x.name).exists() else None
             state = f"glibc {rec['glibc']}, gcc {rec['gcc']}" if rec else "-"
             print(f"{x.name:12} tier {x.tier}  {x.image:40} {state}")
@@ -592,7 +635,7 @@ def main() -> int:
     if a.cmd in ("fetch", "extras"):
         names = list(a.names)
         if a.tier:
-            names += [x.name for x in ROOTS if a.tier == "all" or str(x.tier) == a.tier]
+            names += [x.name for x in ROOTS if (a.tier == "all" and x.tier) or str(x.tier) == a.tier]
         if not names:
             ap.error("name a root or a tier")
         failed = []
@@ -612,13 +655,14 @@ def main() -> int:
         return 0
     if a.cmd == "run":
         argv = [x for x in a.argv if x != "--"] or ["/bin/sh"]
-        binds = test_binds(a.name) if venv_path().exists() else []
-        return run_in_root(a.name, argv, binds=binds, env={"PATH": f"{venv_path()}/bin:{ROOT_PATH}"}).returncode
+        binds = test_binds(a.name, a.corpus_from) if venv_path().exists() else []
+        return run_in_root(a.name, argv, binds=binds, env={"PATH": f"{venv_path()}/bin:{root_search_path(a.name)}"}).returncode
     if a.cmd == "pytest":
         venv = venv_path()
         args = [x for x in a.args if x != "--"] if a.args[:1] == ["--"] else a.args
         argv = [str(venv / "bin" / "python"), "-m", "pytest", "-p", "no:cacheprovider", *args]
-        return run_in_root(a.name, argv, binds=test_binds(a.name), env={"PATH": f"{venv}/bin:{ROOT_PATH}"}, cwd=str(REPO)).returncode
+        return run_in_root(a.name, argv, binds=test_binds(a.name, a.corpus_from),
+                           env={"PATH": f"{venv}/bin:{root_search_path(a.name)}"}, cwd=str(REPO)).returncode
     return 2
 
 

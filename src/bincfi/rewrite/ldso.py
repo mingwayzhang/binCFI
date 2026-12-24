@@ -39,11 +39,14 @@ HOOKED = {257: "__bincfi_sys_openat", 9: "__bincfi_sys_mmap", 11: "__bincfi_sys_
 # (/proc/self/exe), mmap, mprotect, pkey_mprotect, munmap (executable memory), rt_sigaction
 # (the kernel enters handlers at their translation), rt_sigreturn (a RIP a handler set),
 # exit (a thread's shadow stack is unmapped, M5c), arch_prctl (ARCH_SET_GS turns the shadow
-# stack off). clone, vfork and clone3 are handled inline at their sites (emit.CLONE_FAMILY).
-FOLLOWED = frozenset({59, 322, 89, 267, 257, 2, 9, 10, 329, 11, 13, 15, 60, 158})
-# In ld.so, whose loading system calls have their own hooks: only its execve (it re-executes
-# a static program it was asked to run, docs/cases.md LDR-4).
-LDSO_FOLLOWED = frozenset({59, 322})
+# stack off), prctl (syscall user dispatch refused, docs/cases.md LDR-22), personality
+# (READ_IMPLIES_EXEC stripped, LDR-23), rseq (RSEQ_SIG only, LDR-25). clone, vfork and clone3
+# are handled inline at their sites (emit.CLONE_FAMILY).
+FOLLOWED = frozenset({59, 322, 89, 267, 257, 2, 9, 10, 329, 11, 13, 15, 60, 158, 157, 135, 334})
+# In ld.so, whose loading system calls have their own hooks: its execve (it re-executes a
+# static program it was asked to run, docs/cases.md LDR-4) and its rseq registration for the
+# main thread (glibc 2.35 and later, LDR-25).
+LDSO_FOLLOWED = frozenset({59, 322, 334})
 GENERIC = "__bincfi_syscall"
 EAX = {"eax", "rax", "ax", "al", "ah"}
 
@@ -57,7 +60,7 @@ CFLAGS = [
     "-fno-plt",
     "-fvisibility=hidden",
     "-fno-stack-protector",
-    "-fno-asynchronous-unwind-tables",
+    "-fasynchronous-unwind-tables",  # its FDEs go into every copy's new .eh_frame (rewrite/ehframe.py)
     "-fno-exceptions",
     "-fno-jump-tables",
     "-mgeneral-regs-only",

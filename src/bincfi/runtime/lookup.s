@@ -52,6 +52,13 @@
 # indirect jump can sit in a leaf function whose red zone [F-128, F) is live, and flags may
 # be live too: the site moves below the red zone first, and the routine saves the flags.
 #
+# Unwind information: every routine has an FDE (`.cfi_*`; gas writes them into the module's
+# new .eh_frame, rewrite/ehframe.py), so an unwinder in a signal handler goes through a routine
+# a signal interrupted: the routine's return address leads to its site's translation, which
+# the module's translated FDEs describe. Moves of %rsp inside a site (below the red zone) are
+# described there; inside a routine, here. BINCFI_CLONE takes the rows for its child's path
+# from its user.
+#
 # Signal safety: the kernel builds a signal frame 128 bytes below the interrupted %rsp, so
 # anything within 128 bytes below %rsp survives a signal. All scratch slots, and the
 # translated target read by the final `jmp *-8(%rsp)`, are within that distance.
@@ -101,16 +108,20 @@
 	test	%rcx, %rcx
 	jz	65f
 	lea	-128(%rsp), %rsp
+	.cfi_adjust_cfa_offset 128
 	call	*%rcx
 	lea	128(%rsp), %rsp
+	.cfi_adjust_cfa_offset -128
 	test	%rax, %rax
 	jz	\bad
 	jmp	66f
 65:	cmpb	$0, __bincfi_link_warned(%rip)
 	jne	66f
 	lea	-128(%rsp), %rsp
+	.cfi_adjust_cfa_offset 128
 	call	.Lbincfi_wrong_loader
 	lea	128(%rsp), %rsp
+	.cfi_adjust_cfa_offset -128
 66:
 .endm
 
@@ -126,8 +137,10 @@
 	test	%rcx, %rcx
 	jz	\bad
 	lea	-128(%rsp), %rsp
+	.cfi_adjust_cfa_offset 128
 	call	*%rcx
 	lea	128(%rsp), %rsp
+	.cfi_adjust_cfa_offset -128
 	test	%rax, %rax
 	jz	\bad
 .endm
@@ -162,6 +175,7 @@
 .macro BINCFI_BOUNDARY name, kind, table, shift, mask, slot
 	.type	\name, @function
 \name:
+	.cfi_startproc
 	mov	%rax, -8(%rsp)
 	mov	%rcx, -16(%rsp)
 	mov	%rdx, -24(%rsp)
@@ -182,6 +196,7 @@
 .Lbbad\@:
 	lea	\kind(%rip), %rdi
 	jmp	.Lbincfi_report
+	.cfi_endproc
 .endm
 
 	BINCFI_BOUNDARY __bincfi_ret_table, .Lbincfi_kind_ret, __bincfi_mtt_ret, __bincfi_ret_shift, __bincfi_ret_mask, __bincfi_link_ret
@@ -194,6 +209,7 @@
 .macro BINCFI_SS_RET name, lenient
 	.type	\name, @function
 \name:
+	.cfi_startproc
 	cmpb	$1, __bincfi_link_mode(%rip)
 	jne	__bincfi_ret_table
 	mov	%rax, -8(%rsp)
@@ -251,6 +267,7 @@
 	mov	-16(%rsp), %rcx
 	mov	-24(%rsp), %rdx
 	jmp	__bincfi_ret_table
+	.cfi_endproc
 .endm
 
 	BINCFI_SS_RET __bincfi_ret, 0
@@ -262,6 +279,7 @@
 # %rsp+8. First drops the entries at or below s (frames that are gone), then pushes.
 	.type	__bincfi_ss_push, @function
 __bincfi_ss_push:
+	.cfi_startproc
 	mov	%rax, -8(%rsp)
 	mov	%rcx, -16(%rsp)
 	mov	%rdx, -24(%rsp)
@@ -289,6 +307,7 @@ __bincfi_ss_push:
 	mov	-16(%rsp), %rcx
 	mov	-24(%rsp), %rdx
 	ret
+	.cfi_endproc
 
 	BINCFI_BOUNDARY __bincfi_plt, .Lbincfi_kind_plt, __bincfi_mtt_call, __bincfi_call_shift, __bincfi_call_mask, __bincfi_link_call
 	BINCFI_BOUNDARY __bincfi_icall, .Lbincfi_kind_icall, __bincfi_mtt_call, __bincfi_call_shift, __bincfi_call_mask, __bincfi_link_call
@@ -300,6 +319,7 @@ __bincfi_ss_push:
 .macro BINCFI_JUMP name, kind, slot, both
 	.type	\name, @function
 \name:
+	.cfi_startproc
 	mov	%rax, -8(%rsp)
 	mov	%rcx, -16(%rsp)
 	mov	%rdx, -24(%rsp)
@@ -341,8 +361,11 @@ __bincfi_ss_push:
 	mov	-8(%rsp), %rax
 	mov	-16(%rsp), %rcx
 	mov	-24(%rsp), %rdx
+	.cfi_remember_state
 	lea	8(%rsp), %rsp
+	.cfi_def_cfa_offset 0			# the site's return address is at %rsp - 8
 	ret	$128
+	.cfi_restore_state
 .if \both
 .Ljret\@:					# not a CALL-class target: a return split into
 	mov	8(%rsp), %rax			# pop and jmp, longjmp, a context switch
@@ -358,6 +381,7 @@ __bincfi_ss_push:
 .Ljbad\@:
 	lea	\kind(%rip), %rdi
 	jmp	.Lbincfi_report
+	.cfi_endproc
 .endm
 
 	BINCFI_JUMP __bincfi_tail, .Lbincfi_kind_tail, __bincfi_link_call, 0
@@ -433,8 +457,10 @@ __bincfi_ss_push:
 # __bincfi_syscall: in mode 1 the parent saves its ring's top and the number first, and
 # restores the top afterwards (a vfork child shares the ring and the parent's memory); the
 # child (%rax = 0) runs __bincfi_clone_child before anything else, below the red zone. %rcx,
-# %r11 and the flags are free around a `syscall`.
-.macro BINCFI_CLONE nr
+# %r11 and the flags are free around a `syscall`. cfi128, cfi136, cfi0: unwind rows for the
+# child's path, after %rsp moves by 128, then 136, then back (rewrite/emit.py at a site;
+# __bincfi_syscall below).
+.macro BINCFI_CLONE nr, cfi128="", cfi136="", cfi0=""
 	cmpb	$1, __bincfi_link_mode(%rip)
 	jne	83f
 	mov	%gs:BINCFI_SS_TOP, %rcx
@@ -455,9 +481,12 @@ __bincfi_ss_push:
 	mov	%rcx, %gs:BINCFI_SS_TOP
 	jmp	84f
 82:	lea	-128(%rsp), %rsp		# the child. Nothing it reads may be in memory
+	\cfi128
 	pushfq					# its parent can change meanwhile (clone_args,
+	\cfi136
 	call	__bincfi_clone_child		# the parent's ring header; docs/cases.md SS-3)
 	lea	136(%rsp), %rsp
+	\cfi0
 	jmp	84f
 83:	syscall
 84:
@@ -469,6 +498,7 @@ __bincfi_ss_push:
 # link page; without the binCFI loader, the system call is made as it was.
 	.type	__bincfi_syscall, @function
 __bincfi_syscall:
+	.cfi_startproc
 	cmp	$56, %eax			# clone, vfork, clone3 with a number that is not
 	je	3f				# a constant (syscall(SYS_clone, ...)): the child
 	cmp	$58, %eax			# returns on the same stack, so it can come back
@@ -484,12 +514,13 @@ __bincfi_syscall:
 	lea	136(%rsp), %rsp
 2:	syscall
 	ret
-3:	BINCFI_CLONE 56
+3:	BINCFI_CLONE 56, ".cfi_remember_state; .cfi_adjust_cfa_offset 128", ".cfi_adjust_cfa_offset 8", ".cfi_restore_state"
 	ret
-4:	BINCFI_CLONE 58
+4:	BINCFI_CLONE 58, ".cfi_remember_state; .cfi_adjust_cfa_offset 128", ".cfi_adjust_cfa_offset 8", ".cfi_restore_state"
 	ret
-5:	BINCFI_CLONE 435
+5:	BINCFI_CLONE 435, ".cfi_remember_state; .cfi_adjust_cfa_offset 128", ".cfi_adjust_cfa_offset 8", ".cfi_restore_state"
 	ret
+	.cfi_endproc
 
 
 # The child of a clone-family system call in mode 1 (%rax = 0; every other register as the
@@ -498,32 +529,46 @@ __bincfi_syscall:
 # Preserves every register and the flags.
 	.type	__bincfi_clone_child, @function
 __bincfi_clone_child:
+	.cfi_startproc
 	mov	__bincfi_link_child(%rip), %rcx
 	test	%rcx, %rcx
 	jz	1f
 	jmp	*%rcx
 1:	ret
+	.cfi_endproc
 
 # The module was not loaded by the binCFI loader (its link page is empty, and writable):
 # say so once. Preserves every register but %rcx and flags.
 .Lbincfi_wrong_loader:
+	.cfi_startproc
 	movb	$1, __bincfi_link_warned(%rip)
 	push	%rax
+	.cfi_adjust_cfa_offset 8
 	push	%rdi
+	.cfi_adjust_cfa_offset 8
 	push	%rsi
+	.cfi_adjust_cfa_offset 8
 	push	%rdx
+	.cfi_adjust_cfa_offset 8
 	push	%r11
+	.cfi_adjust_cfa_offset 8
 	mov	$2, %edi
 	lea	.Lbincfi_msg_loader(%rip), %rsi
 	mov	$(.Lbincfi_msg_loader_end - .Lbincfi_msg_loader), %edx
 	mov	$1, %eax			# write(2, msg, len)
 	syscall
 	pop	%r11
+	.cfi_adjust_cfa_offset -8
 	pop	%rdx
+	.cfi_adjust_cfa_offset -8
 	pop	%rsi
+	.cfi_adjust_cfa_offset -8
 	pop	%rdi
+	.cfi_adjust_cfa_offset -8
 	pop	%rax
+	.cfi_adjust_cfa_offset -8
 	ret
+	.cfi_endproc
 
 # Append the NUL-terminated string at %rsi to the buffer at %rdi (advances %rdi).
 .Lbincfi_puts:
