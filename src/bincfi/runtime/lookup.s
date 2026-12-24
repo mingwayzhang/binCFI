@@ -587,7 +587,8 @@ __bincfi_syscall:
 # vfork child. For a thread every signal is blocked, as the kernel gives a CET thread its
 # shadow stack before it runs: the old mask goes into the header (__bincfi_clone_unblock) and
 # into the word right below the thread's first stack pointer, its own memory, where it finds
-# it (rt.c rt_clone_child; docs/cases.md SS-3, SS-11). Preserves every register.
+# it, and clone3's stack size into the word below that (rt.c rt_clone_child; docs/cases.md
+# SS-3, SS-11, SS-13). Preserves every register.
 	.type	__bincfi_clone_parent, @function
 __bincfi_clone_parent:
 	.cfi_startproc
@@ -647,6 +648,12 @@ __bincfi_clone_parent:
 	.cfi_adjust_cfa_offset -8
 	mov	%rcx, %gs:BINCFI_SS_MASK
 	mov	%rcx, -8(%r8)
+	xor	%edx, %edx			# below the mask, the thread's stack size: clone3's,
+	cmpl	$435, 56(%rsp)			#   else 0 (RLIMIT_STACK), as the kernel sizes a CET
+	jne	6f				#   thread's shadow stack (docs/cases.md SS-13)
+	mov	24(%rsp), %rdx			# the caller's struct clone_args
+	mov	48(%rdx), %rdx			# stack_size
+6:	mov	%rdx, -16(%r8)
 	xor	%ecx, %ecx			# ZF
 	jmp	5f
 4:	or	$-1, %ecx			# SF

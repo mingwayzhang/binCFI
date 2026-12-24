@@ -168,6 +168,7 @@ Every difference below is handled: the fixes are in cases.md, with a test each.
 
 - Before 2.34, libpthread, libdl, librt and libutil are separate modules, and NSS `files` and `dns` are modules too (DEP-3).
 - glibc 2.28's `sigaction` loads its system-call number through `%ecx`: hooked as non-constant, same hook.
+- Before 2.34, `pthread_create` uses `clone`, which passes no stack size: a thread's shadow stack is sized from `RLIMIT_STACK`, as the kernel sizes it under CET. From 2.34, `clone3` passes the thread's stack size, and its shadow stack is as large (SS-13). The difference shows only under `ulimit -s unlimited` with an address-space limit.
 - glibc 2.28 to 2.35's SSSE3 `memmove` jumps through the register a jump table set (JT-16). This matters on CPUs without AVX, or with AVX turned off by a tunable.
 - From 2.35, libgcc 12 and later find unwind tables only through `_dl_find_object`, which answers from ld.so's link maps; rtld's own map ends below the loader copy's new code (LDR-19).
 - From 2.41, every cancellable system call is made at one site with the number in a register. Cancelling a blocked thread there depends on the interrupted address (LDR-18).

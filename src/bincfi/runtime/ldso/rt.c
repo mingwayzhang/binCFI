@@ -158,7 +158,7 @@ struct state {
     u64 sig_r10[65];                /* and %r10 for it: a libffi closure's trampoline, else 0 */
     i32 debug_ss;    /* BINCFI_DEBUG_SS (debug loaders only): report shadow stack events */
     i32 pad1;
-    u64 ss_bytes;    /* a shadow stack's size for the main thread and threads clone() makes */
+    u64 ss_bytes;    /* RLIMIT_STACK: the main thread's shadow stack size, and threads' without a clone3 size */
     u64 registry;    /* the registry of shadow stack regions (struct registry) */
     u64 vdso_lo, vdso_hi; /* the vDSO's pages (add_mod splits an image's entry around them) */
     const char **argv0_slot; /* `ld.so --argv0 A PROG`: the program's argv[0] slot, set to */
@@ -1451,10 +1451,14 @@ static int region_new(u64 bytes, int with_header, struct region *r) {
 }
 
 /* A shadow stack's size for a stack of `stack` bytes: as large, so it cannot overflow before
-   the stack does (a call takes at least 8 bytes of stack and 8 of shadow stack); the kernel's
-   rule for CET shadow stacks (at most 4 GiB). */
+   the stack does (a call takes at least 8 bytes of stack and 8 of shadow stack), as the kernel
+   sizes CET shadow stacks, but at most 2 GiB where the kernel takes 4: with its twin, a region
+   then reserves as much address space as a CET shadow stack, so `ulimit -s unlimited` under an
+   address-space limit works as under CET (docs/cases.md SS-13). 2 GiB holds 256M nested calls;
+   an overflow meets the guard page. */
+#define SS_MAX (2UL << 30)
 static u64 ss_size(u64 stack) {
-    if (!stack || stack > (4UL << 30)) stack = 4UL << 30;
+    if (!stack || stack > SS_MAX) stack = SS_MAX;
     return stack;
 }
 
@@ -1543,11 +1547,12 @@ static void ss_event(const char *what, u64 v) {
    docs/cases.md SS-3): CF a copy of the parent's memory (no CLONE_VM), ZF or SF a thread
    (CLONE_VM without CLONE_VFORK), neither a vfork child. A copy has a copy of everything:
    the header only becomes the child's. A thread gets a header and a shadow stack of its own,
-   empty, as the kernel gives a CET thread, sized from RLIMIT_STACK (clone3's stack_size would
-   be the kernel's size, but the child cannot read it: SS-3). Until then it must take no
-   signal, whose frame would go on its parent's shadow stack: with ZF, the parent blocked
-   every signal and left the mask in `mask`, right below the thread's first stack pointer
-   (docs/cases.md SS-11); SF, a thread without a stack of its own, is not covered. A vfork
+   empty, as the kernel gives a CET thread, sized as the kernel sizes it: clone3's stack_size,
+   which the parent left in mask[-1] with ZF (0 for clone), else RLIMIT_STACK (docs/cases.md
+   SS-13). Until then it must take no signal, whose frame would go on its parent's shadow
+   stack: with ZF, the parent blocked every signal and left the mask in `mask`, right below the
+   thread's first stack pointer (docs/cases.md SS-11); SF, a thread without a stack of its own,
+   is not covered. A vfork
    child shares the parent's header and shadow stack until it execs or exits, and the parent
    restores its SSP afterwards: the child gets a copy of the top entry (the call into vfork,
    or into syscall()), which its return from it pops, as glibc's CET vfork leaves the parent's
@@ -1557,7 +1562,7 @@ HID void rt_clone_child(u64 flags, const u64 *mask) {
     if (flags & 1 /* CF */) {
         gs_set(SS_OWNER, (u64)sc0(SYS_gettid));
     } else if (flags & 0xc0 /* ZF, SF */) {
-        ss_install(s->ss_bytes);
+        ss_install(flags & 0x40 && mask[-1] ? mask[-1] : s->ss_bytes);
         if (flags & 0x40) sc4(SYS_rt_sigprocmask, 2 /* SIG_SETMASK */, mask, 0, 8);
     } else {
         u64 ssp = gs_get(SS_SSP), tw = gs_get(SS_TWIN);
@@ -2262,7 +2267,7 @@ HID u64 *rt_init(u64 *sp) {
 
     /* The shadow stack (M5d): the registry, and the main thread's header and shadow stack,
        before any rewritten code runs, sized from RLIMIT_STACK as the kernel sizes a CET
-       shadow stack. A loader rewritten with --debug-options reports shadow stack events
+       shadow stack (at most 2 GiB: ss_size). A loader rewritten with --debug-options reports shadow stack events
        under BINCFI_DEBUG_SS (tests; ignored under AT_SECURE). */
     s->debug_ss = (h->flags & FLAG_DEBUG) && !secure && getenv_(envp, "BINCFI_DEBUG_SS");
     if (s->debug_ss) say("debug options: shadow stack events reported", "", "");

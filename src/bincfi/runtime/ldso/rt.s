@@ -134,7 +134,8 @@ __bincfi_child_init:
 	mov	%rsp, %rbp
 	.cfi_def_cfa_register rbp
 	mov	96(%rsp), %rdi			# the flags the site pushed (lookup.s BINCFI_CLONE)
-	lea	224(%rsp), %rsi			# the word below the first stack pointer (a thread's mask)
+	lea	224(%rsp), %rsi			# the word below the first stack pointer (a thread's mask,
+						#   and below it its stack size)
 	and	$-16, %rsp
 	call	rt_clone_child
 	mov	%rbp, %rsp

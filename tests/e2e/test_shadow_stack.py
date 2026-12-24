@@ -12,6 +12,7 @@ from __future__ import annotations
 import shutil
 import signal
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -67,6 +68,54 @@ def ss(cfi_runtime, tmp_path_factory) -> Runner:
     subprocess.run(["g++", "-O1", "-fno-omit-frame-pointer", "-pthread", "-o", program, SOURCE], check=True)
     cfi_runtime.put(program)
     return Runner(cfi_runtime, debug_loader, program)
+
+
+def threads_report(pid: int) -> str:
+    """Each thread of a process that did not finish: its state, signal masks, and the system call
+    and user address it is at (/proc/PID/task/TID/syscall), with the mapping that address is in."""
+    proc = Path(f"/proc/{pid}")
+    try:
+        maps = [line.split() for line in (proc / "maps").read_text().splitlines()]
+    except OSError as e:
+        return f"no /proc/{pid}: {e}"
+
+    def where(addr: int) -> str:
+        for m in maps:
+            lo, hi = (int(x, 16) for x in m[0].split("-"))
+            if lo <= addr < hi:
+                return f"{m[5] if len(m) > 5 else '[anon]'}+{addr - lo + int(m[2], 16):#x}"
+        return "unmapped"
+
+    out = []
+    for sample in range(3):
+        for t in sorted((proc / "task").iterdir(), key=lambda p: int(p.name)):
+            def read(name: str) -> str:
+                try:
+                    return (t / name).read_text()
+                except OSError as e:
+                    return f"({e.strerror})"
+
+            status = dict(line.split(":\t", 1) for line in read("status").splitlines() if ":\t" in line)
+            sc, wchan = read("syscall").split(), read("wchan")
+            pc = f" at {where(int(sc[-1], 16))}" if len(sc) > 2 and sc[-1].startswith("0x") else ""
+            out.append(f"[{sample}] tid {t.name} {status.get('State', '?')} blocked {status.get('SigBlk', '?')} "
+                       f"pending {status.get('SigPnd', '?')}/{status.get('ShdPnd', '?')} syscall {' '.join(sc[:1])}{pc} wchan {wchan}")
+        time.sleep(0.2)
+    return "\n".join(out)
+
+
+def run_protected(ss, prog: Path, timeout: int = 60, **kw) -> subprocess.CompletedProcess:
+    """`prog` whole process in deny mode; on a timeout, the test fails with threads_report."""
+    p = subprocess.Popen([ss.rt.loader, prog], env=ss.rt.env(BINCFI_UNINSTRUMENTED="deny"),
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kw)
+    try:
+        out, err = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        report = threads_report(p.pid)
+        p.kill()
+        out, err = p.communicate()
+        pytest.fail(f"{prog.name} did not finish in {timeout} s; stdout {out!r}, stderr {err!r}\n{report}")
+    return subprocess.CompletedProcess(p.args, p.returncode, out, err)
 
 
 @pytest.mark.parametrize("debug", [False, True], ids=["production", "debug"])
@@ -246,7 +295,7 @@ def test_signal_to_a_new_thread(ss, tmp_path):
     subprocess.run(["gcc", "-O1", "-o", prog, tmp_path / "newthread.c"], check=True)
     assert subprocess.run([prog], capture_output=True, timeout=60).stdout == b"ok\n"
     ss.rt.put(prog)
-    r = subprocess.run([ss.rt.loader, prog], env=ss.rt.env(BINCFI_UNINSTRUMENTED="deny"), capture_output=True, timeout=60)
+    r = run_protected(ss, prog)
     assert (r.returncode, r.stdout, r.stderr) == (0, b"ok\n", b""), r
 
 
@@ -288,7 +337,7 @@ def test_vfork_in_a_handler_at_vfork_return(ss, tmp_path):
     subprocess.run(["gcc", "-O1", "-o", prog, tmp_path / "vforksig.c"], check=True)
     assert subprocess.run([prog], capture_output=True, timeout=60).stdout == b"ok\n"
     ss.rt.put(prog)
-    r = subprocess.run([ss.rt.loader, prog], env=ss.rt.env(BINCFI_UNINSTRUMENTED="deny"), capture_output=True, timeout=60)
+    r = run_protected(ss, prog)
     assert (r.returncode, r.stdout, r.stderr) == (0, b"ok\n", b""), r
 
 
@@ -342,5 +391,59 @@ def test_timer_signals_on_an_alternate_stack(ss, tmp_path):
     subprocess.run(["gcc", "-O2", "-o", prog, tmp_path / "altstack.c"], check=True)
     assert subprocess.run([prog], capture_output=True, timeout=60).stdout == b"ok\n"
     ss.rt.put(prog)
-    r = subprocess.run([ss.rt.loader, prog], env=ss.rt.env(BINCFI_UNINSTRUMENTED="deny"), capture_output=True, timeout=60)
+    r = run_protected(ss, prog)
     assert (r.returncode, r.stdout, r.stderr) == (0, b"ok\n", b""), r
+
+
+THREADS_C = r"""
+#include <pthread.h>
+#include <stdio.h>
+static void *work(void *a) {
+    volatile long s = (long)a;
+    for (long i = 0; i < 100000; i++) s += i;
+    return 0;
+}
+int main(void) {
+    puts("main");
+    fflush(stdout);
+    pthread_t t[16];
+    for (long i = 0; i < 16; i++)
+        if (pthread_create(&t[i], 0, work, (void *)i)) { puts("pthread_create failed"); return 1; }
+    for (int i = 0; i < 16; i++) pthread_join(t[i], 0);
+    puts("threads");
+    return 0;
+}
+"""
+
+
+def test_threads_under_an_address_space_limit(ss, tmp_path):
+    # docs/cases.md SS-13: `ulimit -s unlimited` with an address-space limit. A shadow stack is
+    # at most 2 GiB (4 GiB with its twin, as much address space as a CET shadow stack), and a
+    # thread glibc makes with clone3 (2.34 and later) gets one as large as its stack, as the
+    # kernel sizes a CET thread's. Before, the main thread alone reserved 8 GiB, and every
+    # thread 8 GiB more. glibc before 2.34 makes threads with clone, which passes no size: the
+    # kernel sizes such a CET thread's shadow stack from RLIMIT_STACK, and so does binCFI, so
+    # there the first thread exceeds the limit.
+    import os
+    import resource
+
+    if resource.getrlimit(resource.RLIMIT_STACK)[1] != resource.RLIM_INFINITY:
+        pytest.skip("the hard RLIMIT_STACK is not unlimited")
+    (tmp_path / "threads.c").write_text(THREADS_C)
+    prog = tmp_path / "threads"
+    subprocess.run(["gcc", "-O1", "-pthread", "-o", prog, tmp_path / "threads.c"], check=True)
+
+    def limits():
+        resource.setrlimit(resource.RLIMIT_STACK, (resource.RLIM_INFINITY, resource.RLIM_INFINITY))
+        resource.setrlimit(resource.RLIMIT_AS, (7 << 30, 7 << 30))
+
+    native = subprocess.run([prog], capture_output=True, timeout=60, preexec_fn=limits)
+    assert (native.returncode, native.stdout) == (0, b"main\nthreads\n"), native
+    ss.rt.put(prog)
+    ss.rt.put_dependencies(prog)
+    r = run_protected(ss, prog, preexec_fn=limits)
+    glibc = tuple(int(x) for x in os.confstr("CS_GNU_LIBC_VERSION").split()[1].split(".")[:2])
+    if glibc >= (2, 34):
+        assert (r.returncode, r.stdout, r.stderr) == (0, b"main\nthreads\n", b""), r
+    else:
+        assert (r.returncode, r.stdout, r.stderr) == (127, b"main\n", b"binCFI: cannot map a shadow stack for a thread\n"), r

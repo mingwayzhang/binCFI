@@ -477,7 +477,7 @@ Open cases, and residue that was explained but not changed, are listed at the en
   python3.12, perl, bash, git, vim, libcrypto, libbfd, readelf and objdump unchanged; Ubuntu
   22.04's readelf gains the table's 4 cases. The analysis of 13 modules gives the same
   tables, classes, labels and reachable code under four hash seeds.
-- **Commit:** the M5d commit.
+- **Commit:** b2910dd.
 
 ## Targets
 
@@ -1710,9 +1710,9 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   still read (`mov <flags>,%rcx; and $0x4100,%ecx; cmp $0x100,%ecx`), and the child
   inherits the result in RFLAGS: CF a copy, ZF a thread, neither a vfork child. The child
   pushes its flags for `rt_clone_child`. Every thread's ring is sized from RLIMIT_STACK.
-  M5d keeps both rules: a thread's shadow stack is sized from RLIMIT_STACK, not from
-  `clone3`'s `stack_size` (which the plan wanted from the parent's header: the parent may
-  have exited, its header unmapped, before the child reads it).
+  M5d keeps the first rule. It first kept the second too, since the plan wanted `clone3`'s
+  `stack_size` from the parent's header, which the parent may have unmapped (exited) before
+  the child reads it; SS-13 passes the size in the thread's own stack instead.
 - **Why:** the kernel gives the child the parent's registers and flags at the `syscall`;
   nothing else is the child's. No program keeps flags across a `syscall`: compilers treat
   inline `syscall` asm as clobbering them, and glibc's `clone`, `clone3` and `vfork` test
@@ -1744,7 +1744,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   would make glibc's CET code act on binCFI's data wherever it runs unguarded.
 - **Test:** `test_rewrite_coreutils` (`id root`, `id -G -n root`); `test_shadow_stack`
   (`longjmp`, `xlongjmp`).
-- **Commit:** the M5d commit.
+- **Commit:** b2910dd.
 
 ### SS-5 pthread cancellation's longjmp to a cleanup buffer (glibc's `__longjmp_cancel`, and `longjmp`'s alias before 2.34)
 - **Transfer:** longjmp (M5d P2, P12).
@@ -1769,7 +1769,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
 - **Test:** `test_shadow_stack::test_cancellation_with_c_cleanup_buffers` (`pthread_cleanup_push`
   and `pthread_cleanup_push_defer_np`, no event under the debug loader; every root, the
   pre-2.34 ones included).
-- **Commit:** the M5d commit.
+- **Commit:** b2910dd.
 
 ### SS-6 A coroutine switch taken for libgcc's eh_return (modules without symbols)
 - **Transfer:** `mov REG,%rsp; ret` (M5d P9).
@@ -1786,7 +1786,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
 - **Why:** checked on libgcc_s 14 (the four `_Unwind_*` functions are exactly the FDEs that
   save r0 and r1) and on a stripped static C++ program (the same four exits found).
 - **Test:** `test_rewrite_shapes::test_unfollowed_stack_switch_fails_closed`.
-- **Commit:** the M5d commit.
+- **Commit:** b2910dd.
 
 ### SS-7 Frame-pointer and VLA restores taken for stack switches
 - **Transfer:** `%rsp` loads (M5d D7's switch report).
@@ -1810,7 +1810,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   every root's glibc and libgcc (`scripts/anchor_report.py`);
   `test_unfollowed_stack_switch_fails_closed` reports 1;
   `test_anchors::test_restore_through_a_register_and_slot_is_no_switch`.
-- **Commit:** the M5d commit.
+- **Commit:** b2910dd.
 
 ### SS-8 glibc's forwarders reported as missing anchors (glibc 2.28 to 2.33)
 - **Transfer:** none at run time; the anchors M5d looks for (P2, P9).
@@ -1829,7 +1829,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
 - **Why:** the work happens in the module the forwarder reaches, whose anchors are found
   there; a real longjmp or unwinder without its anchor is still reported.
 - **Test:** `tests/unit/test_anchors.py`; `anchor_report.py` on rocky8.
-- **Commit:** the M5d commit.
+- **Commit:** b2910dd.
 
 ### SS-9 vfork's return taken for a `push; ret` jump (glibc 2.28 to 2.33)
 - **Transfer:** return (M5d P7).
@@ -1850,7 +1850,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
 - **Test:** `test_rewrite_shapes::test_return_address_popped_and_pushed_back_is_a_return`;
   `test_shadow_stack` (processes), `test_syscalls::test_children_run_protected[vfork]` and
   the gdb app scenario on ubuntu20.04.
-- **Commit:** the M5d commit.
+- **Commit:** b2910dd.
 
 ### SS-10 Contexts of programs that do not show glibc 2.28 headers (P3)
 - **Transfer:** context switches (M5d P4–P6).
@@ -1875,7 +1875,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   the CET blocks.
 - **Test:** `test_shadow_stack` on rocky8; the corpus built in manylinux2014 (glibc 2.17
   headers) run in every root.
-- **Commit:** the M5d commit.
+- **Commit:** b2910dd.
 
 ### SS-11 A signal to a thread before it has a shadow stack of its own
 - **Transfer:** returns in the thread that creates another (M5d D3: threads).
@@ -1909,7 +1909,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   signalled as soon as `clone` returns, on one CPU, and the parent returning from a function
   while the thread's handler runs; fails without the fix on the host (glibc 2.39). The
   rseq program on rocky8: 100 runs clean.
-- **Commit:** the M5d commit.
+- **Commit:** b2910dd.
 
 ### SS-12 A clone in a signal handler saves over the interrupted clone's SSP
 - **Transfer:** the return after `vfork` (M5d D3: P7 and signals).
@@ -1930,7 +1930,37 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   child (no signal between them) still saves over its parent's (design.md M5d, limitations).
 - **Test:** `test_shadow_stack::test_vfork_in_a_handler_at_vfork_return`: the vfork child
   signals its parent, whose handler vforks; fails without the fix.
-- **Commit:** the M5d commit.
+- **Commit:** b2910dd.
+
+### SS-13 Shadow stacks larger than an address-space limit (`ulimit -s unlimited`)
+- **Transfer:** none: the size of every thread's shadow stack (M5d D1, rt.c `ss_size`,
+  `rt_clone_child`; lookup.s `__bincfi_clone_parent`).
+- **Where:** any program run with `ulimit -s unlimited` (common for HPC and Fortran codes)
+  under an address-space limit (`ulimit -v`, systemd `LimitAS=`, some batch schedulers).
+  Found by an independent evaluation: Python with 64 sequential and 16 concurrent threads
+  under `ulimit -v 8000000`.
+- **Shape:** each region is reserved with its twin, `MAP_NORESERVE`, and RLIMIT_AS counts
+  reserved address space. Sized as min(RLIMIT_STACK, 4 GiB), the kernel's rule for CET
+  shadow stacks, the main thread reserved 8 GiB, and every thread 8 GiB more: binCFI sized
+  threads from RLIMIT_STACK even when `clone3` gave their stack's size (SS-3).
+- **Symptom:** "binCFI: cannot map a shadow stack for a thread" at start-up, or at the
+  first thread; the original program runs. Under CET the same program reserves 4 GiB for
+  its main thread and, for each thread glibc makes, as much as the thread's stack.
+- **Fix:** a shadow stack is at most 2 GiB, so a region with its twin reserves at most
+  4 GiB, as a CET shadow stack does. A thread made by `clone3` (glibc 2.34 and later) gets
+  one as large as its stack, as the kernel gives a CET thread: `__bincfi_clone_parent`
+  leaves `stack_size` in the thread's own stack, in the word below the signal mask (SS-11),
+  and `rt_clone_child` reads it there (0 for `clone`: RLIMIT_STACK). SS-3 holds: the
+  thread reads only its own memory.
+- **Why:** 2 GiB holds 256M nested calls, which no program reaches; an overflow meets the
+  guard page (SIGSEGV), as on CET. Threads made by `clone` (glibc before 2.34) are sized
+  from RLIMIT_STACK, as the kernel sizes them under CET, so there each thread still reserves
+  4 GiB under `ulimit -s unlimited`.
+- **Test:** `test_shadow_stack::test_threads_under_an_address_space_limit`: 16 threads
+  under `ulimit -s unlimited` and a 7 GiB address-space limit run as the original (glibc
+  2.34 and later; before, the first thread exceeds the limit, as it would under CET); fails
+  without the fix (the main thread alone needed 8 GiB).
+- **Commit:** the SS-13 commit (PR #9).
 
 ## Deployment: what deny mode caught
 
@@ -2077,7 +2107,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
 - **Why:** rt.c must build with every supported system's compiler (TC-6); the warning is a
   false positive, and the zeroing costs nothing measurable.
 - **Test:** `runtime_source()` in every root (GCC 7.5 to 16.2); the matrix.
-- **Commit:** the M5d commit.
+- **Commit:** b2910dd.
 
 ## Open cases and explained residue
 
