@@ -58,10 +58,6 @@ KNOWN = {
     "tests/df/no-mtab-status": ("SKIP", "LD_PRELOAD shim built by the test"),
     "tests/ls/getxattr-speedup": ("SKIP", "LD_PRELOAD shim built by the test"),
     "tests/rm/rm-readdir-fail": ("SKIP", "LD_PRELOAD shim built by the test"),
-    # `env -i PATH=... env -0`: the inner env, a rewritten copy started by the kernel, gets no
-    # BINCFI_STORE or HOME, so its loader finds no store and libc loads as the original
-    # (docs/syscalls.md §8, cleared environment), and the first call into it faults.
-    "tests/env/env-null": ("FAIL", "cleared environment: no store"),
 }
 
 

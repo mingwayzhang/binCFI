@@ -16,7 +16,7 @@ from tests.system import gcc_builds, static_lib, system_lib, system_prog
 from bincfi import deploy, store
 from bincfi.cli import main
 from bincfi.elf import ElfImage
-from tests.conftest import SYSTEM_LIBC, SYSTEM_LOADER
+from tests.conftest import SYSTEM_LIBC
 
 LOADER = Path("/lib64/ld-linux-x86-64.so.2")
 
@@ -53,7 +53,7 @@ def built(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
 
 
 def test_store_path_layout(tmp_path):
-    assert store.path_for(tmp_path, "44900829b3") == tmp_path / "f7" / "44" / "900829b3"
+    assert store.path_for(tmp_path, "44900829b3") == tmp_path / "f8" / "44" / "900829b3"
     with pytest.raises(ValueError):
         store.path_for(tmp_path, "../x")
     with pytest.raises(ValueError):
@@ -108,11 +108,12 @@ def test_ldso_syscall_sites():
     assert ldso.is_ldso(image)
     a = analyze(image)
     hooks = ldso.syscall_hooks(a)
-    # its loading system calls, and its execve, which re-executes a static program (docs/cases.md
-    # LDR-4). glibc before 2.34 has none (but RHEL 8's 2.28): it crashes on a static program.
+    # its loading system calls, its execve, which re-executes a static program (docs/cases.md
+    # LDR-4; glibc before 2.34 has none but RHEL 8's 2.28: it crashes on a static program), and
+    # its rseq registration for the main thread (glibc 2.35 and later, LDR-25).
     assert set(hooks.values()) - {ldso.GENERIC} == set(ldso.HOOKED.values())
     numbers = ldso.syscall_numbers(a)
-    assert {numbers[s] for s, h in hooks.items() if h == ldso.GENERIC} <= {59}
+    assert {numbers[s] for s, h in hooks.items() if h == ldso.GENERIC} <= {59, 334}
 
 
 @pytest.mark.skipif(not system_lib("libc.so.6").exists(), reason="needs glibc")
@@ -120,17 +121,22 @@ def test_libc_followed_syscall_sites():
     """M5: libc's execve, execveat, readlink(at), openat, mmap, mprotect, pkey_mprotect and
     munmap sites are hooked, and those whose number is not a constant; since the side plan
     also rt_sigaction and rt_sigreturn (docs/cases.md LDR-6); since M5c exit (the thread's
-    shadow-stack ring) and arch_prctl (ARCH_SET_GS). read (`xor %eax,%eax`) and the many
-    other constant sites are not. clone, clone3 and vfork are inline (BINCFI_CLONE), not hooked."""
+    shadow-stack ring) and arch_prctl (ARCH_SET_GS); since M5e part 2 prctl (syscall user
+    dispatch, docs/cases.md LDR-22), personality (READ_IMPLIES_EXEC, LDR-23) and rseq (the
+    threads' registration, glibc 2.35 and later; RSEQ_SIG only, LDR-25). read
+    (`xor %eax,%eax`) and the many other constant sites are not. clone, clone3 and vfork are
+    inline (BINCFI_CLONE), not hooked."""
     from bincfi.analysis.module import analyze
     from bincfi.rewrite import ldso
 
     a = analyze(ElfImage.from_path(system_lib("libc.so.6")))
     numbers = ldso.syscall_numbers(a)
     hooked = ldso.followed_syscalls(a)
-    expected = {59, 322, 89, 267, 257, 9, 10, 329, 11, 13, 15, 60, 158}
+    expected = {59, 322, 89, 267, 257, 9, 10, 329, 11, 13, 15, 60, 158, 157, 135, 334}
     known = {numbers[s] for s in hooked} - {None}
     assert known <= expected
+    if not any(i.imms == (0x53053053,) for i in a.dis.insns):
+        expected -= {334}  # glibc before 2.35 registers no rseq area (no RSEQ_SIG in libc)
     # glibc 2.28's sigaction loads its number into another register first (`mov $0xd,%ecx; ...;
     # mov %ecx,%eax; syscall`): not a constant here, and hooked as such. The runtime dispatches
     # on the number at run time, so the site is handled as an rt_sigaction site would be.
@@ -139,7 +145,11 @@ def test_libc_followed_syscall_sites():
     for nr in expected - known:
         assert any(numbers[s] is None and any(p.mnemonic == "mov" and p.imms == (nr,) for p in insns[index[s] - 8:index[s]])
                    for s in hooked), nr
-    assert 0 in numbers.values() and len(hooked) < len(numbers) // 8
+    # read and the many other sites with a constant number binCFI does not follow: most of
+    # libc's sites, none hooked (a ratio of hooked sites would depend on the build: Debian 13's
+    # libc has 423 sites, Ubuntu 24.04's 565)
+    others = {s for s, nr in numbers.items() if nr is not None and nr not in expected}
+    assert 0 in numbers.values() and len(others) > len(numbers) // 2 and not others & set(hooked)
 
 
 @needs_gcc
@@ -151,6 +161,38 @@ def test_runtime_source_is_self_contained():
     for bad in (".section", ".data", ".bss", "@PLT", "@GOTPCREL", ".globl"):
         assert bad not in src, bad
     assert ".Lrt_" in src  # gcc's local labels were renamed apart from the module's
+
+
+@needs_gcc
+def test_runtime_source_is_c11():
+    """docs/cases.md TC-6: rt.c is compiled by each system's gcc (7 to 16) with -std=gnu11.
+    GCC 13 and later accept C23 forms there, such as a declaration right after a case label,
+    which GCC 9 rejects. -Wc11-c2x-compat (GCC 13 and later) reports them on the host."""
+    from bincfi.rewrite import ldso
+
+    gcc = shutil.which("gcc")
+    probe = subprocess.run([gcc, "-Wc11-c2x-compat", "-x", "c", "-fsyntax-only", "-"], input="", capture_output=True, text=True)
+    if probe.returncode != 0:
+        pytest.skip("this gcc has no -Wc11-c2x-compat")
+    rt = Path(ldso.__file__).parent.parent / "runtime" / "ldso" / "rt.c"
+    r = subprocess.run([gcc, *ldso._cflags(gcc), "-Wc11-c2x-compat", "-DSTATE_SIZE=65536", "-fsyntax-only", str(rt)], capture_output=True, text=True)
+    assert r.returncode == 0 and "warning" not in r.stderr, r.stderr
+
+
+def test_runtime_handles_every_hooked_number():
+    # rt.s makes every system call whose number is not in rt.c's rt_followed itself, without
+    # rt_syscall (docs/cases.md LDR-18): a number the rewriter hooks for the runtime to handle
+    # must be in it, or its handling is skipped (an exec not followed).
+    import re
+
+    from bincfi.rewrite import ldso
+
+    rt = (Path(ldso.__file__).parent.parent / "runtime" / "ldso" / "rt.c").read_text()
+    numbers = {name: int(nr) for name, nr in re.findall(r"\b(SYS_\w+) = (\d+)", rt)}
+    block = rt[rt.index("#define FOLLOWED_WORD") : rt.index("HID const u64 rt_followed")]
+    followed = {numbers[name] for name in re.findall(r"FOLLOWED_BIT\((SYS_\w+), w\)", block)}
+    assert followed | {15} == set(ldso.FOLLOWED)  # 15, rt_sigreturn: rt.s's own path
+    assert max(followed) < 384  # rt.s checks the number against 6 words
 
 
 # -- CLI ---------------------------------------------------------------------------------
@@ -654,11 +696,8 @@ def _bincfi(*argv, env=None) -> subprocess.CompletedProcess:
 
 
 def test_run_static_program(static_prog, cfi_runtime, tmp_path):
-    """docs/cases.md LDR-4: glibc's loader re-executes a static program by its path; the
-    binCFI loader's execve runs the store copy, or applies the mode."""
-    stock = subprocess.run([str(SYSTEM_LOADER), static_prog], capture_output=True, timeout=30, check=False)
-    if stock.returncode < 0:
-        pytest.skip("this glibc's own ld.so cannot run a static program (2.28 to 2.33 crash; RHEL 8's 2.28 can)")
+    """docs/cases.md LDR-4, LDR-15: `bincfi run` with a static program runs its store copy, or
+    applies the mode, on every glibc (the system's ld.so crashes on one before 2.34)."""
     root = tmp_path / "store"
     env = cfi_runtime.env()
     del env["BINCFI_STORE"]
@@ -671,6 +710,26 @@ def test_run_static_program(static_prog, cfi_runtime, tmp_path):
     copy = store.put(root, static_prog)
     r = _bincfi(*run, env=dict(env, BINCFI_UNINSTRUMENTED="deny"))
     assert (r.returncode, r.stdout, r.stderr) == (0, f"{len(str(static_prog))} {copy}\n".encode(), b""), r
+
+
+def test_loader_gives_a_static_program_its_arguments(cfi_runtime, tmp_path):
+    """docs/cases.md LDR-15: the binCFI loader runs a static program's copy with the
+    program's arguments, its environment and, with --argv0, that argv[0]; ld.so's own
+    arguments do not reach it."""
+    if not static_lib("libc.a").exists():
+        pytest.skip("needs libc.a (libc6-dev)")
+    src = tmp_path / "args.c"
+    src.write_text('#include <stdio.h>\n#include <stdlib.h>\nint main(int c, char **v) {\n'
+                   '  for (int i = 0; i < c; i++) printf("[%s]", v[i]);\n'
+                   '  printf(" %s\\n", getenv("ARGS_TEST") ? getenv("ARGS_TEST") : "-"); return 0; }\n')
+    prog = tmp_path / "args"
+    subprocess.run(["gcc", "-static", "-O2", "-o", prog, src], check=True)
+    cfi_runtime.put(prog)
+    env = cfi_runtime.env(BINCFI_UNINSTRUMENTED="deny", ARGS_TEST="kept")
+    r = cfi_runtime.run([prog, "a", "b c", ""], env=env)
+    assert (r.returncode, r.stdout, r.stderr) == (0, f"[{prog}][a][b c][] kept\n".encode(), b""), r
+    r = cfi_runtime.run(["--argv0", "name", prog, "x"], env=env)
+    assert (r.returncode, r.stdout, r.stderr) == (0, b"[name][x] kept\n", b""), r
 
 
 def test_run_dynamic_program(prog_with_lib, cfi_runtime, tmp_path):

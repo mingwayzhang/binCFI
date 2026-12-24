@@ -168,6 +168,59 @@ def test_library_without_code(cfi_runtime, tmp_path):
     assert r.stdout == b"42\n"
 
 
+MEMMOVE_MAIN = r"""
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+static unsigned long sum(const unsigned char *p, size_t n) {
+    unsigned long h = 1469598103934665603UL;
+    for (size_t i = 0; i < n; i++) h = (h ^ p[i]) * 1099511628211UL;
+    return h;
+}
+int main(void) {
+    static const size_t sizes[] = {80, 127, 200, 1000, 4096, 20000, 70000, 300000};
+    size_t max = 300000 + 64;
+    unsigned char *a = malloc(2 * max), *b = malloc(2 * max);
+    for (size_t i = 0; i < 2 * max; i++) a[i] = (unsigned char)(i * 7 + i / 251);
+    unsigned long h = 0;
+    for (size_t k = 0; k < sizeof sizes / sizeof *sizes; k++)
+        for (int s = 0; s < 16; s++)
+            for (int d = 0; d < 16; d++) {
+                size_t n = sizes[k];
+                memcpy(b + d, a + s, n);                /* forward, no overlap */
+                h = h * 31 + sum(b + d, n);
+                memmove(b + d + 17, b + d, n);          /* overlapping, backward */
+                h = h * 31 + sum(b + d + 17, n);
+                memmove(b + d, b + d + 33, n - 16);     /* overlapping, forward */
+                h = h * 31 + sum(b + d, n - 16);
+            }
+    printf("%lx\n", h);
+    return 0;
+}
+"""
+# glibc's feature names before and after 2.33; a name a version does not know is ignored.
+NO_AVX = ("-AVX2_Usable,-AVX2,-AVX512F_Usable,-AVX512F,-AVX_Fast_Unaligned_Load,-Fast_Unaligned_Load,"
+          "-Fast_Unaligned_Copy,-ERMS,-Prefer_ERMS,-Prefer_FSRM,-FSRM")
+
+
+@pytest.mark.parametrize("backward", ["-Fast_Copy_Backward", "Fast_Copy_Backward"])
+def test_memmove_without_avx(cfi_runtime, tmp_path, backward):
+    """docs/cases.md JT-16: on a CPU without AVX (here: AVX turned off by tunables), glibc 2.28
+    to 2.35 copy with __memmove_ssse3 (or _ssse3_back), whose shl_N blocks jump through %r9 to
+    one of two loops, the second with a prefetch. Every alignment, sizes below and above the
+    prefetch threshold, both overlap directions; output compared with the original."""
+    src = tmp_path / "mm.c"
+    src.write_text(MEMMOVE_MAIN)
+    main = tmp_path / "mm"
+    subprocess.run(["gcc", "-O2", "-fno-builtin", "-o", main, src], check=True)
+    env = {"GLIBC_TUNABLES": f"glibc.cpu.hwcaps={NO_AVX},{backward}"}
+    expected = subprocess.run([main], capture_output=True, timeout=60, env=env)
+    assert expected.returncode == 0, expected
+    cfi_runtime.put(main)
+    actual = cfi_runtime.run([main], env=cfi_runtime.env(BINCFI_UNINSTRUMENTED="deny", **env), timeout=120)
+    assert (actual.returncode, actual.stdout, actual.stderr) == (0, expected.stdout, expected.stderr), actual
+
+
 @needs_compilers
 def test_cancellation_and_backtrace_load_libgcc_s(m4_runtime, tmp_path):
     # libc loads libgcc_s with dlopen to unwind a cancelled thread and for backtrace().
@@ -339,8 +392,164 @@ def test_signal_handlers(cfi_runtime, tmp_path):
     assert r.returncode == -signal.SIGABRT and b"CFI violation: signal handler to 0x" in r.stderr, r
 
 
+SIGNAL_FRAME_MAIN = r"""
+#include <csignal>
+#include <cstdio>
+#include <cstring>
+#include <dlfcn.h>
+#include <execinfo.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdexcept>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <ucontext.h>
+#include <unistd.h>
+
+struct Fault : std::runtime_error { using std::runtime_error::runtime_error; };
+static int *volatile bad = nullptr;
+static int fds[2], fds2[2];
+static char fifo[64];
+
+static const char *name_of(void *ctx) {   /* the function the interrupted address is in */
+    Dl_info di;
+    void *pc = (void *)((ucontext_t *)ctx)->uc_mcontext.gregs[REG_RIP];
+    return dladdr(pc, &di) && di.dli_sname ? di.dli_sname : "?";
+}
+static int reaches(const char *fn) {   /* backtrace() through the signal frame finds fn */
+    void *f[64];
+    int n = backtrace(f, 64), found = 0;
+    char **names = backtrace_symbols(f, n);
+    for (int i = 0; i < n; i++) found |= strstr(names[i], fn) != nullptr;
+    return found;
+}
+static void on_segv(int, siginfo_t *, void *) {
+    /* the interrupted address is a translated one (docs/syscalls.md §0, B1): no name */
+    printf("fault, backtrace reaches main: %d\n", reaches("(main+"));
+    throw Fault("segv");   /* through the signal frame (-fnon-call-exceptions) */
+}
+static void on_skip(int, siginfo_t *, void *ctx) {
+    ((ucontext_t *)ctx)->uc_mcontext.gregs[REG_RIP] += 2;   /* past the 2-byte load */
+}
+static void on_usr1(int, siginfo_t *, void *ctx) {
+    printf("interrupted in %s, backtrace reaches blocker: %d\n", name_of(ctx), reaches("(blocker+"));
+}
+extern "C" __attribute__((noinline)) int faulting(int *p) { return *p + 1; }
+struct Guard {
+    const char *name;
+    ~Guard() { printf("%s destroyed\n", name); }
+};
+static void *reader(void *) {   /* cancelled while blocked in read(): its destructors run */
+    Guard g{"reader guard"};
+    char c;
+    if (read(fds[0], &c, 1) < 0) return nullptr;
+    return nullptr;
+}
+static void *opener(void *) {   /* cancelled while blocked in open() (followed for /proc/self/exe) */
+    Guard g{"opener guard"};
+    int fd = open(fifo, O_RDONLY);
+    if (fd >= 0) close(fd);
+    return nullptr;
+}
+extern "C" __attribute__((noinline)) void *blocker(void *) {   /* syscall(): no constant number */
+    char c;
+    long n = syscall(SYS_read, fds2[0], &c, 1);
+    printf("read %ld\n", n);
+    return nullptr;
+}
+int main() {
+    setvbuf(stdout, nullptr, _IOLBF, 0);
+    struct sigaction sa = {}, old;
+    sa.sa_sigaction = on_segv;
+    sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+    sigaction(SIGSEGV, &sa, nullptr);
+    sigaction(SIGSEGV, nullptr, &old);
+    printf("handler kept: %d\n", old.sa_sigaction == on_segv);
+    for (int i = 0; i < 3; i++) {
+        try {
+            Guard g{"loop guard"};
+            faulting(bad);
+        } catch (const Fault &e) {
+            printf("caught %s\n", e.what());
+        }
+    }
+    sa.sa_sigaction = on_skip;
+    sigaction(SIGSEGV, &sa, nullptr);
+    long x = 0;
+    __asm__ volatile(".byte 0x8b, 0x00\n\tmov $42, %%eax" : "+a"(x) : : "memory");   /* mov (%rax),%eax */
+    printf("skipped: %ld\n", x);
+    if (pipe(fds) || pipe(fds2)) return 2;
+    pthread_t t;
+    pthread_create(&t, nullptr, reader, nullptr);
+    usleep(50000);
+    pthread_cancel(t);
+    void *r;
+    pthread_join(t, &r);
+    printf("cancelled: %d\n", r == PTHREAD_CANCELED);
+    snprintf(fifo, sizeof fifo, "/tmp/bincfi-fifo-%d", (int)getpid());
+    if (mkfifo(fifo, 0600)) return 4;
+    pthread_create(&t, nullptr, opener, nullptr);
+    usleep(50000);
+    pthread_cancel(t);
+    pthread_join(t, &r);
+    unlink(fifo);
+    printf("cancelled: %d\n", r == PTHREAD_CANCELED);
+    sa.sa_sigaction = on_usr1;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigaction(SIGUSR1, &sa, nullptr);
+    pthread_create(&t, nullptr, blocker, nullptr);
+    usleep(50000);
+    pthread_kill(t, SIGUSR1);
+    usleep(50000);
+    if (write(fds2[1], "x", 1) != 1) return 3;
+    pthread_join(t, nullptr);
+    return 0;
+}
+"""
+SIGNAL_FRAME_OUT = b"""handler kept: 1
+fault, backtrace reaches main: 1
+loop guard destroyed
+caught segv
+fault, backtrace reaches main: 1
+loop guard destroyed
+caught segv
+fault, backtrace reaches main: 1
+loop guard destroyed
+caught segv
+skipped: 42
+reader guard destroyed
+cancelled: 1
+opener guard destroyed
+cancelled: 1
+interrupted in syscall, backtrace reaches blocker: 1
+read 1
+"""
+
+
+@needs_compilers
+def test_unwinding_through_signal_frames(m4_runtime, tmp_path):
+    # docs/cases.md LDR-17 and LDR-18: the interrupted address stays translated, and the
+    # copy's translated FDEs and LSDAs describe it, so libgcc unwinds through the signal
+    # frame; a system call the generic hook makes is shown as made at its site (glibc 2.41
+    # and later: every cancellable one). A throw from a SIGSEGV handler is caught,
+    # backtrace() reaches main, a thread cancelled while blocked in read() or in open()
+    # (followed) runs its destructors (on glibc 2.41 and later the cancellation itself
+    # hung), a handler that skips an instruction (on the translated address) resumes after
+    # it, and a restarted system call is made again.
+    (tmp_path / "main.cc").write_text(SIGNAL_FRAME_MAIN)
+    main = tmp_path / "main"
+    subprocess.run(["g++", "-O2", "-fnon-call-exceptions", "-rdynamic", "-pthread", "-o", main, tmp_path / "main.cc",
+                    *DL_LIBS], check=True)
+    m4_runtime.put(main)
+    expected = subprocess.run([main], capture_output=True, timeout=60)
+    assert (expected.returncode, expected.stdout) == (0, SIGNAL_FRAME_OUT), expected
+    r = m4_runtime.run([main], env=m4_runtime.env(BINCFI_UNINSTRUMENTED="deny"), timeout=60)
+    assert (r.returncode, r.stdout, r.stderr) == (0, expected.stdout, expected.stderr), r
+
+
 FFI_MAIN = r"""
 #include <ffi.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -356,7 +565,27 @@ static void twice_impl(ffi_cif *cif, void *ret, void **args, void *user) {
     (void)cif, (void)user;
     *(double *)ret = *(double *)args[0] * 2.5;   /* a closure with SSE arguments */
 }
+static int hits, last_sig;
+static void on_signal_impl(ffi_cif *cif, void *ret, void **args, void *user) {
+    (void)cif, (void)ret, (void)user;
+    last_sig = *(int *)args[0];
+    hits++;
+}
+static int closure_as_handler(void) {   /* a ctypes callback given to signal() (LDR-21) */
+    ffi_cif cif;
+    ffi_type *arg[1] = {&ffi_type_sint};
+    void *code;
+    ffi_closure *c = ffi_closure_alloc(sizeof(ffi_closure), &code);
+    ffi_prep_cif(&cif, FFI_DEFAULT_ABI, 1, &ffi_type_void, arg);
+    ffi_prep_closure_loc(c, &cif, on_signal_impl, 0, code);
+    signal(SIGUSR1, (void (*)(int))code);
+    for (int i = 0; i < 3; i++) raise(SIGUSR1);
+    void (*prev)(int) = signal(SIGUSR1, SIG_DFL);
+    printf("handler: %d calls, signal %d, given back: %d\n", hits, last_sig, prev == (void (*)(int))code);
+    return 0;
+}
 int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "handler")) return closure_as_handler();
     ffi_cif cif, cif2;
     ffi_type *pp[2] = {&ffi_type_pointer, &ffi_type_pointer}, *d[1] = {&ffi_type_double};
     void *code, *code2;
@@ -373,7 +602,7 @@ int main(int argc, char **argv) {
     int v[8] = {5, 3, 8, 1, 9, 2, 7, 4};
     qsort(v, 8, sizeof v[0], (int (*)(const void *, const void *))code);   /* called from libc */
     double x = ((double (*)(double))code2)(2.0);
-    if (argc > 1) {   /* forged: the trampoline's entry is another function */
+    if (argc > 1 && !strcmp(argv[1], "forged")) {   /* the trampoline's entry is another function */
         unsigned char *t = code;   /* before libffi 3.3, `movabs $entry,%r11` first (LDR-14) */
         void *other = (void *)getpid;
         memcpy(t + (t[0] == 0xf3 ? 24 : t[0] == 0x49 ? 2 : 16), &other, sizeof other);
@@ -401,3 +630,8 @@ def test_libffi_closures(cfi_runtime, tmp_path):
     assert (r.returncode, r.stdout, r.stderr) == (0, b"1 9 1 5\n", b""), r
     r = cfi_runtime.run([main, "forged"], env=env)
     assert r.returncode == -signal.SIGABRT and b"CFI violation: icall at 0x" in r.stderr, r
+    # docs/cases.md LDR-21: a closure as a signal handler gets its %r10 from the trampoline
+    native = subprocess.run([main, "handler"], capture_output=True, timeout=30)
+    assert (native.returncode, native.stdout) == (0, b"handler: 3 calls, signal 10, given back: 1\n"), native
+    r = cfi_runtime.run([main, "handler"], env=env)
+    assert (r.returncode, r.stdout, r.stderr) == (0, native.stdout, b""), r

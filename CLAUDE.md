@@ -18,14 +18,15 @@ binCFI is a new implementation, written from the published paper and this reposi
 - Python 3.12, managed with **uv** (`~/.local/bin/uv`); tests with pytest.
 - Capstone 5 (disassembly), pyelftools (ELF/DWARF reading), GNU binutils 2.42 (`as` assembles the translated code; `ld`, `objdump`, `readelf` in tests). ELF output is our own append-only writer (`elf/writer.py`); LIEF was dropped because it moves original bytes.
 - Runtime pieces injected into binaries: hand-written x86-64 assembly (lookups) and freestanding C (ld.so hooks, no libc).
-- Target system: Ubuntu 24.04 (WSL2), glibc 2.39, kernel 6.x.
+- Development system: Ubuntu 24.04 (WSL2), glibc 2.39, kernel 6.x. Supported: glibc 2.28 and later on x86-64 (docs/compat.md), tested in distribution roots (scripts/roots.py).
 
 ## Project Structure
 
 ```
-src/bincfi/      the tool: cli.py, store.py, deploy.py, elf/ (reader, writer), disasm/, analysis/, rewrite/ (emit, mtt, assemble, rewriter, ldso, libffi), runtime/ (lookup.s; ldso/rt.c + rt.s: the loader's runtime), daemon/ (later)
+src/bincfi/      the tool: cli.py, store.py, deploy.py, elf/ (reader, writer), disasm/, analysis/, rewrite/ (emit, mtt, assemble, rewriter, ldso, libffi, ehframe: translated FDEs and LSDAs, rseq: translated rseq descriptors), runtime/ (lookup.s; ldso/rt.c + rt.s: the loader's runtime), daemon/ (later)
 tests/unit/      unit tests
 tests/e2e/       harness.py (run original vs rewritten, hash originals) and end-to-end tests; test_shadow_stack.py + shadow_stack.cc (M5c: longjmp, signals, contexts, threads, vfork in shadow, table and small-ring modes)
+                 test_kernel_interfaces.py: every way a code address passes between a process and the kernel (docs/syscalls.md §0, cases A1–A12 and B1–B6)
 tests/analysis/  ground-truth tests (corpus .gt builds, libc6-dbg, debuginfod symbols); helper in tests/groundtruth.py
 tests/security/  hijack tests: corrupted pointers must end in a CFI violation (within and across modules)
 tests/modcheck/  the instrumented loader: dlopen/dlclose, warn/quiet/deny, store checks, wrong loader, PT_INTERP
@@ -42,6 +43,7 @@ docs/design.md   the approved design and milestone plan
 docs/usage.md    the user guide, end to end (install, rewrite/prewarm/run, modes, violations, overrides, upgrades, limitations, uninstall); keep it in step with the CLI
 docs/syscalls.md every system call binCFI handles (loader hooks, exec following, /proc/self/exe, executable memory, concurrency), what it does not, open items
 docs/cases.md    every exceptional case fixed: transfer type, binary/function, shape, symptom, fix, justification, test, commit
+docs/compat.md   supported systems (glibc 2.28 and later), what binCFI itself needs, how the distribution roots test it, version differences, M5d's glibc/libgcc anchors
 ```
 
 ## Conventions
@@ -59,7 +61,7 @@ docs/cases.md    every exceptional case fixed: transfer type, binary/function, s
 
 ## Common Commands
 
-CI (GitHub Actions, `.github/workflows/`) runs these commands: `ci.yml` on every push to main and every PR (lint; the default suite with the corpus built, libc6-dbg, coreutils debug files and the loader installed; 15 app scenarios selected with `BINCFI_APPS`, 8 of them C++), `extended.yml` weekly and on demand (all 35 app scenarios, `scripts/coreutils_check.py`, `scripts/libstdcxx_check.py --launch both`, the pairing tracer). Keep the workflows in step when a command, a test prerequisite or an app scenario's package changes.
+CI (GitHub Actions, `.github/workflows/`) runs these commands: `ci.yml` on every push to main and every PR (lint; the default suite with the corpus built, libc6-dbg, coreutils debug files and the loader installed; 15 app scenarios selected with `BINCFI_APPS`, 8 of them C++), `extended.yml` weekly and on demand (all 35 app scenarios, `scripts/coreutils_check.py`, `scripts/libstdcxx_check.py --launch both`, the pairing tracer, and the default suite inside the tier-1 distribution roots with the manylinux2014 corpus; tier 2 on demand through the `roots` input). Keep the workflows in step when a command, a test prerequisite or an app scenario's package changes.
 
 ```bash
 uv sync                          # install/refresh the virtualenv (.venv)
@@ -98,12 +100,14 @@ uv run scripts/scan_system.py /usr/bin /usr/lib/x86_64-linux-gnu [--limit N]   #
 uv run scripts/endbr_check.py FILE...                    # endbr64 placement vs the CALL table (IBT modules)
 uv run scripts/retbench/run.py [--base HEAD] [--runs 3] [--modes shadow,table]  # overhead per C++ microbenchmark and a python loop
                                  # (working tree, its M5c configurations, a revision)
-python3 -I scripts/roots.py list                 # M5e: distribution roots (glibc 2.28-2.44) and which are fetched
+python3 -I scripts/roots.py list [--tier 0|1|2|all] [--json]   # M5e (docs/compat.md): distribution roots (glibc 2.28-2.44) and which are fetched
 python3 -I scripts/roots.py fetch NAME [--tier 2]   # pull the official image into ~/.cache/bincfi/roots, install the toolchain (network)
-python3 -I scripts/roots.py venv                 # the portable Python 3.12 environment bind-mounted into roots
+python3 -I scripts/roots.py venv                 # the portable Python 3.12 environment bind-mounted into roots (BINCFI_ROOTS_VENV: elsewhere)
 python3 -I scripts/roots.py run NAME -- CMD...   # a command inside a root (unshare + chroot; the repository is mounted)
 python3 -I scripts/roots.py run NAME -- make -C $PWD/tests/corpus -j4   # the corpus, built by the root's compilers
 python3 -I scripts/roots.py pytest NAME [PYTEST ARGS]   # the test suite inside a root
+python3 -I scripts/roots.py run manylinux2014 -- make -C $PWD/tests/corpus -j4 CONFIGS="gcc-pie-O0 gcc-pie-O2 gcc-nopie-O0 gcc-nopie-O2"
+python3 -I scripts/roots.py pytest NAME --corpus-from manylinux2014 tests/e2e/test_rewrite_corpus.py   # programs built against glibc 2.17, run in NAME
 uv run scripts/anchor_report.py [--libc F] [--ldso F] [--libgcc F] [--libpthread F] [--json OUT]   # M5d anchors P1-P12, static
 ```
 

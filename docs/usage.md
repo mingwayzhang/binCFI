@@ -18,15 +18,17 @@ You don't need source code or debug information, and you don't need root except 
 
 ## 1. Requirements and installation
 
-**System:** x86-64 Linux with glibc. binCFI is developed and tested on Ubuntu 24.04 (glibc 2.39). It needs:
+**Supported systems:** x86-64 Linux with glibc 2.28 or later. That covers RHEL 8, 9 and 10 and their rebuilds, Debian 11, 12 and 13, Ubuntu 20.04 to 26.04, Amazon Linux 2023, openSUSE Leap 15.6 and Fedora. Each of these, and every glibc from 2.28 to 2.44, is tested; see [compat.md](compat.md). Programs built against older glibc (manylinux2014 wheels, vendor binaries) are supported on these systems. binCFI needs:
 
-- GNU binutils (`as`);
+- GNU binutils (`as`), 2.30 or later;
 - gcc, to build the loader's runtime;
-- Python 3.12 or later;
+- Python 3.12 or later: uv installs it on any of these systems;
 - [uv](https://docs.astral.sh/uv/).
 
 ```bash
-sudo apt install build-essential          # binutils and gcc
+sudo apt install build-essential          # Debian, Ubuntu: binutils and gcc
+sudo dnf install gcc binutils             # RHEL, Fedora, Amazon Linux
+sudo zypper install gcc binutils          # openSUSE
 curl -LsSf https://astral.sh/uv/install.sh | sh
 ```
 
@@ -52,7 +54,7 @@ This is the only step that needs root. The loader is shared by all users, and ea
 
 ### Keeping the loader current across glibc upgrades (recommended)
 
-The loader is a rewrite of one build of `ld.so`. When `apt` upgrades `libc6`, the loader becomes stale. Every protected program then warns at start-up:
+The loader is a rewrite of one build of `ld.so`. When the package manager upgrades glibc (`libc6` on Debian and Ubuntu), the loader becomes stale. Every protected program then warns at start-up:
 
 ```
 binCFI: WARNING: the binCFI loader is stale (made from another build than /lib64/ld-linux-x86-64.so.2): run `sudo bincfi install-loader`
@@ -60,7 +62,9 @@ binCFI: WARNING: the binCFI loader is stale (made from another build than /lib64
 
 Under `BINCFI_UNINSTRUMENTED=deny`, a stale loader refuses to run anything.
 
-To reinstall it automatically after every upgrade, install an apt hook. apt runs the hook as root, so binCFI refuses to install it from an installation your user can modify. Install binCFI somewhere only root can change, then add the hook:
+On distributions without apt (dnf, zypper), run `sudo bincfi install-loader --if-stale` after each glibc update; it reinstalls the loader only when the system `ld.so` has changed.
+
+On Debian and Ubuntu, to reinstall it automatically after every upgrade, install an apt hook. apt runs the hook as root, so binCFI refuses to install it from an installation your user can modify. Install binCFI somewhere only root can change, then add the hook:
 
 ```bash
 sudo ~/.local/bin/uv venv /opt/bincfi --python /usr/bin/python3.12
@@ -308,16 +312,16 @@ An override applies to the store copy of the original you name. The store copy i
 The system calls binCFI intercepts, and those it leaves alone, are listed in [syscalls.md](syscalls.md).
 
 - **A copy runs only under binCFI**, among rewritten modules: its original code isn't executable. Under another loader it crashes at once; in `warn` or `quiet` mode, an uninstrumented library crashes the program at its first call into or return to rewritten code. Use `deny` and `bincfi prewarm` (section 5).
-- **Children that aren't ready** (no store copy, set-id, `execveat` on a descriptor) run unprotected, in every mode; see section 5. binCFI protects the process itself; protecting what it starts is best effort ([syscalls.md](syscalls.md) §8). A child started with an empty environment (`env -i prog`) is run through the loader but, without `HOME` or `BINCFI_STORE`, finds no store, and crashes at its first library call.
+- **Children that aren't ready** (no store copy, set-id, `execveat` on a descriptor) run unprotected, in every mode; see section 5. binCFI protects the process itself; protecting what it starts is best effort ([syscalls.md](syscalls.md) §8). A child started with an empty environment (`env -i prog`) is protected with its parent's store, but in the default mode (`warn`) and following (`follow`), since its environment has no `BINCFI_*` setting.
 - **binCFI's own memory isn't yet protected from the program it guards.** An exploit that can already make policy-compliant calls with chosen arguments (`madvise`, `mprotect`, writes through `/proc/self/mem`) can turn the checks off. The fix is planned for M7 ([syscalls.md](syscalls.md) §9).
-- **Generated code** (JITs) isn't supported: `deny` mode refuses it, and in `warn` mode it crashes when it returns into rewritten code. libffi closures (ctypes callbacks) are supported, except as signal handlers, which is reported as a violation.
+- **Generated code** (JITs) isn't supported: `deny` mode refuses it, and in `warn` mode it crashes when it returns into rewritten code. libffi closures (ctypes callbacks) are supported, as signal handlers too.
 - **Static programs** have no loader: their copy carries binCFI's runtime and runs on its own, whether started by `bincfi run`, by a protected parent or as a `rewrite -o` copy. A static program's dynamically linked children aren't followed (they run as originals).
 - **Under `bincfi run`,** the auxiliary-vector entry `AT_EXECFN` names the loader. `/proc/self/exe` names the program.
 - **setuid/setgid programs:** `rewrite` never copies the set-id bits; an administrator grants them if wanted. A set-id copy runs with the loader ignoring your environment and store, so its libraries load unprotected, and it crashes at the first transfer into one of them.
 - **Very large libraries** such as libLLVM are currently too slow and memory-hungry to rewrite.
 - **The shadow stack** checks returns exactly where it can and falls back to the target check elsewhere: after a context switch (`swapcontext`, `setcontext`, coroutine libraries) for the frames below it, in signal handlers on an alternate stack for the frames below them, and in threads with stacks larger than `RLIMIT_STACK` for their deepest frames. It is turned off (with a warning unless `quiet`) when the program sets the `%gs` register (`arch_prctl(ARCH_SET_GS)`) or loads a library that writes it; `bincfi rewrite` says when a module does. Tools that rewrite return addresses at run time are reported as violations: **uretprobes** (`perf probe -x … %return`, bpftrace `uretprobe:`) on a protected process, and gcc's split stacks (`-fsplit-stack`, `__morestack`).
-- **Unwinding out of a signal handler** stops at the signal frame: the interrupted instruction is translated code, which has no unwind information yet (planned for M5d: unwind tables for the translated code). A C++ exception thrown from a handler (`-fnon-call-exceptions`) ends in `std::terminate`, `backtrace()` in a handler ends at the signal frame, and a thread cancelled while it waits in a cancellation point (`pthread_cancel` then arrives as a signal) skips its C++ destructors and C++ `pthread_cleanup_push` handlers. C cleanup handlers run, and so does everything when the thread is cancelled at `pthread_testcancel` or before it blocks.
-- **Backtraces from inside the vDSO:** the vDSO (`clock_gettime`, `gettimeofday`, `time`) is called through a loader trampoline; an unwinder started inside the vDSO by a signal handler stops at that trampoline.
+- **Signal handlers** see the interrupted address as the processor saved it: an address in binCFI's code for the program (its translated copy of the instruction, or binCFI's own code). Every rewritten file carries unwind tables for that code, so C++ exceptions thrown from handlers, `backtrace()` in handlers (profilers), and thread cancellation work as without binCFI. Return addresses above the interrupted frame are the program's own. `dladdr` of the interrupted address, and `si_addr` of a fault, name no function of the program: crash reporters show a binCFI address for the faulting frame.
+- **Kernel interfaces** binCFI handles in its own way ([syscalls.md](syscalls.md) §0): rseq critical sections work (librseq's layout; `bincfi rewrite` refuses a module whose sections it cannot translate completely, such as descriptors built at run time), and only the standard rseq signature can be registered; syscall user dispatch (`PR_SET_SYSCALL_USER_DISPATCH`) is refused; `personality(READ_IMPLIES_EXEC)` is ignored, and a program marked as needing an executable stack gets a non-executable one (code on the stack never runs under binCFI); seccomp filters that check the caller's address refuse binCFI's calls.
 - **Not supported:** 32-bit programs; modules built with kernel-style `-fsanitize=kcfi` (refused); the Intel CET shadow stack: rewritten copies are marked as not supporting it, so on a machine that enables it the protected process runs without it.
 - **Debugging:** gdb works on rewritten programs, but breakpoints on original addresses aren't redirected to the translated code yet.
 

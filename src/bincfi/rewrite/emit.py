@@ -7,6 +7,10 @@ The output is one `.text` section that becomes the module's new executable segme
     runtime      lookup routines and the violation reporter (runtime/lookup.s)
     translation  one label `.Lo_<addr>` per original instruction, in address order
     MTTs         the RET and CALL translation tables (rewrite/mtt.py)
+    sys sites    the generic-hook `syscall` sites, 16-byte entries {u32 site, u32 its
+                 translation, u32 the return address of its hook call, u32 the next
+                 instruction's translation}, in address order: rt.c shows a system call the
+                 hook makes as made at its site (glibc 2.41's cancellation; cases.md LDR-18)
 
 Original addresses are written as `(__bincfi_base+0x<addr>)`, where `__bincfi_base` is
 defined relative to the section start, so `as` resolves every reference itself: the object
@@ -36,13 +40,13 @@ Per instruction:
 
 The original code is not touched: the copy maps it without PROT_EXEC (elf/writer.py).
 
-Non-allocated sections: `.bincfi.map` lists (original, translated) offsets for every
-instruction; `.bincfi.sites` describes every indirect branch site but returns
-(rewrite/sites.py).
+Non-allocated sections, never loaded: `.bincfi.map` lists (original, translated) offsets for
+every instruction, for tools (gdb, M7); the runtime never reads it. `.bincfi.sites` describes
+every indirect branch site but returns (rewrite/sites.py).
 
-Header (format 7; 6 before the shadow stack, 5 before the original code became
-non-executable, 4 before calls and returns were paired, 3 before the system-call hooks), all
-offsets relative to the module's load base:
+Header (format 8; 7 before the system-call site table, 6 before the shadow stack, 5 before
+the original code became non-executable, 4 before calls and returns were paired, 3 before the
+system-call hooks), all offsets relative to the module's load base:
     0  "BINCFI\\0\\0"          8  u32 format, u32 flags (bit 0: position independent;
                                               bit 1: unused (was: original code kept);
                                               bit 2: a static program with the runtime;
@@ -62,6 +66,7 @@ offsets relative to the module's load base:
    80  u32 relaxed            (number of relaxed sites)
    84  u32 ffi[3]             (libffi's closure entries, 0 if unused; rewrite/libffi.py)
    96  u8 build-id length, build-id bytes (at most 31)
+  128  u32 sys, sys_size      (the system-call site table, see above)
 
 The link page (first page of the data segment) holds three pointers that ld.so's runtime
 fills when it maps the module, then makes read-only: the cross-module dispatchers for RET
@@ -71,8 +76,12 @@ not loaded by the binCFI loader: the target is let through, after a warning the 
 (the byte at offset 24 records that it was given; the page is writable in that case).
 Offset 32 holds the loader's system-call handler (rt.c rt_syscall), which the module's hooked
 `syscall` sites reach through __bincfi_syscall; null: a plain `syscall`. The byte at offset 40
-is the return mode (1: shadow stack; 0: table check only, also without a binCFI loader), and
-offset 48 the handler a clone-family child runs first (rt.s __bincfi_child_init).
+is the return mode (1: shadow stack; 0: table check only, also without a binCFI loader),
+offset 48 the handler a clone-family child runs first (rt.s __bincfi_child_init), and offsets
+56, 64 and 72 the loader's code range and load base (zero in a static program), which libc's
+`_dl_find_object` uses (docs/cases.md LDR-19). From offset 2048: the translated rseq
+descriptors (rewrite/rseq.py), written module-relative by the rewriter; the loader adds the
+load base.
 """
 
 from __future__ import annotations
@@ -82,16 +91,19 @@ from collections import Counter
 from dataclasses import dataclass, field
 
 from bincfi.analysis.module import Analysis
+from bincfi.analysis.jumptables import reg64
 from bincfi.analysis.targets import CALL_CLASS, RET_CLASS, BranchKind, switch_returns
 from bincfi.disasm import Flow, Insn
 from bincfi.disasm.insn import LEGACY_PREFIXES
-from bincfi.rewrite import sites
+from bincfi.rewrite import rseq, sites
+from bincfi.rewrite.ehframe import FramePlan
+from bincfi.rewrite.ldso import GENERIC as GENERIC_HOOK
 from bincfi.rewrite.libffi import MAP_FFI
 from bincfi.rewrite.libffi import MAX_ENTRIES as MAX_FFI_ENTRIES
 from bincfi.rewrite.mtt import HashTable, build_table
 
-FORMAT = 7
-HEADER_SIZE = 128
+FORMAT = 8
+HEADER_SIZE = 136
 FLAG_PIC = 1
 FLAG_STATIC = 4  # a static program carrying the loader's runtime (rewrite/ldso.py)
 FLAG_FFI = 8  # libffi: closure entries listed at offset 84 (rewrite/libffi.py)
@@ -140,7 +152,7 @@ class Layout:
         return self.code - self.segment
 
 
-def plan_layout(analysis: Analysis, data_pages: int = 1, extra_phdrs: int = 3) -> Layout:
+def plan_layout(analysis: Analysis, data_pages: int = 1, extra_phdrs: int = 5) -> Layout:
     image = analysis.image
     end = max(s.vaddr + s.memsz for s in image.load_segments)
     # The writer places each new segment at file offset vaddr - delta, delta being the first
@@ -177,6 +189,8 @@ class EmittedModule:
     ret_table: HashTable
     call_table: HashTable
     stats: EmitStats
+    frames: FramePlan  # the translated FDEs (rewrite/ehframe.py), verified after assembly
+    rseq: rseq.RseqPlan | None = None  # rseq critical sections (rewrite/rseq.py)
 
 
 def _o(addr: int) -> str:
@@ -250,7 +264,25 @@ class Emitter:
         from bincfi.rewrite.ldso import syscall_numbers
 
         self.clone_sites = {a: nr for a, nr in syscall_numbers(analysis).items() if nr in CLONE_FAMILY}
+        self.sys_sites: list[int] = []  # generic-hook `syscall` sites, in address order (the site table)
+        self.frames = FramePlan(analysis)  # translated FDEs and LSDAs (rewrite/ehframe.py)
+        # libc's `_dl_find_object` (glibc 2.35 and later; docs/cases.md LDR-19): rtld's link
+        # map ends at ld.so's link-time `_end`, below the loader copy's code, so ld.so finds no
+        # object for a pc there, and libgcc 12 and later look FDEs up only through this
+        # function. Its translated entry replaces such a pc with ld.so's base, which is in
+        # rtld's map; the loader writes its range into the link page.
+        self.dlfo_entry = next(
+            (s.value for s in analysis.image.dynamic_symbols if s.name == "_dl_find_object" and s.defined and s.is_function),
+            None,
+        )
         self.switch_returns = switch_returns(analysis.dis, analysis.eh, analysis.branches)
+        # rseq critical sections: translated descriptors in the link page (docs/cases.md LDR-25)
+        try:
+            self.rseq = rseq.plan(analysis)
+        except rseq.RseqError as e:
+            raise RewriteError(str(e)) from None
+        self.rseq_aborts = {s.abort for s in self.rseq.sections} if self.rseq else set()
+        self.rseq_ends = {s.end: s.start for s in self.rseq.sections} if self.rseq else {}
         self.gs_writes = [
             i.addr
             for i in analysis.dis.insns
@@ -306,7 +338,41 @@ class Emitter:
 
     def _raw(self, insn: Insn) -> None:
         raw = self.image.read(insn.addr, insn.size)
+        if self.rseq is not None and insn.addr in self.rseq.refs:
+            # the address of an rseq descriptor: its translation's, in the link page
+            d, where = self.rseq.refs[insn.addr]
+            new = self.layout.data + self.rseq.link_offset(d)
+            self.stats.kinds["rseq_descriptor"] += 1
+            if where == "rip":
+                field_at = insn.disp_offset
+                self.out.append(_bytes(raw[:field_at]))
+                self.out.append(f"\t.long __bincfi_base+{new:#x}-.-{insn.size - field_at}")
+                if insn.size - field_at - 4:
+                    self.out.append(_bytes(raw[field_at + 4 :]))
+                return
+            # position-dependent: an absolute immediate or displacement
+            at, n = (insn.imm_offset, insn.imm_size) if where == "imm" else (insn.disp_offset, insn.disp_size)
+            if n < 8 and new >= 1 << (8 * n - 1):  # 32-bit fields are sign-extended
+                raise RewriteError(f"rseq: the translated descriptor at {new:#x} does not fit the field of {insn}")
+            raw = raw[:at] + new.to_bytes(n, "little") + raw[at + n :]
+            if insn.rip_ref is None:
+                self.out.append(_bytes(raw))
+                return
+            # an operand of its own is rip-relative: relocated below, with the patched bytes
+        if insn.mnemonic in ("ud0", "ud1"):
+            # the same trap; librseq's carries the rseq signature in its operand (rewrite/rseq.py)
+            self.stats.kinds["ud2"] += 1
+            self.out.append("\tud2")
+            return
         if insn.rip_ref is None:
+            if insn.mnemonic == "mov" and insn.imms == (rseq.RSEQ_SIG,) and insn.mem is None and len(insn.reg_ops) == 1:
+                # RSEQ_SIG appears in the executable segment only before abort handlers
+                # (rewrite/rseq.py). lea leaves the flags as the mov does.
+                reg = insn.reg_ops[0]
+                full = reg64(reg)
+                self.stats.kinds["rseq_signature"] += 1
+                self.out += [f"\tmov ${rseq.RSEQ_SIG - 1:#x}, %{reg}", f"\tlea 1(%{full}), %{reg}"]
+                return
             self.out.append(_bytes(raw))
             return
         disp = (insn.rip_ref - insn.end + (1 << 31)) % (1 << 32) - (1 << 31)
@@ -368,7 +434,6 @@ class Emitter:
         if insn.mnemonic not in ("call", "jmp") or kind is None or (insn.mem is not None and insn.mem.size != 8):
             self._unsupported(insn, "unsupported indirect branch")
             return
-        boundary_exit = ["\tlea 8(%rsp), %rsp", "\tjmp *-8(%rsp)"]
         if self.ffi is not None and insn.rip_ref in self.ffi.mmap_slots:
             # libffi's mmap: mark the request as libffi's (rewrite/libffi.py). The flags
             # argument is an int in %ecx; the flags register is dead at a call or PLT jump.
@@ -384,22 +449,31 @@ class Emitter:
                 # below the return address is dead at a call: park the pointer at F-IC_PARK
                 # first, where the stub (%rsp = F-8) reads it. docs/cases.md RW-7.
                 k = IC_PARK - 8
-                self.out += [f"\tlea -{k}(%rsp), %rsp", f"\tpushq {m.disp + k}(%rsp)", f"\tlea {IC_PARK}(%rsp), %rsp"]
+                a, fr = insn.addr, self.frames
+                self.out += [f"\tlea -{k}(%rsp), %rsp", *fr.save(a), *fr.move(a, k), f"\tpushq {m.disp + k}(%rsp)"]
+                self.out += [*fr.move(a, k + 8), f"\tlea {IC_PARK}(%rsp), %rsp", *fr.restore(a)]
                 push = f"\tpushq -{k}(%rsp)"
             else:
                 push = f"\tpushq {_branch_operand(insn, 8)}"
-            self._call_with_stub(insn, [push, *self._lookup_call(insn, kind, "icall"), *boundary_exit])
+            # In the stub, a callee's first instructions: CFA = %rsp + 8, + 8 while the
+            # target is on the stack (the stubs' FDEs, rewrite/ehframe.py)
+            body = [push, "\t.cfi_def_cfa_offset 16", *self._lookup_call(insn, kind, "icall")]
+            body += ["\tlea 8(%rsp), %rsp", "\t.cfi_def_cfa_offset 8", "\tjmp *-8(%rsp)"]
+            self._call_with_stub(insn, body)
         elif kind is BranchKind.PLT:
             self.stats.kinds["plt"] += 1
-            self.out += [f"\tpushq {_branch_operand(insn)}", *self._lookup_call(insn, kind, "plt"), *boundary_exit]
+            a, fr = insn.addr, self.frames
+            self.out += [f"\tpushq {_branch_operand(insn)}", *fr.save(a), *fr.move(a, 8), *self._lookup_call(insn, kind, "plt")]
+            self.out += ["\tlea 8(%rsp), %rsp", *fr.restore(a), "\tjmp *-8(%rsp)"]
         elif kind in sites.RELAXABLE:
             routine = sites.RELAXED_ROUTINE if insn.addr in self.relax else sites.DEFAULT_ROUTINE[kind]
             self.stats.kinds[kind.value] += 1
             if insn.addr in self.relax:
                 self.stats.kinds["relaxed"] += 1
-            self.out.append(f"\tlea -128(%rsp), %rsp\n\tpushq {_branch_operand(insn, 128)}")
+            a, fr = insn.addr, self.frames
+            self.out += ["\tlea -128(%rsp), %rsp", *fr.save(a), *fr.move(a, 128), f"\tpushq {_branch_operand(insn, 128)}"]
             # The routine goes to the target's translation; it does not return here.
-            self.out += self._lookup_call(insn, kind, routine)
+            self.out += [*fr.move(a, 136), *self._lookup_call(insn, kind, routine), *fr.restore(a)]
         else:
             self._unsupported(insn, f"indirect branch of kind {kind.value}")
 
@@ -408,6 +482,10 @@ class Emitter:
             self._unsupported(insn, f"unsupported return ({insn.mnemonic})")
             return
         self.stats.kinds["ret"] += 1
+        a, fr = insn.addr, self.frames
+        dead = fr.dead_slots(a)  # slots below %rsp that the call below overwrites (rewrite/ehframe.py)
+        if dead:
+            self.out += [*fr.save(a), *dead]
         if insn.addr in self.switch_returns:
             self.stats.kinds["ret_switch"] += 1
             self.out.append("\tcall __bincfi_ret_sw")
@@ -415,6 +493,8 @@ class Emitter:
             self.out.append("\tcall __bincfi_ret")
         self.out += self._site(insn)
         self._raw(insn)  # the original ret (or ret $n), popping the translated return address
+        if dead:
+            self.out += fr.restore(a)
 
     def _one(self, insn: Insn, nxt: Insn | None) -> None:
         if insn.mnemonic == ".byte":
@@ -437,12 +517,24 @@ class Emitter:
             # clone, vfork, clone3: the child may start on a new stack at the next
             # instruction, so the system call stays at the site (lookup.s BINCFI_CLONE).
             self.stats.kinds["syscall_clone"] += 1
-            self.out.append(f"\tBINCFI_CLONE {self.clone_sites[insn.addr]}")
+            a, fr = insn.addr, self.frames
+            # The child's path moves %rsp by 128, then 136 (rows for it: rewrite/ehframe.py)
+            cfi = [";".join(x).replace("\t", " ") for x in (fr.save(a) + fr.move(a, 128), fr.move(a, 136), fr.restore(a))]
+            self.out.append(f"\tBINCFI_CLONE {self.clone_sites[insn.addr]}" + "".join(f', "{c}"' for c in cfi))
         elif insn.addr in self.sys_hooks:
             # A hooked system call (rewrite/ldso.py): the hook makes the system call. It is
             # called below the red zone, which the function around the site may be using.
             self.stats.kinds["syscall_hook"] += 1
-            self.out += ["\tlea -128(%rsp), %rsp", f"\tcall {self.sys_hooks[insn.addr]}", "\tlea 128(%rsp), %rsp"]
+            hook = self.sys_hooks[insn.addr]
+            a = insn.addr
+            fr = self.frames
+            self.out += ["\tlea -128(%rsp), %rsp", *fr.save(a), *fr.move(a, 128), f"\tcall {hook}"]
+            if hook == GENERIC_HOOK:
+                # rt.c shows a call the generic hook makes as made here (the site table)
+                self.sys_sites.append(a)
+                self.out += [f".Lsysr_{a:x}:", "\tlea 128(%rsp), %rsp", *fr.restore(a), f".Lsysn_{a:x}:"]
+            else:
+                self.out += ["\tlea 128(%rsp), %rsp", *fr.restore(a)]
         else:
             if insn.rip_ref is None:
                 self.stats.kinds["copy"] += 1
@@ -450,15 +542,45 @@ class Emitter:
 
     # -- module ----------------------------------------------------------------------------
 
+    def _flush_stubs(self) -> None:
+        """The queued call stubs, with an FDE of their own: they run as the callee's first
+        instructions (CFA = %rsp + 8, the return address at CFA - 8: R' until the stub sets
+        R). They are placed only between translated FDEs (rewrite/ehframe.py)."""
+        if self.stubs:
+            self.out += ["\t.cfi_startproc", *self.stubs, "\t.cfi_endproc"]
+            self.stubs = []
+
     def _translation(self) -> None:
         insns = self.dis.insns
         out = self.out
+        frames = self.frames
         for k, insn in enumerate(insns):
             nxt = insns[k + 1] if k + 1 < len(insns) else None
             if self.annotate:
                 out.append(f"# {insn}")
+            if self.stubs and frames.run_starting(insn.addr) is not None:
+                # Stubs left by code without unwind information that runs into this
+                # function: placed before it, jumped over.
+                out.append(f"\tjmp {_label(insn.addr)}")
+                self._flush_stubs()
+            if insn.addr in self.rseq_aborts:
+                # rseq: the kernel checks for the signature before abort_ip (rewrite/rseq.py)
+                out += ["\t.byte 0xeb, 0x04", f"\t.long {rseq.RSEQ_SIG:#x}"]
             out.append(f"{_label(insn.addr)}:")
+            out += frames.lines.get(insn.addr, ())
+            if insn.addr == self.dlfo_entry:
+                # the flags are dead at a call
+                out += [
+                    "\tcmp __bincfi_link_rtld_lo(%rip), %rdi",
+                    "\tjb .Lbincfi_dlfo",
+                    "\tcmp __bincfi_link_rtld_hi(%rip), %rdi",
+                    "\tjae .Lbincfi_dlfo",
+                    "\tmov __bincfi_link_rtld_base(%rip), %rdi",
+                    ".Lbincfi_dlfo:",
+                ]
             self._one(insn, nxt)
+            if insn.end in self.rseq_ends and self.rseq_ends[insn.end] <= insn.addr:
+                out.append(f"__bincfi_rseq_end_{self.rseq_ends[insn.end]:x}:")
             falls = insn.flow in (Flow.NONE, Flow.JCC, Flow.SYSCALL, Flow.CALL) or insn.mnemonic == ".byte"
             if falls and (nxt is None or nxt.addr != insn.end):
                 # The original runs into data or off the end of the section here (after a
@@ -467,11 +589,18 @@ class Emitter:
                 self.stats.fallthrough_into_data.append(insn.addr)
                 out.append(f"\tjmp {_o(insn.end)}")
                 falls = False
-            if not falls and insn.mnemonic != ".byte" and self.stubs:
-                out += self.stubs
-                self.stubs = []
-        out += self.stubs
-        self.stubs = []
+            run = frames.ends(insn.addr)
+            if run is not None:
+                # The end of a translated FDE: the stubs queued in it follow it
+                if falls:
+                    out.append(f"\tjmp {_label(nxt.addr)}")
+                out += [f"{run.end_label}:", "\t.cfi_endproc"]
+                self._flush_stubs()
+            elif not falls and insn.mnemonic != ".byte" and frames.run_of(insn.addr) is None:
+                if self.rseq is None or insn.addr not in self.rseq.inside:  # nothing inside a section
+                    self._flush_stubs()
+        self._flush_stubs()
+        out += frames.lsda_lines
         self.stats.instructions = len(insns)
 
     def _table(self, name: str, table: HashTable) -> None:
@@ -528,6 +657,8 @@ class Emitter:
             "\t.long " + ", ".join(self._ffi_entries()),
             "\t.org __bincfi_header+96",
             f"\t.byte {len(bid)}" + "".join(f", {b:#04x}" for b in bid),
+            "\t.org __bincfi_header+128",
+            "\t.long __bincfi_systab-__bincfi_base, __bincfi_systab_end-__bincfi_systab",
             f"\t.org __bincfi_header+{HEADER_SIZE}",
         ]
 
@@ -550,6 +681,9 @@ class Emitter:
             f"\t.set __bincfi_link_sys, __bincfi_base+{self.layout.data + 32:#x}",
             f"\t.set __bincfi_link_mode, __bincfi_base+{self.layout.data + 40:#x}",
             f"\t.set __bincfi_link_child, __bincfi_base+{self.layout.data + 48:#x}",
+            f"\t.set __bincfi_link_rtld_lo, __bincfi_base+{self.layout.data + 56:#x}",
+            f"\t.set __bincfi_link_rtld_hi, __bincfi_base+{self.layout.data + 64:#x}",
+            f"\t.set __bincfi_link_rtld_base, __bincfi_base+{self.layout.data + 72:#x}",
             f"\t.set __bincfi_ret_shift, {ret_table.shift}",
             f"\t.set __bincfi_ret_mask, {ret_table.mask}",
             f"\t.set __bincfi_call_shift, {call_table.shift}",
@@ -569,11 +703,17 @@ class Emitter:
             # libffi before 3.3: the closure entry with the carry flag its trampoline sets
             # (rewrite/libffi.py; rt.c ffi_target)
             entry = _label(self.ffi.entries[0])
-            out += [f".Lbincfi_ffi_stc:\n\tstc\n\tjmp {entry}", f".Lbincfi_ffi_clc:\n\tclc\n\tjmp {entry}"]
+            out += ["\t.cfi_startproc", f".Lbincfi_ffi_stc:\n\tstc\n\tjmp {entry}", f".Lbincfi_ffi_clc:\n\tclc\n\tjmp {entry}", "\t.cfi_endproc"]
         self._translation()
         self._table("__bincfi_mtt_ret", ret_table)
         self._table("__bincfi_mtt_call", call_table)
+        out += ["\t.balign 8", "__bincfi_systab:"]
         out += [
+            f"\t.long {a:#x}, {_label(a)}-__bincfi_base, .Lsysr_{a:x}-__bincfi_base, .Lsysn_{a:x}-__bincfi_base"
+            for a in self.sys_sites
+        ]
+        out += [
+            "__bincfi_systab_end:",
             "\t.balign 16",
             "__bincfi_end:",
             "\t.set __bincfi_span, __bincfi_end-__bincfi_base",
@@ -586,7 +726,7 @@ class Emitter:
         for addr, kind, routine in sorted(self.site_records, key=lambda r: r[0]):
             out += sites.record(addr, f".Ls_{addr:x}-__bincfi_base", kind, routine, evidence.get(addr, 0), addr in self.relax)
         out.append("")
-        return EmittedModule("\n".join(out), self.layout, ret_table, call_table, self.stats)
+        return EmittedModule("\n".join(out), self.layout, ret_table, call_table, self.stats, self.frames, self.rseq)
 
 
 def emit_module(

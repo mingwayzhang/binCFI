@@ -19,7 +19,7 @@ from bincfi.analysis.module import Analysis, analyze
 from bincfi.elf import ElfImage, UnsupportedBinary
 from bincfi.elf import writer
 from bincfi.rewrite.assemble import assemble
-from bincfi.rewrite import ldso, libffi, sites
+from bincfi.rewrite import ehframe, ldso, libffi, rseq, sites
 from bincfi.rewrite.emit import HEADER_SIZE, EmitStats, emit_module, plan_layout
 
 
@@ -34,6 +34,11 @@ class RewriteResult:
     code_start: int
     code_size: int
     original_code_bytes: int  # the original executable bytes, now mapped non-executable
+    fdes_translated: int = 0  # translated FDEs in the copy's .eh_frame_hdr (rewrite/ehframe.py)
+    fdes_skipped: dict[str, int] = field(default_factory=dict)  # reason -> original FDEs without one
+    unwind_bytes: int = 0  # the new .eh_frame, LSDAs excluded, and .eh_frame_hdr
+    rseq_sections: int = 0  # rseq critical sections given translated descriptors (rewrite/rseq.py)
+    stray_signatures: list[int] = field(default_factory=list)  # RSEQ_SIG elsewhere than before an abort handler
     seconds: dict[str, float] = field(default_factory=dict)
 
     def summary(self) -> str:
@@ -46,6 +51,18 @@ class RewriteResult:
             f"  original code: {self.original_code_bytes} bytes, unchanged and not executable;"
             f" {len(a.targets.classes)} targets",
         ]
+        skipped = sum(self.fdes_skipped.values())
+        lines.append(
+            f"  unwind tables: {self.fdes_translated} translated FDEs, {self.unwind_bytes} bytes"
+            + (f"; {skipped} FDEs not translated (" + ", ".join(f"{k}: {v}" for k, v in sorted(self.fdes_skipped.items())) + ")" if skipped else "")
+        )
+        if self.rseq_sections:
+            lines.append(f"  rseq: {self.rseq_sections} critical sections, translated descriptors in the link page")
+        if self.stray_signatures:
+            lines.append(
+                f"  WARNING: the rseq signature appears at {len(self.stray_signatures)} other places in the executable segment"
+                f" (first at {self.stray_signatures[0]:#x}): a forged rseq descriptor could enter there"
+            )
         if s.kinds.get("gs_write"):
             lines.append(f"  writes %gs ({s.kinds['gs_write']} sites): the shadow stack is turned off when it is loaded")
         if s.unsupported_unreachable or s.bad_direct_targets or s.fallthrough_into_data:
@@ -118,15 +135,28 @@ def rewrite(
         raise AssertionError("assembled section does not start with the binCFI header")
     mapping = asm.sections[".bincfi.map"]
     translation = dict(struct.iter_unpack("<II", mapping))
+    content, unwind = _unwind_tables(image, em, asm, translation)
     seg = writer.NewSegment(
         vaddr=em.layout.segment,
         phdr_space=em.layout.phdr_space,
-        content=code,
+        content=content,
         header_offset=0,
         header_size=HEADER_SIZE,
         extra_sections=[(".bincfi.map", mapping), (sites.SECTION, asm.sections[sites.SECTION])],
+        code_size=len(code),
+        alloc_sections=[(".bincfi.eh_frame", *unwind["eh_frame"]), (".bincfi.eh_frame_hdr", *unwind["hdr"])],
+        eh_frame_hdr=unwind["hdr"],
     )
-    rw = writer.DataSegment(vaddr=em.layout.data, content=bytes(em.layout.data_size))
+    link = bytearray(em.layout.data_size)
+    if em.rseq is not None:
+        # the translated rseq descriptors, module-relative: the loader adds the load base
+        # when it fills the link page (rewrite/rseq.py; docs/cases.md LDR-25)
+        ends = {s.start: em.layout.code + asm.symbols[f"__bincfi_rseq_end_{s.start:x}"] for s in em.rseq.sections}
+        area = rseq.descriptor_templates(em.rseq, translation, ends)
+        link[rseq.LINK_AREA : rseq.LINK_AREA + len(area)] = area
+    aborts = {translation[s.abort] for s in em.rseq.sections} if em.rseq is not None else set()
+    stray = rseq.stray_signatures(content, em.layout.code, aborts)
+    rw = writer.DataSegment(vaddr=em.layout.data, content=bytes(link))
     entry = em.layout.code + asm.symbols["__bincfi_rt_start"] if rt is not None else None
     data = writer.build(original, seg, rw, interp=interp, entry=entry)
     # Never setuid/setgid: granting privileges to the rewritten copy is the administrator's
@@ -144,5 +174,66 @@ def rewrite(
         code_start=em.layout.code,
         code_size=len(code),
         original_code_bytes=sum(r.end - r.start for r in image.code_ranges),
+        fdes_translated=unwind["translated"],
+        fdes_skipped=unwind["skipped"],
+        unwind_bytes=unwind["eh_frame"][1] + unwind["hdr"][1],
+        rseq_sections=len(em.rseq.sections) if em.rseq is not None else 0,
+        stray_signatures=stray,
         seconds=seconds,
     )
+
+
+def _original_hdr_entries(image: ElfImage) -> list[tuple[int, int]] | None:
+    """The original .eh_frame_hdr's table, (start, FDE address), if it has one: what unwinders
+    searched before."""
+    seg = next((s for s in image.segments if s.type == "PT_GNU_EH_FRAME"), None)
+    if seg is None:
+        return None
+    try:
+        version, ptr_enc, count_enc, table_enc = image.read(seg.vaddr, 4)
+        if version != 1 or count_enc != ehframe.UDATA4 or table_enc != ehframe.DATAREL_SDATA4:
+            return None
+        c = ehframe._Cursor(image.read, seg.vaddr + 4)
+        c.pointer(ptr_enc)
+        n = c.fixed("<I")
+        raw = image.read(c.addr, 8 * n)
+        return [(seg.vaddr + a, seg.vaddr + b) for a, b in struct.iter_unpack("<ii", raw)]
+    except (ehframe.Unsupported, ValueError, struct.error):
+        return None
+
+
+def _unwind_tables(image: ElfImage, em, asm, translation: dict[int, int]) -> tuple[bytes, dict]:
+    """The segment's content: the assembled code, then the new .eh_frame (gas's, from the
+    translated FDEs and binCFI's own routines), then the merged .eh_frame_hdr. Translated FDEs
+    whose rows differ from the original's are left out of the table (rewrite/ehframe.py)."""
+    code = asm.text
+    base = em.layout.code  # module-relative address of the content
+    eh_off = (len(code) + 7) & ~7
+    eh = asm.eh_frame_at(eh_off) + bytes(4)  # with the terminator
+    head = code + bytes(eh_off - len(code)) + eh
+
+    def read(addr: int, n: int) -> bytes:
+        return head[addr - base : addr - base + n] if addr >= base else b""
+
+    new = ehframe.parse_eh_frame(read, base + eh_off, base + eh_off + len(eh))
+    frames = em.frames
+    bad = ehframe.verify(frames, new, translation, base)
+    skipped = dict(frames.skipped)
+    for reason in bad.values():
+        key = f"rows differ: {reason.split(' at ')[0]}"
+        skipped[key] = skipped.get(key, 0) + 1
+    left_out = {translation[a] for a in bad if a in translation}
+    original = _original_hdr_entries(image)
+    if original is None:
+        original = [(f.start, f.addr) for f in frames.fdes if f.end > f.start]
+    entries = original + [(f.start, f.addr) for f in new if f.end > f.start and f.start not in left_out]
+    hdr_off = (len(head) + 3) & ~3
+    hdr = ehframe.build_hdr(entries, base + eh_off, base + hdr_off)
+    content = head + bytes(hdr_off - len(head)) + hdr
+    info = {
+        "eh_frame": (eh_off, len(eh)),
+        "hdr": (hdr_off, len(hdr)),
+        "translated": len(frames.runs) - len(bad),
+        "skipped": skipped,
+    }
+    return content, info

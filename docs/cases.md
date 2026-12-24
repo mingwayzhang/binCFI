@@ -136,6 +136,23 @@ Open cases, and residue that was explained but not changed, are listed at the en
 - **Test:** `test_insn::test_xbegin_has_a_fallback_target`.
 - **Commit:** b2c3291.
 
+### DIS-8 UD1 takes a ModRM byte
+- **Transfer:** none: the bytes after a `ud1` (`0F B9 /r`).
+- **Where:** librseq and the kernel's rseq selftests: `ud1 0x53053053(%rip), %edi` right
+  before every abort handler, the rseq signature being the displacement. Found with the rseq
+  test (LDR-25).
+- **Shape:** Capstone 5 decodes `0F B9` as a 2-byte `ud1`, without the ModRM byte, SIB and
+  displacement the SDM gives it (objdump agrees with the SDM).
+- **Symptom:** the operand's bytes decoded as other instructions: here
+  `cmp $0x53053053, %eax`, copied with the signature into the translated code, where a forged
+  rseq descriptor could have used it.
+- **Fix:** the sweep decodes `ud1` with its ModRM byte and continues after it
+  (`disasm/insn.py` `decode`). `ud0` and `ud1` translate to `ud2`, which raises the same #UD.
+- **Why:** this is the instruction's architectural length.
+- **Test:** `test_rseq::test_ud1_takes_a_modrm_byte`; `test_rseq::test_descriptor_is_translated`
+  (no signature in the copy's executable segment but the one before the abort handler).
+- **Commit:** the M5e part 2 commit.
+
 ## Jump tables
 
 ### JT-1 Computed goto across basic blocks (vfprintf)
@@ -289,8 +306,9 @@ Open cases, and residue that was explained but not changed, are listed at the en
   definition must agree), but such walks also cross calls that do not return, which the
   walker takes as falling through. In perl's `Perl_yylex` that gave an already resolved
   switch a second, spurious table, and in glibc 2.28's `__memmove_ssse3` only one of the two
-  loops a block jumps to. So resolved sites are not walked again, and a table found this
-  way never makes a site stricter (`ijmp` checks CALL, then RET). `compare_analysis.py`:
+  loops a block jumps to (JT-16 resolves those). So resolved sites are not walked again,
+  and a table found this way never makes a site stricter (`ijmp` checks CALL, then RET).
+  `compare_analysis.py`:
   libgcc 10 +22 CC, libgcc 8 +17, libc 2.28 +50, libc 2.31 +16, nothing lost, no label
   changed; Ubuntu 24.04's libc, libstdc++, python3.12 and perl unchanged.
 - **Test:** `test_targets::test_dispatch_reached_only_through_another_table`; the debian11
@@ -395,6 +413,43 @@ Open cases, and residue that was explained but not changed, are listed at the en
 - **Test:** `test_targets::test_table_base_kept_across_a_tls_descriptor_call` (fails with an
   ordinary indirect call); the fedora45 root's app suite.
 - **Commit:** the M5e part 1 commit.
+
+### JT-16 A jump through the register a table set (glibc 2.28 to 2.35's `__memmove_ssse3`)
+- **Transfer:** indirect jump inside a function (`tail` without CET, `ijmp` with it).
+- **Where:** `__memmove_ssse3`, `__memcpy_ssse3` and their `_chk` entries in glibc 2.28 to 2.35
+  (RHEL 8 and 9, AL2023, Debian 11, Ubuntu 20.04 and 22.04, Fedora 29 to 36), and static
+  programs linked against them (`ldconfig`). glibc selects them on CPUs without AVX (before
+  2011), or with AVX turned off by tunables; 2.36 rewrote them without `shl_table`. Was an
+  open case after the M5e static sweep.
+- **Shape:** the dispatch `lea shl_table(%rip),%r11; movslq (%r11,%r9,4),%r9; lea
+  (%r11,%r9),%r9; jmp *%r9` enters block `L(shl_N)` with `%r9` = the block's own address. The
+  block does `lea 0x27(%r9),%r9`, and for a copy larger than half the data cache `lea
+  -7(%r9),%r9`, then `jmp *%r9` to one of its two loops (the second starts with a
+  `prefetchnta`); each loop ends with `jmp *%r9` back to its start.
+- **Symptom:** the walk back from each `jmp *%r9` crossed the table edge (JT-11) and ended in
+  the table's form plus the loop offset, enumerated without a bound. Entry 0's block is laid
+  out differently, so the enumeration stopped at entry 0 or a few entries later: the
+  prefetching loops were in no table, and a copy that took one stopped with a violation
+  (`ijmp at … to …` on RHEL 8, `tail call at …` on Debian 11). Found with
+  `test_memmove_without_avx` in the debian11 root.
+- **Fix:** crossing a table edge from a target T back to a `jmp *%reg` dispatch, the register
+  is T itself on that edge, so the walk substitutes the constant
+  (`Walker._across_table_edge`): each block's jumps resolve to that block's two loops.
+- **Why:** exact, not a heuristic: an edge from a register-indirect jump to T is only taken
+  with the register equal to T. It applies only where the walk already crossed table edges
+  (sites left without a table, JT-11), and what it finds still only adds CC targets; the site
+  keeps its label.
+- **Analysis change:** libc 2.28 (RHEL 8), 2.31 (Ubuntu 20.04), 2.32 (Fedora 33), 2.34
+  (RHEL 9), 2.35 (Ubuntu 22.04) and RHEL 8's static `ldconfig`: CC +76 -6; Debian 11's libc
+  and `ldconfig` (no CET): +106 -2. Every lost target is entry 0's block plus another block's
+  loop offset (an instruction inside `L(shl_0)` that no jump reaches); every table that lost
+  targets went from all blocks' loops to its own block's two. No label changed. libgcc 8 and
+  10 (JT-11's modules) and the host's libc, libstdc++, python3.12 and libperl unchanged.
+- **Test:** `test_targets::test_jump_through_the_register_a_table_set` (each jump gets its own
+  block's loops); `test_whole_process::test_memmove_without_avx` (every alignment, sizes below
+  and above the prefetch threshold, both overlap directions, with AVX off by tunables): fails
+  without the fix in the debian11 and rocky8 roots, passes in every root.
+- **Commit:** the M5e part 2 commit.
 
 ## Targets
 
@@ -870,7 +925,8 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   every module's (rt.c `exec_follow`): a static target runs as its store copy. Without one,
   deny mode stops already when the loader opens the program; in warn mode it runs as it is,
   with a warning (exec following is best effort since 2026-12-21). `bincfi run`
-  always goes through the loader again.
+  always goes through the loader again. Since LDR-15 the runtime runs the copy already when
+  ld.so opens the program, on every glibc.
 - **Why the store copy and not the loader:** a static program has no interpreter; its
   rewritten copy needs none (`deploy.interpreter_for`), and its IFUNC resolvers are handled
   in the copy itself (TGT-7). Since format 6 the copy carries the loader's runtime (LDR-7).
@@ -933,6 +989,10 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   `SIG_DFL`/`SIG_IGN`/`SIG_ERR`, a handler resuming at a label; a handler that is not a
   function entry is a violation); the vim app scenario.
 - **Commit:** the no-executable-original-code commit (2026-12-21).
+- **Since LDR-17:** the kernel enters a loader trampoline (rt.s `__bincfi_sig_tramp`) and
+  the handler's translation; the interrupted RIP stays translated, and the copies carry
+  translated FDEs. `rt_sigreturn_fix` still translates an original RIP through the MTTs only,
+  and a generic-hook site through the site table (LDR-18).
 
 ### LDR-7 Static programs carry the runtime
 - **Transfer:** the kernel entering a static program (static or static-pie) at `e_entry`;
@@ -976,8 +1036,8 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   would. Anything else there is a violation.
 - **Why:** the trampolines are interpreted, never run, so deny mode stays strict and no
   generated code executes. The marker is no security boundary: a K_FFI region allows only
-  what a direct call to a listed entry allows. A closure installed as a signal handler is a
-  violation (the kernel cannot set `%r10`).
+  what a direct call to a listed entry allows. A closure installed as a signal handler is
+  entered with its `%r10` by the loader's trampoline (LDR-21).
 - **Test:** `test_whole_process::test_libffi_closures` (closures called through `qsort`
   and directly; a forged trampoline is a violation); `test_libffi.py`.
 - **Commit:** the no-executable-original-code commit (2026-12-21).
@@ -1127,6 +1187,431 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   `test_whole_process::test_libffi_closures` (a closure with a double argument, and a forged
   entry) in the rocky8 root.
 - **Commit:** the M5e part 1 commit.
+
+### LDR-15 A static program run by ld.so before glibc 2.34
+- **Transfer:** the start of a static program under the binCFI loader (`bincfi run PROG`,
+  `ld.so.cfi PROG`, libstdcxx_check's loader launch of the `-static` tests).
+- **Where:** glibc 2.28 to 2.33 (Debian 11, Ubuntu 20.04, Fedora 29 to 34; RHEL 8's 2.28 has
+  the later behaviour). Was the M5e part 1 "known difference".
+- **Shape:** glibc 2.34 and later, given a program without an interpreter, execute it again
+  by its path (`execve("./st", ["./st", ...])`), which LDR-4 relies on. Earlier versions map
+  it as if it were dynamic and crash.
+- **Symptom:** `bincfi run STATIC` crashed (SIGSEGV), as `ld.so STATIC` does with the
+  system's loader. Static store copies ran directly, and followed execs of static programs
+  worked (they never go through ld.so).
+- **Fix:** the runtime does what 2.34 does, on every version, when ld.so opens the program
+  (rt.c `static_main`, from `rt_openat` while the main program is pending): it executes the
+  program's store copy with the program's arguments (argv[0] the path ld.so was given, or
+  `--argv0`'s, LDR-13) and environment. Without a copy, deny mode refuses it with the
+  message for an original module (`denied: not instrumented`); warn and quiet run it as it
+  is, as exec following does. ld.so's own re-execution is never reached.
+- **Why:** one behaviour on every glibc, without a second launch path in `bincfi run`, as
+  LDR-13 does for `--argv0`. A set-id program is left to ld.so: executing it would give it
+  privileges that `ld.so PROG` never does. `BINCFI_FOLLOW_EXEC=off` no longer leaves a static
+  main program unprotected (ld.so's re-execution went through exec following).
+- **Test:** `test_deploy::test_run_static_program`,
+  `test_syscalls::test_ldso_runs_static_program_from_the_store` (they skipped on these
+  versions before), `test_deploy::test_loader_gives_a_static_program_its_arguments`; pass in
+  the debian11, ubuntu20.04, fedora33 and rocky8 roots.
+- **Commit:** the M5e part 2 commit.
+
+### LDR-16 A followed child whose environment names no store (`env -i`)
+- **Transfer:** `execve` followed by a protected parent, with an environment that has no
+  `BINCFI_STORE`, `XDG_CACHE_HOME` or `HOME` (or other ones).
+- **Where:** coreutils `env/env-null` (`env -i PATH=... env -0`), and any `execle` with a
+  minimal environment. Was an open case after M5 (a known difference in
+  `scripts/coreutils_check.py`).
+- **Shape:** the parent decides the redirect with its own store (it has the child's copy);
+  the child's loader looked for the store in the child's environment and found none.
+- **Symptom:** the child's libraries loaded as originals: `WARNING: not instrumented, CFI
+  not enforced: …/libc.so.6`, then SIGSEGV at the first call into one. A rewritten copy
+  started directly (its interpreter the binCFI loader, as coreutils_check's programs are)
+  was not redirected at all, and failed the same way.
+- **Fix:** exec following tells the child's loader the store it found the copy in:
+  `loader --bincfi-store DIR --argv0 A PROG ARGS` (and for the system ld.so run as a
+  program). `rt_init` takes the option off the argument vector, as it takes `--argv0`
+  (LDR-13), and uses DIR whatever the environment says (not under `AT_SECURE`). A rewritten
+  copy is now redirected like an original with a copy (`exec_class`: X_LOADER), so it gets
+  the store too.
+- **Why:** the store that decided the redirect is the one the child must use; the child's
+  environment is left as the program made it (`env -i env` still prints nothing). Modes and
+  `BINCFI_FOLLOW_EXEC` still come from the child's environment (docs/syscalls.md §8).
+- **Test:** `test_syscalls::test_child_with_a_cleared_environment[original|copy]` (SIGSEGV
+  without the fix); coreutils `env/env-null` passes.
+- **Commit:** the M5e part 2 commit.
+
+### LDR-17 Unwinding through a signal frame: translated FDEs
+- **Transfer:** libgcc (or another DWARF unwinder) unwinding from a signal handler through
+  the signal frame into the interrupted code: a throw from a handler, `backtrace()` in a
+  handler, the cancellation of a blocked thread, a profiler.
+- **Where:** every program and every root. libstdc++'s
+  `30_threads/condition_variable/members/103382.cc`; a C++ exception thrown from a SIGSEGV
+  handler (`-fnon-call-exceptions`); `backtrace()` in a SIGPROF handler; `pthread_cancel` of
+  a thread blocked in a cancellation point. Was the known limitation of M5e part 1 (usage.md).
+- **Shape:** the kernel saves the interrupted RIP, a translated address. No unwind
+  information described translated code, call stubs, lookup routines or the loader's runtime.
+- **Symptom:** a throw from a handler ended in `std::terminate`; `backtrace()` stopped at the
+  signal frame; a cancelled thread skipped its C++ destructors and C++ `pthread_cleanup_push`
+  handlers (C cleanup handlers ran).
+- **Fix** (decided with the user, 2026-12-23: the RIP stays translated; docs/syscalls.md §0,
+  B1 and F). Every copy carries unwind tables for its new code (rewrite/ehframe.py):
+  - **Translated FDEs:** one per original FDE, over the translations of its instructions,
+    with the same CFA program. The rows are written as `.cfi_*` directives in the emitted
+    assembly, each at the translated label of the same original instruction (the program's
+    operations verbatim, as `.cfi_escape`), and gas encodes the advances. A CFA expression
+    that reads `%rip` (lazy PLT entries) is evaluated at each instruction.
+  - **Inserted sequences** add their own rows between `DW_CFA_remember_state` and
+    `DW_CFA_restore_state`: a hooked system call (`%rsp` 128 bytes lower), form-B jumps
+    (136), RW-7's parked pointer. Call stubs are placed after each FDE, in FDEs of their own,
+    as callee frames (CFA = `%rsp` + 8).
+  - **Translated LSDAs:** call sites at the translated labels. LPStart is explicit and equal
+    to the original one, so landing pads stay original and `eh_return`'s checked jump sees
+    landing-pad targets. Action, type and specification tables are copied, pc-relative type
+    entries re-encoded.
+  - **CIEs** are written as directives; the personality stays the original routine, a CALL
+    target.
+  - **binCFI's own code:** lookup.s and rt.s carry hand-written rows; rt.c is compiled with
+    `-fasynchronous-unwind-tables`. rt.s records the slot of every register it saves.
+    Without the rule for `%rbp`, an unwinder lost the caller's frame pointer in the
+    cross-module dispatcher, and crashed in libgcc two frames up.
+  - **A merged `.eh_frame_hdr`** in the new segment (the original entries and the new ones,
+    sorted), which `PT_GNU_EH_FRAME` now names. `dl_iterate_phdr`, `_dl_find_object`
+    (LDR-19) and static programs find it there.
+  - **Checked after assembly:** the assembled row at every instruction's translation must be
+    the original row there (LDR-20 at returns). An FDE that differs is left out of the table
+    and reported by `bincfi rewrite` ("unwind tables: …"): an unwinder finds nothing rather
+    than a wrong rule.
+  - The handler sees the translated RIP. `rt_sigreturn_fix` translates an original RIP a
+    handler set only through the MTTs (docs/syscalls.md §0, A3), and a generic-hook site
+    through the site table (LDR-18). `.bincfi.map` stays an unloaded section, for tools.
+- **Why:**
+  - At a translated instruction boundary the machine state is the original state at that
+    instruction (each translation starts with it), so the original rows describe it.
+  - No per-instruction reverse map is loaded. The cost is about the module's own unwind
+    tables: libc 2.39 3788 FDEs and 287 KB, libstdc++ 392 KB, ld.so 29 KB.
+  - Withdrawn first approach (2026-12-23): loading `.bincfi.map` (about twice the code) and
+    showing handlers original addresses, with `rt_sigreturn` resuming at any instruction.
+- **Residue:** `dladdr` and `si_addr` of frame 0 give binCFI addresses (usage.md). Code that
+  has no original FDE has no translated one: an unwinder stops there, as it does natively (a
+  static program's IFUNC PLT).
+- **Test:**
+  - `tests/unit/test_ehframe.py`: the rows at every instruction, found through the copy's
+    own header, for hand-written shapes and for ld.so, libc, libstdc++ and python3.12; the
+    lookup routines covered; landing pads unchanged; `.bincfi.map` in no `PT_LOAD`; an FDE
+    with a wrong row left out.
+  - `test_whole_process::test_unwinding_through_signal_frames`: throws from a SIGSEGV handler
+    caught in `main`; `backtrace()` in the handler reaching `main`; cancellations running
+    C++ destructors.
+  - `test_kernel_interfaces::test_same_as_native`: `profile` (1000 SIGPROF backtraces, each
+    reaching `_start`), `fpe`, `cancel`.
+  - libstdc++'s 103382, dropped from `libstdcxx_check.py`'s known differences.
+- **Commit:** the M5e part 2 commit.
+
+### LDR-18 Cancelling a thread blocked in a system call (glibc 2.41 and later)
+- **Transfer:** SIGCANCEL's handler deciding whether to act on the system call it
+  interrupted.
+- **Where:** glibc 2.41 to 2.44 (Debian 13, Ubuntu 26.04, Fedora 42 to 45): `pthread_cancel`
+  of a thread blocked in `read` on a pipe, or in `open` of a FIFO. Found while fixing
+  LDR-17.
+- **Shape:**
+  - Every cancellable system call is made at one `syscall` instruction in
+    `__syscall_cancel_arch`, with the number in a register.
+  - binCFI hooks such sites (their number is not a constant), and the system call ran
+    inside the runtime (`rt_syscall`).
+  - SIGCANCEL's handler acts only when the interrupted PC is between
+    `__syscall_cancel_arch_start` and `__syscall_cancel_arch_end`. Otherwise the call
+    restarts (`SA_RESTART`), with SIGCANCEL now blocked.
+- **Symptom:** `pthread_join` waited forever. A `pause()` was still cancelled, on its EINTR,
+  after the handler had returned.
+- **Fix:**
+  - **One instruction for unchanged calls:** the generic hook makes every system call it
+    does not change itself, at one instruction (rt.s `__bincfi_sys_plain`), with the site's
+    registers except `%rsp`, `%rcx` and the flags. That covers the numbers `rt_syscall` does
+    not handle (`rt_followed`) and the ones it passes on unchanged (`RT_PASS`: an `open` that
+    is not of /proc/self/exe, an mmap that is not executable, …).
+  - **The site table:** the rewriter lists every generic-hook `syscall` site in the copy
+    (header field 128, format 8): {the site, its translation, the return address of its call
+    to `__bincfi_syscall`, the translation of the next instruction}, sorted.
+  - **The handler sees the site's state:** `rt_sig_enter` changes only an interrupt at
+    `__bincfi_sys_plain`'s `syscall` or right after it. It finds the site by the return
+    address at `%rsp`, and shows RIP at the site's `syscall` (as the kernel leaves it to
+    restart the call) or after it, `%rcx` likewise, and the site's `%rsp` (the hook runs
+    below the red zone, its return address at `%rsp`). Every other RIP stays translated
+    (LDR-17).
+  - **Back at `rt_sigreturn`:** the site resumes at its translation, so a restarted call goes
+    through the hook again; the instruction after it at its translation.
+  - **The number as the kernel reads it:** the slow path now takes the number from `%eax`,
+    as the kernel does. Before, a number with high bits set passed the C dispatch unhandled
+    and the kernel still ran it.
+- **Why:**
+  - The site's state at that instruction is the original state, so glibc's own check holds.
+  - The table costs 16 bytes a site: 56 sites, 896 bytes, in glibc 2.39's libc.
+  - The only calls still made inside the runtime are the ones it changes: exec following,
+    /proc/self/exe, executable memory, `munmap`, `rt_sigaction`.
+- **Test:** `test_whole_process::test_unwinding_through_signal_frames`: cancellations in
+  `read` and in `open` of a FIFO, each running a C++ destructor; a handler interrupting
+  `syscall(SYS_read)`, which then restarts. `test_kernel_interfaces::test_same_as_native`:
+  `cancel` (`accept`, `pthread_cond_wait`, `nanosleep`, a C cleanup handler) and `restart`.
+  Hung without the fix on Debian 13 (glibc 2.41).
+- **Commit:** the M5e part 2 commit.
+
+### LDR-19 The loader's code and `_dl_find_object` (glibc 2.35 and later)
+- **Transfer:** libgcc looking up the FDE of a pc in the loader copy's new segment: ld.so's
+  translated code (lazy binding, TLS, `dlopen`) and binCFI's runtime (every cross-module
+  dispatch, the system-call hooks).
+- **Where:** glibc 2.35 and later with libgcc 12 and later (Ubuntu 22.04 on). Found by the
+  SIGPROF test (B1): about half of the samples interrupted the loader's dispatcher.
+- **Shape:**
+  - libgcc 12 and later find FDEs only through `_dl_find_object` when glibc has it, with no
+    fallback to `dl_iterate_phdr`.
+  - libc exports `_dl_find_object` (GLIBC_2.35), a stub that jumps to ld.so's. ld.so answers
+    from each link map's `[l_map_start, l_map_end)`.
+  - For rtld's own map, `l_map_end` is ld.so's link-time `_end`, the end of its original
+    image, so the copy's new segment above it belongs to no object. Other modules' maps end
+    at their last `PT_LOAD`, which is the new segment.
+- **Symptom:** a `backtrace()` that met a pc in the loader's copy stopped there.
+- **Fix:**
+  - The loader writes its code range and load base into every module's link page (offsets
+    56, 64 and 72; rt.c `fill_link`).
+  - libc's translated `_dl_find_object` replaces a pc in that range with the loader's base.
+    The base is in rtld's map, whose `PT_GNU_EH_FRAME` names the copy's merged header.
+  - The fix relies only on the exported symbol and the public `struct dl_find_object`.
+- **Why:**
+  - Changing rtld's `l_map_end` would need glibc's private link-map layout.
+  - Pointing ld.so's `_end` references elsewhere would also move the minimal malloc's arena,
+    which starts at `_end`.
+  - `dladdr` of the loader's new code still finds nothing (frame 0's `dladdr`, LDR-17).
+- **Test:** `test_kernel_interfaces::test_same_as_native[profile]`. `_dl_find_object` finds
+  the loader's executable mapping ("loader code found: 1"), and every SIGPROF backtrace
+  reaches `_start`. Without the fix, 476 of 1000 samples stopped in the loader.
+- **Commit:** the M5e part 2 commit.
+
+### LDR-20 Saved-register slots below `%rsp` at a return
+- **Transfer:** an unwinder at a `ret`'s translation: a signal interrupting it, or the frame
+  above `__bincfi_ret`.
+- **Where:** every function whose epilogue pops callee-saved registers before its `ret`.
+  Found by the SIGPROF test (B1).
+- **Shape:** after `pop %rbx; pop %rbp`, GCC's rows keep naming the slots the registers were
+  saved in until the `ret`. The values are still there, and a native `ret` writes nothing.
+  The `ret`'s translation calls `__bincfi_ret` first, whose return address and spills
+  overwrite those slots, now below `%rsp`.
+- **Symptom:** an unwinder restored a garbage `%rbp` and crashed in libgcc's
+  `x86_64_fallback_frame_state`, reading code at a wrong pc.
+- **Fix:** at a `ret`, the translation gives a register whose rule names a slot below `%rsp`
+  `DW_CFA_same_value`, from its first byte to the original `ret` (`FramePlan.dead_slots`).
+  The check after assembly expects the same rule there. At first it did not, and it left
+  out every such FDE: 1983 of libc's 3788.
+- **Why:** at a return the registers already hold their callers' values, so "same value" is
+  the exact state.
+- **Test:** `test_ehframe::test_translated_rows_equal_the_original` (the rows at a `ret`
+  after two pops); `test_kernel_interfaces::test_same_as_native[profile]`.
+- **Commit:** the M5e part 2 commit.
+
+### LDR-21 A libffi closure as a signal handler
+- **Transfer:** signal delivery to a libffi closure: a ctypes callback given to `signal()` or
+  `sigaction()`.
+- **Where:** every libffi binCFI interprets (LDR-8, LDR-12, LDR-14). Found by the review of
+  code addresses given to the kernel (docs/syscalls.md §0, A1).
+- **Shape:** the handler is a closure trampoline in `K_FFI` memory. Calling it means entering
+  the closure entry's translation with `%r10` set to the trampoline's address, as its `lea`
+  would. The dispatcher gives both, but the kernel enters a handler with no `%r10` of its own.
+- **Symptom:** before: `rt_sigaction` reported a violation ("signal handler").
+- **Fix:**
+  - The `rt_sigaction` hook keeps the `%r10` that `rt_dispatch` gives with the translation, per
+    signal (`sig_r10`). It is written under the update lock before the system call, and put
+    back if the call fails.
+  - `rt_sig_enter` returns it with the handler (`%rax:%rdx`), and `__bincfi_sig_tramp` sets
+    `%r10` before entering the handler. For any other handler the value is 0.
+- **Why:** the closure is entered exactly as its trampoline would enter it, and nothing
+  generated runs. `%r10` is not an argument register, so no other handler reads it at entry.
+- **Test:** `test_whole_process::test_libffi_closures`: in "handler" mode, three `SIGUSR1`s
+  reach the closure, and `signal()` gives the closure's address back.
+- **Commit:** the M5e part 2 commit.
+
+### LDR-22 Syscall user dispatch
+- **Transfer:** none. Every system call binCFI's own code makes: the hooks, the generic hook,
+  the runtime.
+- **Where:** `prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, offset, len,
+  selector)`, Linux 5.11 and later. Its user is Wine, which runs code binCFI does not rewrite
+  anyway. Found by the review of code addresses given to the kernel (A5).
+- **Shape:** while the selector byte says "block", the kernel sends `SIGSYS` for every system
+  call made outside `[offset, offset + len)`.
+- **Symptom:** binCFI makes its calls from its segment and from the loader, outside any range
+  the program names, so the program's `SIGSYS` handler would get binCFI's calls.
+- **Fix:** `prctl` (157) is followed in every module. `PR_SYS_DISPATCH_ON` is refused with
+  `EINVAL`, in every mode, with a warning unless the mode is `quiet`. Every other request is
+  passed through.
+- **Why:** `EINVAL` is what a kernel without the feature returns, so programs fall back. No
+  range could hold binCFI's calls and still mean what the program asked for.
+- **Test:** `test_kernel_interfaces::test_syscall_user_dispatch_is_refused`. Through `prctl()`
+  and `syscall(SYS_prctl)`, natively 0; under binCFI −1 with `EINVAL`, plus the warning.
+- **Commit:** the M5e part 2 commit.
+
+### LDR-23 `personality(READ_IMPLIES_EXEC)`
+- **Transfer:** any transfer into memory mapped readable after the call. With the flag, the
+  kernel adds `PROT_EXEC` to every `PROT_READ` mapping, so the original code of every library
+  ld.so maps later becomes executable too.
+- **Where:** programs and emulators that call `personality()` themselves. A 64-bit exec
+  clears the flag, so `setarch -X` does not reach a 64-bit program (kernels before 5.8 set it
+  again at exec in one case: LDR-24). Found by the review of code addresses given to the
+  kernel (A11).
+- **Symptom:** a code pointer binCFI missed into such original code would run it unchecked
+  instead of faulting.
+- **Fix:** `personality` (135) is followed in every module. The flag is stripped from a
+  request that sets it, with a warning unless the mode is `quiet`. The query (`0xffffffff`)
+  is passed through.
+- **Why:** original code never runs (docs/syscalls.md §0, rule 4). Stripping the flag changes
+  nothing the program can execute correctly under binCFI.
+- **Test:** `test_kernel_interfaces::test_read_implies_exec_is_stripped`: after the call, a
+  `PROT_READ` mapping is executable natively and not under binCFI.
+- **Commit:** the M5e part 2 commit.
+
+### LDR-24 Programs marked as needing an executable stack
+- **Transfer:** thread creation, in a program or library whose `PT_GNU_STACK` has `PF_X`
+  (`-z execstack`), or that has no `PT_GNU_STACK`, which glibc takes as executable on x86-64.
+- **Where:** programs and libraries linked with an assembly object that lacks
+  `.note.GNU-stack`, or with `-z execstack`. Found while checking A11.
+- **Shape:**
+  - glibc records the marker (`_dl_stack_flags`) and maps every thread stack with
+    `PROT_EXEC`.
+  - Kernels before 5.8 also set `READ_IMPLIES_EXEC` (LDR-23) at exec for a 64-bit program
+    carrying it. In the supported range: RHEL 8's 4.18 and Ubuntu 20.04's 5.4.
+- **Symptom:** deny mode refused the thread stack ("denied: executable memory outside any
+  module"), so `pthread_create` failed with `EACCES`. On those kernels, every later readable
+  mapping would also have been executable.
+- **Fix:** the writer clears `PF_X` in every copy's `PT_GNU_STACK`, and adds a read-write one
+  where the original had none (`elf/writer.py`; one more program header is reserved).
+- **Why:**
+  - Code on the stack never works under binCFI. In deny mode a transfer there is a
+    violation. In warn mode the code faults on entering an original address, as GCC's
+    nested-function trampolines do (format 6). So the marker buys only executable memory.
+  - Visible differences: the stack is not executable (`/proc/self/maps`). On glibc 2.41 and
+    later, `dlopen` of such a library fails natively and succeeds with its copy, which makes
+    nothing executable.
+- **Test:** `test_writer::test_copies_never_ask_for_an_executable_stack`: the marker set,
+  missing and read-write. `test_kernel_interfaces::test_executable_stack_marker`: a
+  `-z execstack` program creates a thread in deny mode, through the loader and started by the
+  kernel.
+- **Commit:** the M5e part 2 commit.
+
+### LDR-25 rseq critical sections
+- **Transfer:** the kernel's jump to an rseq abort handler, when it preempts, migrates or
+  signals a thread inside a critical section.
+- **Where:** programs with rseq critical sections: librseq, tcmalloc, and the kernel's
+  selftests. None is installed here, so a librseq-style test program stands in. glibc 2.35 and
+  later register an rseq area for every thread but have no sections. Found by the review of
+  code addresses given to the kernel (A4).
+- **Shape:**
+  - The program stores a descriptor's address {version 0, flags, start_ip,
+    post_commit_offset, abort_ip} into its rseq area. librseq keeps the descriptor in
+    `__rseq_cs` and its address in `__rseq_cs_ptr_array`, and puts the abort handler in
+    `__rseq_failure` after a `ud1` carrying the signature.
+  - The kernel aborts only a RIP inside [start_ip, start_ip + post_commit_offset). The
+    4 bytes before abort_ip must be the registered signature.
+- **Symptom:** the translated RIP was never in the original range, so the kernel never aborted
+  a section. That was silent: per-CPU counters lost increments ("counts right: 0, aborted: 0").
+- **Fix (`rewrite/rseq.py`, rt.c):**
+  - Each descriptor gets a translated one in the link page, from offset 2048. It names the
+    section's translation and the translated abort handler, before which the copy puts
+    RSEQ_SIG. The rewriter writes it module-relative; `fill_link` adds the load base.
+  - Code that takes a descriptor's address takes its translation's instead (a `lea`; in
+    position-dependent code also an immediate or a displacement: LDR-27).
+  - A section translates one for one, and nothing is placed inside it.
+  - A module is refused when this cannot be complete:
+    - an abort handler that no descriptor in data names, or whose address code takes (a
+      descriptor built at run time);
+    - a descriptor other data points at, or whose contents code reads or writes;
+    - a call, system call or indirect branch in a section.
+  - The signature appears in the executable segment only before translated abort handlers:
+    - glibc's `mov $0x53053053, %r10d` becomes `mov $0x53053052, %r10d; lea 1(%r10), %r10d`;
+    - `ud1` becomes `ud2` (DIS-8);
+    - rt.c computes the constant;
+    - the rewriter reports any other occurrence.
+  - The `rseq` system call is followed in every module and in ld.so. A signature other than
+    RSEQ_SIG gets `ENOSYS`.
+- **Why:**
+  - The kernel reads the descriptor through a pointer the program stores with a plain
+    instruction, so the program must store a translated descriptor's address. A wrapper at
+    abort_ip alone is not enough, because the range decides whether the kernel aborts at all.
+  - Kernels after 6.18 clear a descriptor whose range does not hold the RIP without any
+    check, so a missed descriptor must be refused at rewrite time.
+  - With one signature, and that signature only before translated abort handlers, a forged
+    descriptor reaches nothing a real one could not.
+- **Test:** `test_kernel_interfaces::test_rseq_critical_sections` (PIE, non-PIE and static-pie:
+  aborts happen and the counts are right, as natively);
+  `test_kernel_interfaces::test_rseq_other_signature_is_refused`; `test_rseq` (the translated
+  descriptor, the `lea`, each refusal, the signature load).
+- **Commit:** the M5e part 2 commit.
+
+### LDR-26 The holes of a non-PIE program that ld.so maps
+- **Where:** a rewritten non-PIE (ET_EXEC) program started through the loader (`bincfi run`,
+  a followed exec). Found by the M5e matrix: coreutils `tests/dd/no-allocate` on Fedora 36 and
+  41 to 44, where coreutils is built non-PIE with debug information.
+- **Shape:**
+  - A copy's appended segments keep their file offset from the image (LDR-10). So a file
+    with a long unloaded tail (symbols, debug information) leaves a hole after the original
+    segments: 296 KiB in Fedora's `dd`.
+  - The kernel launch reserves it (LDR-9). glibc's loader reserves the holes of the ET_DYN
+    images it maps, but maps an ET_EXEC program segment by segment, as the kernel does, so the
+    hole stayed unmapped.
+- **Symptom:**
+  - The two launches differed by the hole in address space.
+  - The test finds the smallest `ulimit -v` at which `timeout 10 dd` works, in 1000 KiB
+    steps. `timeout` starts `dd` through the loader. It then runs `dd` from the shell, where
+    the kernel starts it, under that limit. On Fedora 36 the gap crossed a step: "cannot
+    allocate TLS data structures for initial thread".
+  - The unmapped hole was also LDR-9's gap in the loader launch: a hinted `mmap` could land
+    inside the program's range.
+- **Fix:** when ld.so maps a module at base 0 (ET_EXEC), the mmap hook reserves the holes
+  between its PT_LOAD segments (`reserve_gaps` in rt.c), as rt_init does for a program the
+  kernel mapped.
+- **Why:** both launches then have the same address space (17840 KiB each for `dd` on
+  Fedora 36), and no launch leaves a page inside a module's range unmapped. Reservations cost
+  address space only (`MAP_NORESERVE`), as natively for the holes of libraries.
+- **Test:** `test_modcheck::test_both_launches_reserve_a_programs_holes` (non-PIE and PIE: no
+  unmapped page in the program's span, the same VmSize in both launches); coreutils `make
+  check` in the Fedora roots.
+- **Commit:** the M5e part 2 commit.
+
+### LDR-27 Every operand that takes a descriptor's address
+- **Where:** a non-PIE program with rseq critical sections, built by GCC 9 (Ubuntu 20.04).
+  Found by the M5e matrix: `test_kernel_interfaces::test_rseq_critical_sections[no-pie]` in
+  the ubuntu20.04 root.
+- **Shape:**
+  - crtstuff's `deregister_tm_clones` does `mov $__TMC_END__, %eax; cmp $__TMC_END__, %rax`,
+    and `register_tm_clones` subtracts the table's two ends.
+  - The TM clone table is empty and ends `.data`. There `.data` ended on a 32-byte boundary,
+    so `__TMC_END__` (and the table's start) had the address of the descriptor in
+    `__rseq_cs`, the next section.
+  - LDR-25 redirected a `lea` or an absolute `mov` of a descriptor's address and refused any
+    other instruction naming one. Absolute memory operands were not looked at.
+- **Symptom:** "rseq: code at 0x401455 uses descriptor 0x404080 other than by taking its
+  address" (the `cmp`). Had it passed, the `mov` would have been redirected and the `cmp` not.
+  An indexed `lea desc(,%rcx,32)` in position-dependent code would have kept the original
+  descriptor without notice.
+- **Fix (`rewrite/rseq.py`, `emit.py`):** every operand that holds exactly a descriptor's
+  address, used as an address, is redirected to the translation:
+  - a rip-relative `lea`;
+  - in position-dependent code, an immediate in any instruction, or the displacement of a
+    base-less `lea`.
+
+  The field is patched in place, so a 32-bit field must hold the translation's address. A
+  memory access to a descriptor and a field inside one are refused, including through an
+  absolute or indexed address.
+- **Why:**
+  - The program then sees the descriptor moved, wherever it takes that address. Comparisons
+    and differences between such operands hold, as crtstuff's do. The translated descriptors
+    keep their spacing (LDR-25), so indexing from the first still works.
+  - An operand binCFI did not redirect would store an original descriptor without notice.
+    Every form that can hold the address is now either redirected or refused.
+  - **Residue:** an object that ends exactly at a descriptor, whose end the code uses with its
+    start, would see its end move. crtstuff's table is empty, so its two ends move together.
+- **Test:** `test_rseq::test_every_use_of_a_descriptor_address_is_redirected` (`mov`, `cmp`
+  and an indexed `lea` of the descriptor in a non-PIE program: their comparisons hold, and
+  the pointer reaches a descriptor whose abort handler follows the signature, natively and in
+  the copy); `test_rseq::test_descriptor_contents_used_by_absolute_address_are_refused`; the
+  ubuntu20.04 root's `test_rseq_critical_sections[no-pie]`.
+- **Commit:** the M5e part 2 commit.
 
 ## Shadow stack
 
@@ -1312,22 +1797,27 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   bare call.
 - **Test:** `test_sweep::test_reachable_branch_into_an_instruction_wins`,
   `test_targets::test_dispatch_reached_only_through_another_table` and
-  `test_targets::test_noreturn_call_does_not_fall_through_to_a_dispatch` in the leap15.6 root.
+  `test_targets::test_noreturn_call_does_not_fall_through_to_a_dispatch` and
+  `test_rseq::test_untranslatable_sections_are_refused` and `test_ehframe` in the leap15.6
+  root.
 - **Commit:** the M5e part 1 commit.
+
+### TC-6 C23 forms in rt.c that GCC 12 and older reject
+- **Where:** rt.c, compiled at rewrite time by each system's gcc with `-std=gnu11`. Found by
+  the M5e matrix: Fedora 30 (GCC 9) could not build the loader.
+- **Shape:** a declaration right after a `case` label (`case SYS_rseq: u32 sig = ...`). C23
+  allows it, and GCC 13 and later accept it under `-std=gnu11` without a warning.
+- **Symptom:** "compiling rt.c failed: a label can only be part of a statement and a
+  declaration is not a statement".
+- **Fix:** the case body is a block.
+- **Why:** rt.c must build with every supported system's compiler (GCC 7 to 16).
+  `-Wc11-c2x-compat` (GCC 13 and later) reports such forms on the development system.
+- **Test:** `test_deploy::test_runtime_source_is_c11` (rt.c with `-Wc11-c2x-compat`: no
+  warning); every root with a GCC older than 13.
+- **Commit:** the M5e part 2 commit.
 
 ## Open cases and explained residue
 
-- **glibc 2.28 to 2.35's `__memmove_ssse3` and `__memcpy_ssse3` (RHEL 8 and 9, Debian 11, Ubuntu 20.04 and 22.04).** Each `L(shl_N)` block is
-  entered through `shl_table` with %r9 = its own address and ends with `jmp *%r9` to one of
-  its two loops (`L(shl_N)+0x28`, or 7 bytes before after `lea -7(%r9),%r9`). Those loops are
-  in no table: JT-11 finds the first (the table's entries plus 0x28), not the second, whose
-  offset is no instruction for every entry. A copy that runs the second loop stops with a
-  violation. glibc picks these variants only on CPUs without AVX (before 2011) or with AVX
-  turned off by tunables; glibc 2.36 rewrote them without `shl_table`. The 120 `jmp *%r9`
-  sites are most of the unlabelled jumps `scan_system.py` reports for these libcs and for
-  static programs linked against them (`ldconfig`): builds with CET mark them `notrack`, so
-  they are `ijmp`; a build without CET (Debian 11) labels them `tail`, since the
-  frame is gone. Both labels accept the first loop and neither the second.
 - **A function placed right after a call to a noreturn function is a return target.** In
   glibc 2.41 (Debian 13) and 2.44 (Fedora 45), built without CET padding, `_Fork` ends with
   `call __stack_chk_fail` and `_exit` starts at that call's return address, so `_exit` is in
@@ -1408,11 +1898,6 @@ Open:
   that returns into rewritten code faults too. Deny mode is the supported configuration.
 - **`PROT_EXEC` on a module's own original pages** (`mprotect`) is not refused; it would
   make original code executable again. M7, with the other self-protection items.
-- **A followed child with a cleared environment finds no store** (coreutils `env/env-null`):
-  the parent redirects it through the loader because the parent's store has its copy, but
-  the child's loader finds the store from its own environment, and with no `HOME` there is
-  none: its libraries load as originals and it faults. Exec following could pass the store
-  on, or not redirect such a child.
 - **An original library preloaded into a rewritten program** (`LD_PRELOAD` of a shim
   built on the spot: 3 coreutils tests) faults in warn mode; on-demand rewriting is M6.
 - **`call *d(%rsp,%reg,s)`** with an index that makes the operand overlap the return

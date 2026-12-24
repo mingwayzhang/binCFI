@@ -10,6 +10,7 @@ instruction's bytes instead of re-assembling it from text).
 
 from __future__ import annotations
 
+import dataclasses
 import enum
 from dataclasses import dataclass
 
@@ -112,6 +113,51 @@ def prefix_insn(addr: int, raw: bytes) -> Insn:
         imm_size=0,
         prefixes="",
     )
+
+
+def _modrm_length(code: bytes, at: int) -> int | None:
+    """Bytes of a ModRM byte at `at` with its SIB byte and displacement (64-bit mode)."""
+    if at >= len(code):
+        return None
+    modrm = code[at]
+    mod, rm = modrm >> 6, modrm & 7
+    n = 1
+    if mod != 3 and rm == 4:
+        if at + 1 >= len(code):
+            return None
+        n += 1
+        if mod == 0 and code[at + 1] & 7 == 5:
+            n += 4
+    if mod == 0 and rm == 5:
+        n += 4  # RIP-relative
+    n += {1: 1, 2: 4}.get(mod, 0)
+    return n if at + n <= len(code) else None
+
+
+def decode(md: capstone.Cs, code: bytes, start: int) -> list[Insn]:
+    """Decode `code` at `start` linearly. Capstone 5 decodes UD1 (0F B9) without the ModRM
+    byte the SDM gives it, so the bytes of its operand decode as other instructions; librseq
+    puts the rseq signature there, right before an abort handler (docs/cases.md DIS-8)."""
+    out: list[Insn] = []
+    pos = 0
+    while pos < len(code):
+        restart = None
+        for ci in md.disasm(code[pos:] if pos else code, start + pos):
+            insn = from_capstone(ci)
+            if insn.mnemonic == "ud1":
+                raw = bytes(ci.bytes)
+                op = raw.find(b"\x0f\xb9")
+                extra = _modrm_length(code, insn.addr - start + op + 2) if op >= 0 and op + 2 == len(raw) else None
+                if extra:
+                    insn = dataclasses.replace(insn, size=insn.size + extra, op_str="(with ModRM)")
+                    restart = insn.end - start
+            out.append(insn)
+            if restart is not None:
+                break
+        if restart is None:
+            break
+        pos = restart
+    return out
 
 
 def make_decoder() -> capstone.Cs:

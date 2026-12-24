@@ -18,7 +18,13 @@ used. Instead:
     (docs/cases.md LDR-10);
   - the original PT_LOADs lose PF_X: the original code stays readable (data inside code,
     unwinders reading it) but never runs; only the new segment is executable;
+  - PT_GNU_STACK loses PF_X, and a read-write one is added if the original had none (glibc
+    takes a missing one as executable): code on the stack is never allowed under binCFI, and
+    the marker would make glibc ask for executable thread stacks, which deny mode refuses,
+    and kernels before 5.8 set READ_IMPLIES_EXEC for the program (docs/cases.md LDR-24);
   - a PT_BINCFI header points at the binCFI record inside the segment;
+  - PT_GNU_EH_FRAME points at the segment's .eh_frame_hdr, whose table lists the original
+    FDEs and the translated ones (rewrite/ehframe.py); one is added if the original had none;
   - the section header table is rewritten at the end of the file with extra sections, so
     objdump, readelf and gdb show the new code;
   - the x86 IBT/SHSTK feature bits are cleared: transparent calls push original return
@@ -48,7 +54,9 @@ PT_LOAD = 1
 PT_INTERP = 3
 PT_NOTE = 4
 PT_PHDR = 6
+PT_GNU_EH_FRAME = 0x6474E550
 PT_GNU_PROPERTY = 0x6474E553
+PT_GNU_STACK = 0x6474E551
 SHT_PROGBITS = 1
 SHT_STRTAB = 3
 NT_GNU_PROPERTY_TYPE_0 = 5
@@ -71,6 +79,9 @@ class NewSegment:
     flags: int = C.PF_R | C.PF_X
     section_name: str = ".bincfi.text"
     extra_sections: list[tuple[str, bytes]] = field(default_factory=list)  # non-allocated
+    code_size: int | None = None  # bytes of `content` the code section covers (all if None)
+    alloc_sections: list[tuple[str, int, int]] = field(default_factory=list)  # (name, offset in content, size)
+    eh_frame_hdr: tuple[int, int] | None = None  # (offset in content, size): PT_GNU_EH_FRAME
 
 
 @dataclass
@@ -163,7 +174,9 @@ def build(
         new_loads.append([PT_LOAD, C.PF_R | C.PF_W, data_off, data.vaddr, data.vaddr, size, size, page])
     seg_off = place(seg.vaddr)
     out += bytes(seg_off - len(out))
-    new_phnum = phnum + 1 + len(new_loads) + 1
+    has_eh = any(p[0] == PT_GNU_EH_FRAME for p in phdrs)
+    has_stack = any(p[0] == PT_GNU_STACK for p in phdrs)
+    new_phnum = phnum + 1 + len(new_loads) + 1 + (seg.eh_frame_hdr is not None and not has_eh) + (not has_stack)
     if new_phnum * PHDR.size > seg.phdr_space:
         raise ElfWriteError("not enough room reserved for the program header table")
     content = seg.content
@@ -171,6 +184,10 @@ def build(
     new_loads.append([PT_LOAD, seg.flags, seg_off, seg.vaddr, seg.vaddr, seg_size, seg_size, page])
     hdr_vaddr = seg.vaddr + seg.phdr_space + seg.header_offset
     bincfi = [C.PT_BINCFI, C.PF_R, seg_off + seg.phdr_space + seg.header_offset, hdr_vaddr, hdr_vaddr, seg.header_size, seg.header_size, 8]
+    ehp = None
+    if seg.eh_frame_hdr is not None:
+        at, size = seg.eh_frame_hdr
+        ehp = [PT_GNU_EH_FRAME, C.PF_R, seg_off + seg.phdr_space + at, seg.vaddr + seg.phdr_space + at, seg.vaddr + seg.phdr_space + at, size, size, 4]
     new_phdrs = []
     last_load = max(i for i, p in enumerate(phdrs) if p[0] == PT_LOAD)
     for i, p in enumerate(phdrs):
@@ -179,9 +196,17 @@ def build(
             p = [PT_PHDR, p[1], seg_off, seg.vaddr, seg.vaddr, size, size, 8]
         elif p[0] == PT_LOAD:
             p = [p[0], p[1] & ~C.PF_X, *p[2:]]
+        elif p[0] == PT_GNU_EH_FRAME and ehp is not None:
+            p = ehp
+        elif p[0] == PT_GNU_STACK:
+            p = [p[0], p[1] & ~C.PF_X, *p[2:]]
         new_phdrs.append(p)
         if i == last_load:
             new_phdrs.extend(new_loads)
+    if ehp is not None and not has_eh:
+        new_phdrs.append(ehp)
+    if not has_stack:
+        new_phdrs.append([PT_GNU_STACK, C.PF_R | C.PF_W, 0, 0, 0, 0, 0, 16])
     new_phdrs.append(bincfi)
     table = b"".join(PHDR.pack(*p) for p in new_phdrs)
     out += table + bytes(seg.phdr_space - len(table)) + content
@@ -203,9 +228,12 @@ def build(
             shdrs.append(
                 [name(data.section_name), SHT_PROGBITS, C.SHF_ALLOC | C.SHF_WRITE, data.vaddr, data_off, len(data.content), 0, 0, page, 0]
             )
+        code_size = len(seg.content) if seg.code_size is None else seg.code_size
         shdrs.append(
-            [name(seg.section_name), SHT_PROGBITS, C.SHF_ALLOC | C.SHF_EXECINSTR, seg.vaddr + seg.phdr_space, code_off, len(seg.content), 0, 0, 64, 0]
+            [name(seg.section_name), SHT_PROGBITS, C.SHF_ALLOC | C.SHF_EXECINSTR, seg.vaddr + seg.phdr_space, code_off, code_size, 0, 0, 64, 0]
         )
+        for sec_name, at, size in seg.alloc_sections:
+            shdrs.append([name(sec_name), SHT_PROGBITS, C.SHF_ALLOC, seg.vaddr + seg.phdr_space + at, code_off + at, size, 0, 0, 4, 0])
         for sec_name, data in seg.extra_sections:
             at = _align(len(out), 8)
             out += bytes(at - len(out)) + data

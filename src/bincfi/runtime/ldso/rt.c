@@ -39,7 +39,10 @@ extern char __bincfi_sys_generic[] HID;   /* rt.s wrapper around rt_syscall */
 extern char __bincfi_rt_start[] HID;      /* ld.so's new entry point (rt.s) */
 extern char __bincfi_rt_orig_entry[] HID; /* ld.so's original entry point, absolute */
 extern char __bincfi_vdso_tramp[] HID;    /* rt.s: NVDSO trampolines, VDSO_STRIDE bytes apart */
+extern char __bincfi_sig_tramp[] HID;     /* rt.s: the handler the kernel enters (rt_sig_enter) */
+extern char __bincfi_sys_plain[] HID;     /* rt.s: the generic hook's own `syscall` (rt_sig_enter) */
 extern char __bincfi_child_init[] HID;    /* rt.s: a clone-family child's first code (rt_clone_child) */
+extern char __bincfi_seg[] HID, __bincfi_end[] HID; /* this copy's binCFI code (rewrite/emit.py) */
 
 enum {
     SYS_write = 1, SYS_close = 3, SYS_fstat = 5, SYS_mmap = 9, SYS_mprotect = 10, SYS_munmap = 11,
@@ -47,20 +50,23 @@ enum {
     SYS_openat = 257, SYS_dup3 = 292, SYS_getpid = 39, SYS_getcwd = 79, SYS_open = 2, SYS_execve = 59,
     SYS_readlink = 89, SYS_fgetxattr = 193, SYS_readlinkat = 267, SYS_execveat = 322, SYS_pkey_mprotect = 329,
     SYS_gettid = 186, SYS_tgkill = 234, SYS_rt_sigaction = 13, SYS_exit = 60, SYS_arch_prctl = 158,
-    SYS_prlimit64 = 302,
+    SYS_prlimit64 = 302, SYS_personality = 135, SYS_prctl = 157, SYS_rseq = 334,
 };
+#define RSEQ_SIG 0x53053053u /* the only rseq signature allowed (rewrite/rseq.py) */
+#define RSEQ_AREA 2048       /* the translated rseq descriptors in a link page (rewrite/rseq.py) */
+enum { PR_SET_SYSCALL_USER_DISPATCH = 59, PR_SYS_DISPATCH_OFF = 0, READ_IMPLIES_EXEC = 0x400000 };
 enum { ARCH_SET_GS = 0x1001 };
 enum { MAP_PRIVATE = 2, MAP_ANONYMOUS = 0x20, MAP_NORESERVE = 0x4000, MAP_FIXED_NOREPLACE = 0x100000 };
 enum { SYS_getrandom = 318 };
 enum { PROT_NONE = 0, PROT_READ = 1, PROT_WRITE = 2, PROT_EXEC = 4 };
-enum { ESRCH = 3, EACCES = 13, EEXIST = 17 };
+enum { ESRCH = 3, EACCES = 13, EEXIST = 17, EINVAL = 22, ENOSYS = 38 };
 enum { O_RDONLY = 0, O_WRONLY = 1, O_CREAT = 0x40, O_APPEND = 0x400, O_CLOEXEC = 0x80000 };
 enum { AT_FDCWD = -100 };
 enum { AT_PHDR = 3, AT_PHNUM = 5, AT_BASE = 7, AT_ENTRY = 9, AT_SECURE = 23, AT_EXECFN = 31, AT_SYSINFO_EHDR = 33 };
 enum { PT_LOAD = 1, PT_NOTE = 4, PT_PHDR = 6, PT_BINCFI = 0x62434649 };
 enum { PAGE = 4096 };
 
-#define FORMAT 7
+#define FORMAT 8
 #define FLAG_STATIC 4 /* header flags: a static program carrying this runtime (rewrite/ldso.py) */
 #define FLAG_FFI 8    /* header flags: libffi, closure entries in ffi[] (rewrite/libffi.py) */
 #define FLAG_GS 16    /* header flags: the module writes %gs (the shadow stack goes off when it loads) */
@@ -69,7 +75,7 @@ enum { PAGE = 4096 };
 #define MAP_FFI 0x1000000 /* mmap flags bit libffi's copy sets on its requests (rewrite/libffi.py) */
 #define STATE_MAGIC 0x5254494643424eUL /* "NBCFITR" */
 
-/* The binCFI header of a rewritten module (rewrite/emit.py, format 7). */
+/* The binCFI header of a rewritten module (rewrite/emit.py, format 8). */
 struct hdr {
     char magic[8];
     u32 format, flags;
@@ -83,8 +89,15 @@ struct hdr {
     u32 ffi[3]; /* FLAG_FFI: libffi's closure entries (rewrite/libffi.py), 0 if unused */
     u8 bid_len;
     u8 bid[31];
+    u32 sys, sys_size; /* struct syssite[sys_size / 16]: the generic-hook system-call sites */
 };
-_Static_assert(sizeof(struct hdr) == 128, "binCFI header size");
+_Static_assert(sizeof(struct hdr) == 136, "binCFI header size");
+
+/* A generic-hook `syscall` site (rewrite/emit.py, the system-call site table), module offsets:
+   the site, its translation, the return address of its call to __bincfi_syscall, and the
+   translation of the next instruction. Entries are in address order, and translations are
+   emitted in that order: sorted by every field. */
+struct syssite { u32 site, xlat, ret, next; };
 
 /* K_ANON: executable memory a program mapped itself (JIT code): not instrumented, treated
    like an original module. K_FFI: memory libffi mapped for its closures' trampolines,
@@ -141,6 +154,7 @@ struct state {
     char main[256];   /* the program's path when ld.so was run as the program (/proc/self/exe) */
     i32 follow, main_pending, anon_warned, nanon;
     u64 sig_orig[65], sig_xlat[65]; /* per signal: the handler the program gave, its translation */
+    u64 sig_r10[65];                /* and %r10 for it: a libffi closure's trampoline, else 0 */
     i32 ss_mode;     /* 1: returns checked on the shadow stack; 0: by table (written to link pages) */
     i32 pad1;
     u64 ring_bytes;  /* a ring's size for the main thread and clone() threads */
@@ -148,6 +162,9 @@ struct state {
     u64 vdso_lo, vdso_hi; /* the vDSO's pages (add_mod splits an image's entry around them) */
     const char **argv0_slot; /* `ld.so --argv0 A PROG`: the program's argv[0] slot, set to */
     const char *argv0;       /* argv0 when the program is opened (rt_openat; LDR-13) */
+    const char **argv;       /* ld.so run as the program: its argument vector (argc entries) */
+    i64 argc;                /* and environment, for a static program run as glibc 2.34 */
+    char **envp;             /* and later run one (rt_openat, static_main; LDR-15) */
 };
 /* struct state is read-only except during an update; the last page of the area stays
    writable and holds the lock that serialises updates (ld.so's own hooks run under its load
@@ -379,18 +396,28 @@ static void repair_mods(struct state *s) {
     s->nmods = k;
 }
 
-static int find_mod(struct state *s, u64 a, struct mod *out) {
+/* Reading the state without the lock: wait for an even sequence count, read, and read again
+   if it changed meanwhile (read_end). */
+static u32 read_begin(struct state *s) {
     for (u32 spins = 0;;) {
         u32 q = __atomic_load_n(&s->seq, __ATOMIC_ACQUIRE);
-        if (q & 1) {
-            if (!(++spins & 0xfffff) && owner_gone(__atomic_load_n(update_lock(), __ATOMIC_RELAXED))) {
-                struct upd u; /* forked mid-update: take over, repair, release */
-                begin_update(&u);
-                end_update(&u);
-            }
-            __asm__ volatile("pause");
-            continue;
+        if (!(q & 1)) return q;
+        if (!(++spins & 0xfffff) && owner_gone(__atomic_load_n(update_lock(), __ATOMIC_RELAXED))) {
+            struct upd u; /* forked mid-update: take over, repair, release */
+            begin_update(&u);
+            end_update(&u);
         }
+        __asm__ volatile("pause");
+    }
+}
+static int read_end(struct state *s, u32 q) {
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    return __atomic_load_n(&s->seq, __ATOMIC_RELAXED) == q;
+}
+
+static int find_mod(struct state *s, u64 a, struct mod *out) {
+    for (;;) {
+        u32 q = read_begin(s);
         i32 lo = 0, hi = s->nmods, found = 0;
         while (lo < hi) {
             i32 mid = (lo + hi) / 2;
@@ -405,8 +432,7 @@ static int find_mod(struct state *s, u64 a, struct mod *out) {
                 break;
             }
         }
-        __atomic_thread_fence(__ATOMIC_ACQUIRE);
-        if (__atomic_load_n(&s->seq, __ATOMIC_RELAXED) == q) return found;
+        if (read_end(s, q)) return found;
     }
 }
 
@@ -424,15 +450,30 @@ static void mod_from_hdr(struct mod *m, u64 base, u64 lo, const struct hdr *h, u
 }
 
 /* Write the dispatcher addresses and the return mode into a rewritten module's link page,
-   then seal it. The state is writable (rt_init, or an update). */
-static void fill_link(struct state *s, u64 page) {
+   relocate its translated rseq descriptors, then seal it. The state is writable (rt_init, or
+   an update). */
+static void fill_link(struct state *s, u64 page, u64 base) {
     u64 *p = (u64 *)page;
+    /* The rewriter wrote each translated rseq descriptor {u32 0, flags; start', length,
+       abort'} module-relative, from RSEQ_AREA (rewrite/rseq.py; docs/cases.md LDR-25). The
+       area is zero elsewhere. */
+    for (u64 *d = (u64 *)(page + RSEQ_AREA); d < (u64 *)(page + PAGE); d += 4)
+        if (d[1]) {
+            d[1] += base;
+            d[3] += base;
+        }
     p[0] = (u64)__bincfi_dispatch_ret;
     p[1] = (u64)__bincfi_dispatch_call;
     p[2] = (u64)__bincfi_dispatch_ijmp;
     p[4] = (u64)__bincfi_sys_generic;
     ((u8 *)page)[40] = (u8)s->ss_mode;
     p[6] = (u64)__bincfi_child_init;
+    if (!(((const struct hdr *)__bincfi_header)->flags & FLAG_STATIC)) {
+        /* ld.so's code and base, for libc's `_dl_find_object` (docs/cases.md LDR-19) */
+        p[7] = (u64)__bincfi_seg;
+        p[8] = (u64)__bincfi_end;
+        p[9] = (u64)__bincfi_base;
+    }
     sc3(SYS_mprotect, page, PAGE, PROT_READ);
     for (i32 i = 0; i < s->nmods; i++)
         if (s->mods[i].lo <= page && page < s->mods[i].hi) s->mods[i].linked = 1;
@@ -707,7 +748,7 @@ static i64 store_open(struct state *s, const u8 *bid, i32 bidlen, char *path, st
     }
     name[k] = 0;
     u64 n = cat(path, 0, 640, s->store);
-    n = cat(path, n, 640, "/f7/");
+    n = cat(path, n, 640, "/f8/");
     cat(path, n, 640, name);
     i64 sfd = sc4(SYS_openat, AT_FDCWD, path, O_CLOEXEC, 0);
     if (sfd < 0) return 0;
@@ -765,6 +806,38 @@ static struct fdent *find_fd(struct state *s, i64 fd) {
     return 0;
 }
 
+enum { X_PASS, X_LOADER, X_LDSO, X_STATIC, X_MISS, X_NOCOPY, X_SETID, X_NOTELF };
+static int exec_class(struct state *s, i64 fd, char *copy);
+static void unprotected_child(const struct state *s, const char *path, const char *why);
+static int streq(const char *a, const char *b);
+
+/* ld.so run as a static program's loader (`ld.so PROG`, `bincfi run PROG`): glibc 2.34 and
+   later execute PROG again by its path, earlier ones crash on it. binCFI does what the later
+   ones do, on every version, when ld.so opens PROG: it runs PROG's store copy, which carries
+   the runtime, with PROG's arguments (argv[0] the path ld.so was given, or --argv0's). Without
+   a copy, deny mode refuses it, as it refuses an original module; the other modes run PROG as
+   it is, with a warning, as exec following does. Returns 0 if PROG is not in ld.so's
+   arguments (fd still open), -1 if the exec failed (fd closed) (docs/cases.md LDR-15). */
+static int static_main(struct state *s, const char *path, i64 fd, int cls, const char *copy) {
+    i64 at = 1;
+    while (at < s->argc && !streq(s->argv[at], path)) at++;
+    if (at >= s->argc) return 0;
+    if (cls == X_MISS) {
+        if (s->mode == MODE_DENY) {
+            say("denied: not instrumented: ", path, "");
+            sc1(SYS_exit_group, 127);
+        }
+        unprotected_child(s, path, " (static, not in the store)");
+    }
+    const char *nv[s->argc - at + 1];
+    nv[0] = s->argv0 ? s->argv0 : s->argv[at];
+    for (i64 i = at + 1; i < s->argc; i++) nv[i - at] = s->argv[i];
+    nv[s->argc - at] = 0;
+    sc1(SYS_close, fd);
+    sc3(SYS_execve, cls == X_STATIC ? copy : path, nv, s->envp);
+    return -1;
+}
+
 HID i64 rt_openat(i64 dirfd, i64 path, i64 flags, i64 mode) {
     i64 fd = sc4(SYS_openat, dirfd, path, flags, mode);
     if (fd < 0) return fd;
@@ -773,6 +846,14 @@ HID i64 rt_openat(i64 dirfd, i64 path, i64 flags, i64 mode) {
     u8 bid[32];
     i32 bidlen;
     if (!read_elf(fd, &e, bid, &bidlen)) return fd;
+    if (s->main_pending && s->argv) {
+        char copy[640];
+        int cls = exec_class(s, fd, copy);
+        if ((cls == X_STATIC || cls == X_MISS) && static_main(s, (const char *)path, fd, cls, copy) < 0) {
+            fd = sc4(SYS_openat, dirfd, path, flags, mode); /* the exec failed: ld.so goes on */
+            if (fd < 0) return fd;
+        }
+    }
     if (s->main_pending) {
         /* ld.so runs as the program: the first module it opens is the program. Its path as
            the kernel names it, before a store copy is swapped in, is what /proc/self/exe
@@ -814,6 +895,34 @@ HID i64 rt_openat(i64 dirfd, i64 path, i64 flags, i64 mode) {
     else say("too many open modules; not tracked: ", e.path, "");
     end_update(&u);
     return fd;
+}
+
+/* PROT_NONE over the unmapped pages of [lo, hi): the kernel may already have put something
+   in a hole (the vDSO lands in a static program's), so a range that is partly taken is
+   split until each part is free or one taken page. */
+static void reserve_range(u64 lo, u64 hi) {
+    i64 r = sc6(SYS_mmap, lo, hi - lo, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+    if (r != -EEXIST || hi - lo <= PAGE) return;
+    u64 mid = lo + ((hi - lo) / 2 & ~(u64)(PAGE - 1));
+    reserve_range(lo, mid);
+    reserve_range(mid, hi);
+}
+
+/* Reserve the page-aligned holes between an image's segments [lo[k], hi[k]) (any order,
+   rounded out to pages here), as glibc's loader does in the ET_DYN images it maps
+   (docs/cases.md LDR-9). */
+static void reserve_gaps(u64 *lo, u64 *hi, u32 n) {
+    for (u32 i = 0; i < n; i++) {
+        u64 a = lo[i] & ~(u64)(PAGE - 1), b = (hi[i] + PAGE - 1) & ~(u64)(PAGE - 1);
+        u32 k = i;
+        for (; k > 0 && lo[k - 1] > a; k--) lo[k] = lo[k - 1], hi[k] = hi[k - 1];
+        lo[k] = a, hi[k] = b;
+    }
+    u64 end = n ? hi[0] : 0;
+    for (u32 k = 1; k < n; k++) {
+        if (lo[k] > end) reserve_range(end, lo[k]);
+        if (hi[k] > end) end = hi[k];
+    }
 }
 
 static void report_original(struct state *s, const struct fdent *e) {
@@ -864,6 +973,16 @@ HID i64 rt_mmap(i64 addr, i64 len, i64 prot, i64 flags, i64 fd, i64 off) {
         add_mod(s, &m);
         e->registered = 1;
         e->base = base;
+        /* glibc's loader reserves the holes of an ET_DYN image only: a fixed-address program
+           (ET_EXEC, base 0) it maps segment by segment, as the kernel does. rt_init reserves
+           them when the kernel mapped the program; here when ld.so does (`bincfi run`, a
+           followed exec), so both launches have the same address space (docs/cases.md
+           LDR-26). A copy has a hole before its appended segments (LDR-10). */
+        if (base == 0) {
+            u64 a[MAXLOADS], b[MAXLOADS];
+            for (i32 i = 0; i < e->nload; i++) a[i] = e->load[i].vaddr, b[i] = e->load[i].vaddr + e->load[i].memsz;
+            reserve_gaps(a, b, (u32)e->nload);
+        }
         if (e->kind == K_ORIGINAL) report_original(s, e);
         if (e->kind == K_REWRITTEN && (e->hdr.flags & FLAG_GS)) ss_disable(s, e->path, " writes %gs");
     }
@@ -874,7 +993,7 @@ HID i64 rt_mmap(i64 addr, i64 len, i64 prot, i64 flags, i64 fd, i64 off) {
             if (e->load[i].vaddr <= link && link < e->load[i].vaddr + e->load[i].filesz)
                 link_off = e->load[i].off + (link - e->load[i].vaddr);
         if (link_off != ~0UL && (u64)off <= link_off && link_off + PAGE <= (u64)off + (u64)len)
-            fill_link(s, base + link);
+            fill_link(s, base + link, base);
     }
     end_update(&u);
     return r;
@@ -932,7 +1051,6 @@ static i64 readlink_main(const struct state *s, char *buf, i64 size) {
 }
 
 /* What an exec target is (exec_class). */
-enum { X_PASS, X_LOADER, X_LDSO, X_STATIC, X_MISS, X_NOCOPY, X_SETID, X_NOTELF };
 
 static int system_interp(const char *p) {
     return streq(p, "/lib64/ld-linux-x86-64.so.2") || streq(p, "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2") ||
@@ -940,13 +1058,13 @@ static int system_interp(const char *p) {
 }
 
 /* Classify the file open as fd for exec following. X_LOADER: a dynamically linked program
-   that uses the system ld.so and has a store copy (or is rewritten), to be run by this
+   that uses the system ld.so and has a store copy, or a rewritten one, to be run by this
    loader; X_NOCOPY: one without a store copy, which runs as it is (under this loader it would
    be an original among rewritten libraries: its first call into one faults); X_LDSO: the
    system ld.so itself (the build this loader was made from); X_STATIC: a static program whose
    store copy is in copy (640 bytes); X_MISS: a static program without one; X_SETID: set-id or
    with file capabilities (running it through the loader would drop its privileges); X_PASS:
-   anything else that is ELF (already binCFI, another interpreter). Little stack: this runs in
+   anything else that is ELF (another interpreter). Little stack: this runs in
    vfork and posix_spawn children. */
 static int exec_class(struct state *s, i64 fd, char *copy) {
     u8 eh[64];
@@ -990,8 +1108,10 @@ static int exec_class(struct state *s, i64 fd, char *copy) {
         }
     }
     if (interp) {
-        if (!system_interp(ibuf)) return X_PASS;
+        /* A rewritten copy (started directly, its interpreter the binCFI loader): run by this
+           loader too, which tells it the store (LDR-16). */
         if (rewritten) return X_LOADER;
+        if (!system_interp(ibuf)) return X_PASS;
         struct fdent de;
         i64 dfd = store_open(s, bid, bidlen, copy, &de);
         if (dfd > 0) sc1(SYS_close, dfd);
@@ -1079,12 +1199,16 @@ static i64 exec_follow(struct state *s, const char *path, char *const *argv, cha
     i64 argc = 0;
     if (argv)
         while (argv[argc]) argc++;
-    const char *nv[argc + 8];
+    const char *nv[argc + 10];
     i64 k = 0;
     const char *file;
     if (cls == X_LDSO && !interp) { /* the system ld.so run as a program: this loader instead */
         file = s->loader;
         nv[k++] = argc ? argv[0] : file;
+        if (s->store[0]) { /* the store that has the copies, whatever the environment (LDR-16) */
+            nv[k++] = "--bincfi-store";
+            nv[k++] = s->store;
+        }
         for (i64 i = 1; i < argc; i++) nv[k++] = argv[i];
     } else if (cls == X_STATIC) { /* its store copy runs on its own */
         file = copy;
@@ -1096,9 +1220,13 @@ static i64 exec_follow(struct state *s, const char *path, char *const *argv, cha
             nv[k++] = argc ? argv[0] : path;
         }
         for (i64 i = 1; i < argc; i++) nv[k++] = argv[i];
-    } else if (cls == X_LOADER) { /* loader --argv0 ARGV0 PROGRAM ARGS */
+    } else if (cls == X_LOADER) { /* loader [--bincfi-store DIR] --argv0 ARGV0 PROGRAM ARGS */
         file = s->loader;
         nv[k++] = s->loader;
+        if (s->store[0]) { /* the store that has the copy, whatever the environment (LDR-16) */
+            nv[k++] = "--bincfi-store";
+            nv[k++] = s->store;
+        }
         nv[k++] = "--argv0";
         if (interp) {
             nv[k++] = interp;
@@ -1195,50 +1323,165 @@ static i64 exec_memory(struct state *s, i64 nr, i64 a1, i64 a2, i64 a3, i64 a4, 
     return r;
 }
 
-/* rt_sigaction: the kernel enters a handler at the address it is given, so it gets the
-   handler's translation (a CALL-class target, else a violation), and the program gets back
-   the address it gave (oldact). The restorer stays original: the kernel pushes it as the
-   handler's return address, which the handler's rewritten `ret` translates (it is CK, in the
-   RET class). The table is written only for a handler that is an address, so vfork and
-   posix_spawn children resetting handlers to SIG_DFL write nothing. A handler with bit 63
-   set is no user address (SIG_ERR, -1, which vim installs for SIGTSTP; docs/cases.md LDR-6):
-   the kernel accepts it, and a delivery faults as in the original. It is passed through. */
+/* rt_sigaction: the kernel enters every handler of a rewritten module at rt.s
+   __bincfi_sig_tramp, which goes on to the handler's translation (a CALL-class target, else a
+   violation) through the table (rt_sig_enter); the program gets back the address it gave
+   (oldact). The table entry is written before the system call (a signal may arrive as soon as
+   the kernel has the trampoline), and put back if the call fails. The restorer stays original:
+   the kernel pushes it as the handler's return address, which the handler's rewritten `ret`
+   translates (it is CK, in the RET class). The table is written only for a handler that is an
+   address, so vfork and posix_spawn children resetting handlers to SIG_DFL write nothing. A
+   handler with bit 63 set is no user address (SIG_ERR, -1, which vim installs for SIGTSTP;
+   docs/cases.md LDR-6): the kernel accepts it, and a delivery faults as in the original. It is
+   passed through. A libffi closure (a ctypes callback) needs %r10 at its entry, as its
+   trampoline would set it (ffi_target): it is kept with the translation, and the trampoline
+   sets it (docs/cases.md LDR-21). */
 static i64 sigaction_hook(struct state *s, i64 sig, const u64 *act, u64 *oldact, i64 size) {
     u64 k[4];
     const u64 *a = act;
-    u64 orig = 0, xlat = 0;
+    u64 orig = 0, xlat = 0, r10 = 0, prev_orig = 0, prev_xlat = 0, prev_r10 = 0;
+    int tracked = sig > 0 && sig <= 64;
     if (act && act[0] > 1 /* not SIG_DFL or SIG_IGN */ && !(act[0] >> 63)) {
         orig = act[0];
-        u64 r10 = 0;
         xlat = rt_dispatch(orig, CLS_CALL, &r10);
-        if (!xlat || r10) violation("signal handler", "", orig); /* r10: a libffi closure, which needs it */
+        if (!xlat) violation("signal handler", "", orig);
         memcpy(k, act, sizeof k);
-        k[0] = xlat;
+        k[0] = tracked ? (u64)__bincfi_sig_tramp : xlat; /* untracked: the kernel refuses it */
         a = k;
     }
-    int tracked = sig > 0 && sig <= 64;
     struct upd u;
-    if (xlat) begin_update(&u);
+    if (xlat && tracked) {
+        begin_update(&u);
+        prev_orig = s->sig_orig[sig];
+        prev_xlat = s->sig_xlat[sig];
+        prev_r10 = s->sig_r10[sig];
+        s->sig_orig[sig] = orig;
+        s->sig_r10[sig] = r10;
+        __atomic_store_n(&s->sig_xlat[sig], xlat, __ATOMIC_RELEASE);
+    }
     i64 r = sc4(SYS_rt_sigaction, sig, a, oldact, size);
-    if (r == 0 && tracked && oldact && oldact[0] > 1 && oldact[0] == s->sig_xlat[sig]) oldact[0] = s->sig_orig[sig];
-    if (xlat) {
-        if (r == 0 && tracked) {
-            s->sig_orig[sig] = orig;
-            s->sig_xlat[sig] = xlat;
+    if (xlat && tracked) {
+        if (r != 0) {
+            s->sig_orig[sig] = prev_orig;
+            s->sig_r10[sig] = prev_r10;
+            __atomic_store_n(&s->sig_xlat[sig], prev_xlat, __ATOMIC_RELEASE);
         }
         end_update(&u);
     }
+    if (r == 0 && tracked && oldact && oldact[0] == (u64)__bincfi_sig_tramp)
+        oldact[0] = xlat ? prev_orig : s->sig_orig[sig];
     return r;
 }
 
+/* -- system calls the generic hook makes, in signal frames ------------------------------------ */
+
+/* The system-call site table of the rewritten module holding `a`, or 0. */
+static const struct syssite *sys_sites(struct state *s, u64 a, u64 *base, u64 *n) {
+    struct mod m;
+    if (!find_mod(s, a, &m) || m.kind != K_REWRITTEN) return 0;
+    const struct hdr *h = (const struct hdr *)(m.base + m.hdr);
+    *base = m.base;
+    *n = h->sys_size / sizeof(struct syssite);
+    return (const struct syssite *)(m.base + h->sys);
+}
+
+/* The first entry whose field at `field` (a u32 index into struct syssite) is at least `off`. */
+static u64 sys_lower(const struct syssite *e, u64 n, int field, u64 off) {
+    u64 lo = 0, hi = n;
+    while (lo < hi) {
+        u64 mid = (lo + hi) / 2;
+        if (((const u32 *)&e[mid])[field] < off)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+/* The site whose call to __bincfi_syscall returns to `ret`, or 0. */
+static const struct syssite *site_by_ret(struct state *s, u64 ret, u64 *base) {
+    u64 n;
+    const struct syssite *e = sys_sites(s, ret, base, &n);
+    if (!e) return 0;
+    u64 i = sys_lower(e, n, 2, ret - *base);
+    return i < n && e[i].ret == ret - *base ? &e[i] : 0;
+}
+
+/* The site at `a` (*after = 0) or right before it (`a` is the next instruction, *after = 1),
+   or 0. */
+static const struct syssite *site_by_orig(struct state *s, u64 a, u64 *base, int *after) {
+    u64 n;
+    const struct syssite *e = sys_sites(s, a, base, &n);
+    if (!e) return 0;
+    u64 off = a - *base, i = sys_lower(e, n, 0, off);
+    if (i < n && e[i].site == off) {
+        *after = 0;
+        return &e[i];
+    }
+    if (i > 0 && e[i - 1].site + 2 == off) {
+        *after = 1;
+        return &e[i - 1];
+    }
+    return 0;
+}
+
+/* Every handler of a rewritten module is entered at rt.s __bincfi_sig_tramp, which calls this
+   with the kernel's frame (`uc`) and then enters the handler's translation, which this returns,
+   with the frame as the kernel built it. The interrupted RIP stays the translated address the
+   kernel saved (docs/syscalls.md §0, B1), except for a system call the generic hook makes for
+   a site (rt.s __bincfi_sys_plain, with the site's registers but %rsp, %rcx and the flags):
+   it is shown as made at the site, at its `syscall` (as the kernel leaves it when it restarts
+   the call) or after it, with the site's %rsp and %rcx. The hook is called through the site's
+   __bincfi_syscall below the site's red zone, so its return address is at %rsp. glibc 2.41
+   and later cancel a thread blocked in a system call only when the interrupted address is
+   inside their __syscall_cancel_arch (cases.md LDR-18). rt_sigreturn_fix maps it back.
+   Returns the handler's translation and the %r10 it needs (sigaction_hook), in %rax and %rdx. */
+struct sig_entry {
+    u64 handler, r10;
+};
+HID struct sig_entry rt_sig_enter(i64 sig, u64 *uc) {
+    struct state *s = ST();
+    u64 *rcx = uc + 19, *rsp = uc + 20, *rip = uc + 21; /* uc_mcontext (offset 40), gregs[14..16] */
+    u64 plain = (u64)__bincfi_sys_plain;
+    if (*rip == plain || *rip == plain + 2) {
+        u64 base;
+        const struct syssite *e = site_by_ret(s, *(const u64 *)*rsp, &base);
+        if (e) {
+            u64 site = base + e->site;
+            *rip = *rip == plain ? site : site + 2;
+            if (*rcx == plain + 2) *rcx = site + 2;
+            *rsp += 8 + 128; /* the return address, the red zone */
+        }
+    }
+    struct sig_entry e = {0, 0};
+    if (sig > 0 && sig <= 64)
+        for (;;) { /* the pair as one sigaction wrote it */
+            u32 q = read_begin(s);
+            e.handler = s->sig_xlat[sig];
+            e.r10 = s->sig_r10[sig];
+            if (read_end(s, q)) break;
+        }
+    if (!e.handler) violation("signal delivery", " without a handler", (u64)sig);
+    return e;
+}
+
 /* rt_sigreturn (rt.s, before the system call, which it makes at the site's stack pointer):
-   the kernel resumes at the frame's RIP. A handler may have set it to an original address
-   (a function, a label): resume at its translation. A translated RIP (the interrupted code)
-   is no key of the tables and stays. */
+   the kernel resumes at the frame's RIP (docs/syscalls.md §0, A3). A translated RIP stays. An
+   original address resumes at its translation if it is a generic-hook site or the instruction
+   after one (what rt_sig_enter showed), or a CALL or RET target (a function, a label a handler
+   set). Any other original address stays, and faults: the original code is not executable. */
 HID void rt_sigreturn_fix(u64 *uc) {
+    struct state *s = ST();
     u64 *rip = uc + 21; /* uc_mcontext (offset 40), gregs[REG_RIP = 16] */
     struct mod m;
-    if (!find_mod(ST(), *rip, &m) || m.kind != K_REWRITTEN) return;
+    if (!find_mod(s, *rip, &m) || m.kind != K_REWRITTEN) return;
+    u64 base;
+    int after;
+    const struct syssite *e = site_by_orig(s, *rip, &base, &after);
+    if (e) {
+        *rip = base + (after ? e->next : e->xlat);
+        return;
+    }
     u64 r = mtt_lookup(&m, *rip, m.mtt_call, m.call_log2);
     if (!r) r = mtt_lookup(&m, *rip, m.mtt_ret, m.ret_log2);
     if (r) *rip = r;
@@ -1262,6 +1505,23 @@ static i64 ffi_memory(struct state *s, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5, i
     end_update(&u);
     return r;
 }
+
+/* The numbers rt_syscall handles (rewrite/ldso.py FOLLOWED; 15 is rt.s's own): rt.s makes
+   every other system call itself, at __bincfi_sys_plain, with the site's registers. */
+#define FOLLOWED_BIT(n, w) ((n) / 64 == (w) ? 1UL << ((n) % 64) : 0)
+#define FOLLOWED_WORD(w)                                                                          \
+    (FOLLOWED_BIT(SYS_rt_sigaction, w) | FOLLOWED_BIT(SYS_execve, w) | FOLLOWED_BIT(SYS_execveat, w) | \
+     FOLLOWED_BIT(SYS_readlink, w) | FOLLOWED_BIT(SYS_readlinkat, w) | FOLLOWED_BIT(SYS_open, w) |      \
+     FOLLOWED_BIT(SYS_openat, w) | FOLLOWED_BIT(SYS_mmap, w) | FOLLOWED_BIT(SYS_mprotect, w) |          \
+     FOLLOWED_BIT(SYS_pkey_mprotect, w) | FOLLOWED_BIT(SYS_munmap, w) | FOLLOWED_BIT(SYS_exit, w) |     \
+     FOLLOWED_BIT(SYS_arch_prctl, w) | FOLLOWED_BIT(SYS_prctl, w) | FOLLOWED_BIT(SYS_personality, w) | \
+     FOLLOWED_BIT(SYS_rseq, w))
+HID const u64 rt_followed[6] = {FOLLOWED_WORD(0), FOLLOWED_WORD(1), FOLLOWED_WORD(2),
+                                FOLLOWED_WORD(3), FOLLOWED_WORD(4), FOLLOWED_WORD(5)};
+/* rt_syscall's result for a system call it passes on unchanged: rt.s makes it at
+   __bincfi_sys_plain, with the site's registers. No system call rt_syscall handles returns it
+   (it is no address, length or descriptor, and no error number). */
+#define RT_PASS (-4096L)
 
 HID i64 rt_syscall(i64 nr, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5, i64 a6) {
     struct state *s = ST();
@@ -1296,6 +1556,7 @@ HID i64 rt_syscall(i64 nr, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5, i64 a6) {
                (docs/cases.md LDR-12). */
             if ((a3 & PROT_EXEC) && !(a4 & MAP_ANONYMOUS)) return -EACCES;
             if (a3 & PROT_EXEC) return ffi_memory(s, a1, a2, a3, a4, a5, a6);
+            return sc6(nr, a1, a2, a3, a4, a5, a6); /* without MAP_FFI */
         }
         if (a3 & PROT_EXEC) return exec_memory(s, nr, a1, a2, a3, a4, a5, a6);
         break;
@@ -1317,8 +1578,39 @@ HID i64 rt_syscall(i64 nr, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5, i64 a6) {
             end_update(&u);
         }
         break;
+    case SYS_prctl:
+        /* Syscall user dispatch sends SIGSYS for system calls made outside one code range:
+           binCFI makes them from its own code, so the program's handler would get binCFI's
+           (docs/syscalls.md §0, A5; docs/cases.md LDR-22). */
+        if (a1 == PR_SET_SYSCALL_USER_DISPATCH && a2 != PR_SYS_DISPATCH_OFF) {
+            if (s->mode != MODE_QUIET) say("WARNING: syscall user dispatch refused (EINVAL): ", "binCFI makes system calls outside any range", "");
+            return -EINVAL;
+        }
+        break;
+    case SYS_rseq: {
+        /* Only RSEQ_SIG: the copies carry it only before translated abort handlers, so a
+           forged descriptor sends the kernel nowhere else. Another signature: ENOSYS, as from
+           a kernel without rseq, and the program does without (docs/cases.md LDR-25). */
+        u32 sig = RSEQ_SIG - 1;
+        __asm__("" : "+r"(sig)); /* not as an immediate: the signature stays out of this code */
+        if ((u32)a4 != sig + 1) {
+            if (s->mode != MODE_QUIET) say("WARNING: rseq registration refused (ENOSYS): ", "its signature is not RSEQ_SIG", "");
+            return -ENOSYS;
+        }
+        break;
     }
-    return sc6(nr, a1, a2, a3, a4, a5, a6);
+    case SYS_personality:
+        /* READ_IMPLIES_EXEC would make every later readable mapping executable, the original
+           code of the libraries ld.so maps included: stripped (docs/syscalls.md §0, A11;
+           docs/cases.md LDR-23). A 64-bit exec clears it; kernels before 5.8 set it again for
+           a program whose stack is marked executable, which no copy's is (LDR-24). */
+        if ((u32)a1 != 0xffffffffu && (a1 & READ_IMPLIES_EXEC)) {
+            if (s->mode != MODE_QUIET) say("WARNING: personality READ_IMPLIES_EXEC ignored: ", "original code stays not executable", "");
+            return sc1(SYS_personality, a1 & ~(i64)READ_IMPLIES_EXEC);
+        }
+        break;
+    }
+    return RT_PASS;
 }
 
 /* -- start-up: called by rt.s before ld.so's own entry point runs ------------------------ */
@@ -1328,18 +1620,6 @@ static const char *getenv_(char **envp, const char *name) {
     for (char **e = envp; *e; e++)
         if (prefix(*e, name) && (*e)[n] == '=') return *e + n + 1;
     return 0;
-}
-
-/* Register a module the kernel mapped, from its program headers in memory. */
-/* PROT_NONE over the unmapped pages of [lo, hi): the kernel may already have put something
-   in a hole (the vDSO lands in a static program's), so a range that is partly taken is
-   split until each part is free or one taken page. */
-static void reserve_range(u64 lo, u64 hi) {
-    i64 r = sc6(SYS_mmap, lo, hi - lo, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
-    if (r != -EEXIST || hi - lo <= PAGE) return;
-    u64 mid = lo + ((hi - lo) / 2 & ~(u64)(PAGE - 1));
-    reserve_range(lo, mid);
-    reserve_range(mid, hi);
 }
 
 /* The kernel maps the images it loads itself (this loader, a program it starts, a static
@@ -1353,18 +1633,13 @@ static void reserve_holes(u64 base, const u8 *ph, u64 phnum) {
     for (u64 i = 0; i < phnum && n < 16; i++) {
         const u8 *p = ph + i * 56;
         if (rd32(p) != PT_LOAD) continue;
-        u64 a = (base + rd64(p + 16)) & ~(u64)(PAGE - 1);
-        u64 b = (base + rd64(p + 16) + rd64(p + 40) + PAGE - 1) & ~(u64)(PAGE - 1);
-        u32 k = n++;
-        for (; k > 0 && lo[k - 1] > a; k--) lo[k] = lo[k - 1], hi[k] = hi[k - 1];
-        lo[k] = a, hi[k] = b;
+        lo[n] = base + rd64(p + 16);
+        hi[n++] = base + rd64(p + 16) + rd64(p + 40);
     }
-    u64 end = n ? hi[0] : 0;
-    for (u32 k = 1; k < n; k++) {
-        if (lo[k] > end) reserve_range(end, lo[k]);
-        if (hi[k] > end) end = hi[k];
-    }
+    reserve_gaps(lo, hi, n);
 }
+
+/* Register a module the kernel mapped, from its program headers in memory. */
 
 /* A copy's own program header table: at the start of its code segment, after the data
    segment (rewrite/emit.py, plan_layout), not at base + e_phoff (the file offset). */
@@ -1393,7 +1668,7 @@ static void register_mapped(struct state *s, u64 base, const u8 *ph, u64 phnum, 
         mod_from_hdr(&m, base, base + (lo & ~(u64)(PAGE - 1)), h, (u64)h - base);
         add_mod(s, &m);
         if (h->flags & FLAG_GS) ss_disable(s, "the program", " writes %gs");
-        fill_link(s, base + h->link);
+        fill_link(s, base + h->link, base);
         return;
     }
     m.lo = base + (lo & ~(u64)(PAGE - 1));
@@ -1524,8 +1799,12 @@ HID u64 *rt_init(u64 *sp) {
     s->vdso_lo = s->vdso_hi = 0;
     s->argv0_slot = 0;
     s->argv0 = 0;
+    s->argv = 0;
+    s->argc = 0;
+    s->envp = envp;
     memset(s->sig_orig, 0, sizeof s->sig_orig);
     memset(s->sig_xlat, 0, sizeof s->sig_xlat);
+    memset(s->sig_r10, 0, sizeof s->sig_r10);
     if (!secure) {
         const char *f = getenv_(envp, "BINCFI_FOLLOW_EXEC");
         if (f && prefix(f, "warn")) s->follow = FOLLOW_WARN;
@@ -1597,14 +1876,14 @@ HID u64 *rt_init(u64 *sp) {
         } else {
             mod_from_hdr(&m, self, self, h, (u64)h - self);
             add_mod(s, &m);
-            fill_link(s, self + h->link);
+            fill_link(s, self + h->link, self);
         }
     } else {
         /* ld.so itself (ET_DYN: self is its ELF header). */
         reserve_holes(self, own_phdrs(self, h), *(const u16 *)(self + 56));
         mod_from_hdr(&m, self, self, h, (u64)h - self);
         add_mod(s, &m);
-        fill_link(s, self + h->link);
+        fill_link(s, self + h->link, self);
 
         check_current(s, h, secure ? 0 : getenv_(envp, "BINCFI_SYSTEM_LOADER"));
 
@@ -1640,10 +1919,22 @@ HID u64 *rt_init(u64 *sp) {
                 cat(s->loader, 0, sizeof s->loader, buf);
             }
             s->main_pending = 1;
+            const char **argv = (const char **)(sp + 1);
+            /* `ld.so --bincfi-store DIR ...` (exec following, rt_exec): the store the parent
+               found this program's copy in. A child whose environment names no store, or
+               another one (`env -i`), still gets its modules from there. Taken off like
+               --argv0 (docs/cases.md LDR-16). */
+            if (argc >= 4 && streq(argv[1], "--bincfi-store")) {
+                if (!secure) cat(s->store, 0, sizeof s->store, argv[2]);
+                sp[3] = sp[1];
+                sp[2] = (u64)(argc - 2);
+                sp += 2;
+                argc -= 2;
+                argv = (const char **)(sp + 1);
+            }
             /* `ld.so --argv0 A PROG ARGS` (exec following, rt_exec): ld.so before 2.33 takes
                --argv0 for the program. Take it off: argc and argv[0] move up two slots,
                and the program's argv[0] slot (PROG's) gets A once PROG is open. */
-            const char **argv = (const char **)(sp + 1);
             if (argc >= 4 && streq(argv[1], "--argv0")) {
                 s->argv0 = argv[2];
                 s->argv0_slot = &argv[3];
@@ -1651,6 +1942,8 @@ HID u64 *rt_init(u64 *sp) {
                 sp[2] = (u64)(argc - 2);
                 sp += 2;
             }
+            s->argv = (const char **)(sp + 1); /* for a static program (static_main) */
+            s->argc = (i64)sp[0];
         }
     }
 

@@ -278,6 +278,8 @@ class Walker:
     # slot: the resolver preserves every register but %rax, and compilers keep values live
     # across the call (JT-15: Python 3.15 built by GCC 16 keeps a table base and index).
     tlsdesc: frozenset[int] = field(default=frozenset(), init=False)
+    # Resolved tables as edges (JT-11): target address -> the indices of the jumps to it.
+    table_edges: dict[int, set[int]] = field(default_factory=dict, init=False)
 
     def __post_init__(self) -> None:
         insns = self.dis.insns
@@ -315,6 +317,20 @@ class Walker:
         k = bisect.bisect_left(self.dis._addrs, site)
         for t in set(targets):
             self.preds.setdefault(t, []).append(k)
+            self.table_edges.setdefault(t, set()).add(k)
+
+    def _across_table_edge(self, insn: Insn, p: int, st: _State) -> _State | None:
+        """Step back from a table's target to its jump: when the jump is `jmp *%reg`, that
+        register holds the target itself on this edge. glibc 2.28 to 2.35's
+        __memmove_ssse3 enters each shl_N block with %r9 = its own address and later jumps
+        through %r9 + 0x27 or %r9 + 0x20 to one of the block's two loops (docs/cases.md JT-16):
+        with the target known, each jump resolves to its own block's loops, where the table's
+        form, enumerated without a bound, gave the first loops of a few blocks only."""
+        here = self.dis.insns[st.pos].addr
+        if p not in self.table_edges.get(here, ()) or insn.mem is not None or len(insn.reg_ops) != 1:
+            return None
+        expr = st.expr.subst(reg64(insn.reg_ops[0]), Lin(here))
+        return None if expr is None else replace(st, expr=expr, depth=st.depth + 1)
 
     def _predecessors(self, pos: int) -> list[int]:
         insns = self.dis.insns
@@ -572,7 +588,7 @@ class Walker:
             for p in preds:
                 steps += 1
                 insn = self.dis.insns[p]
-                nxt = self._step(insn, st)
+                nxt = self._across_table_edge(insn, p, st) or self._step(insn, st)
                 if nxt is None:
                     continue
                 if nxt.bound is None and insn.flow is Flow.JCC:
