@@ -359,6 +359,10 @@ def test_read_manifest(tmp_path):
         deploy.read_manifest(m)
     assert set(deploy.builtin_manifests()) >= {"perl", "python3", "binutils", "gconv"}
     assert all(p.suffix == ".so" for p in deploy.read_manifest("gconv"))
+    # DEP-6: every plugin BFD would load from its directories, LLVMgold included
+    binutils = set(deploy.read_manifest("binutils"))
+    for d in ("/usr/lib/bfd-plugins", "/usr/lib64/bfd-plugins", "/usr/lib/x86_64-linux-gnu/bfd-plugins"):
+        assert {p for p in Path(d).glob("*.so") if p.is_file()} <= binutils, d
     with pytest.raises(ValueError, match="built-in manifest"):
         deploy.read_manifest("no-such-manifest")
 

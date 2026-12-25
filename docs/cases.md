@@ -2099,6 +2099,23 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   of a script.
 - **Commit:** (this change).
 
+### DEP-6 The `binutils` manifest missed plugins BFD loads
+- **Where:** nm, ar, ranlib and objdump on Ubuntu 24.04 with LLVM installed (clang pulls it in):
+  BFD loads every `.so` in `/usr/lib/bfd-plugins`, which holds `LLVMgold-18.so` (it needs
+  libLLVM) next to gcc's `liblto_plugin.so`. Found by an independent coverage suite (`ar`, `nm`
+  and `size` on archives).
+- **Symptom:** "denied: not instrumented: /usr/lib/bfd-plugins/LLVMgold-18.so" (exit 127) after
+  `bincfi prewarm --manifest binutils`; in warn mode a fault at the plugin's first call. The
+  manifest named `liblto_plugin.so` and `libdep.so` file by file, and left LLVMgold out on
+  purpose, since libLLVM was then too large for the rewriter.
+- **Fix:** the manifest takes the plugin directories as globs (`bfd-plugins/*.so`). libLLVM's
+  rewrite now completes: 8 to 13 minutes and about 14 GB of memory (2026-12-25). The app suite
+  names the two plugins its scenarios use (`BFD_PLUGINS`), so CI does not rewrite libLLVM.
+- **Why:** the manifest must list what the program loads; BFD's rule is the directory, not a
+  list of names.
+- **Test:** `test_deploy::test_read_manifest` (every `.so` in the plugin directories that exist).
+- **Commit:** (this change).
+
 ## Toolchains and distributions (M5e)
 
 ### TC-1 GCC 7 does not know `-fcf-protection`

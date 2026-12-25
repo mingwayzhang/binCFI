@@ -1,14 +1,15 @@
-# Plugins the BFD library loads with dlopen (nm, ar, objdump, ld): libdep and gcc's LTO
-# plugin. Not LLVMgold (/usr/lib/bfd-plugins/LLVMgold-18.so on Ubuntu 24.04): it needs
-# libLLVM (57 MB of code), which the rewriter cannot handle in reasonable time and memory
-# yet (Phase 2); nm and ar load it unless given --plugin.
+# Plugins the BFD library loads with dlopen (nm, ar, ranlib, objdump, ld): every .so in its
+# plugin directories, unless the program is given --plugin (docs/cases.md DEP-6). Among them
+# LLVMgold (/usr/lib/bfd-plugins/LLVMgold-18.so on Ubuntu 24.04 with LLVM installed), which
+# needs libLLVM: 123 MB, 54 MB of code; its rewrite took 8 to 13 minutes and about 14 GB of
+# memory (2026-12-25). Left out, nm and ar fail on their first object file (deny: exit 127;
+# warn: a fault at the plugin's first call).
 # Debian, Ubuntu
 /usr/lib/x86_64-linux-gnu/bfd-plugins/*.so
-/usr/lib/bfd-plugins/liblto_plugin.so
+/usr/lib/bfd-plugins/*.so
 /usr/lib/gcc/x86_64-linux-gnu/*/liblto_plugin.so
 # RHEL, Fedora, Amazon Linux, openSUSE
-/usr/lib64/bfd-plugins/libdep.so
-/usr/lib64/bfd-plugins/liblto_plugin.so
+/usr/lib64/bfd-plugins/*.so
 /usr/libexec/gcc/x86_64-redhat-linux/*/liblto_plugin.so
 /usr/libexec/gcc/x86_64-amazon-linux/*/liblto_plugin.so
 /usr/lib64/gcc/x86_64-suse-linux/*/liblto_plugin.so
