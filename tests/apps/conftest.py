@@ -221,6 +221,12 @@ def app_runtime() -> AppRuntime:
     entries = deploy.prewarm(programs, store, manifest=manifest, loader=short_loader(loader), jobs=jobs)
     failed = [f"{e.path or e.name}: {e.status} {e.error}" for e in entries if not e.ok]
     assert not failed, "prewarm failed:\n" + "\n".join(failed)
+    if "python3" in names:  # its `-X perf` step needs the cpython-perf engine (`bincfi jit enable`)
+        from bincfi import store as stores
+        from bincfi.elf import ElfImage
+
+        stores.write_jit(store, PYTHON, ["cpython-perf"])
+        stores.apply_jit(store, ElfImage.from_path(PYTHON).build_id)
     originals = [e.path for e in entries]
     before = hash_files(originals)
     yield AppRuntime(loader, store)

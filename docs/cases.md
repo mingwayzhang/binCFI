@@ -30,6 +30,7 @@ Policy names: RET table = RA|EH|CK|CC; CALL table = ES|CK|CC. Sites are labelled
 | SS | Shadow stack (M5c, M5d) |
 | DEP | Deployment: modules that a process loads |
 | TC | Toolchains and distributions: binCFI's build steps and tests on other compilers and distributions (M5e) |
+| JIT | JIT engines: which modules are engines, their facts, their entries (design.md, "JIT engines") |
 
 Open cases, and residue that was explained but not changed, are listed at the end.
 
@@ -2015,8 +2016,9 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   4 GiB under `ulimit -s unlimited`.
 - **Test:** `test_shadow_stack::test_threads_under_an_address_space_limit`: 16 threads
   under `ulimit -s unlimited` and a 7 GiB address-space limit run as the original (glibc
-  2.34 and later; before, the first thread exceeds the limit, as it would under CET); fails
-  without the fix (the main thread alone needed 8 GiB).
+  2.34 and later; before, the first thread exceeds the limit, as it would under CET, and a
+  thread started before the process ended may report it too); fails without the fix (the
+  main thread alone needed 8 GiB).
 - **Commit:** 3f2b8a2.
 
 ## Deployment: what deny mode caught
@@ -2165,6 +2167,130 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   false positive, and the zeroing costs nothing measurable.
 - **Test:** `runtime_source()` in every root (GCC 7.5 to 16.2); the matrix.
 - **Commit:** b2910dd.
+
+## JIT engines
+
+### JIT-1 A branch into an entry's first 5 bytes
+- **Transfer:** a direct branch to one of the 4 bytes after an allowed target T, whose first 5
+  bytes the copy replaces with `jmp G_T` (rewrite/jit.py).
+- **Where:** a stand-in shape (`test_jit.py`, a helper whose loop head is 2 bytes in), found
+  while the entry check was written. None of the real engines' targets has one: every PCRE2
+  and CPython target in the 29 roots starts with `endbr64; push` or the like.
+- **Shape:** `helper: xor %eax,%eax; 1: inc %eax; cmp $3,%eax; jb 1b`: helper+2 is a direct
+  branch target, in no target class (classes are indirect targets).
+- **Symptom:** the check looked for targets of every class in T+1..T+4, not direct branch
+  targets, so helper got an entry over its loop head.
+- **Fix:** the bytes an entry covers must be reached by nothing but T itself: `identify` adds
+  every direct branch target between the first and the last allowed target to the set it
+  checks. A target that fails gets no entry, and the engine is reported unsupported in that
+  module.
+- **Why:** an entry is the only change to original code, and the rule is that only an
+  arrival at T sees it. Original code runs natively only on the opened pages, and only if JIT
+  code jumps there; a branch from inside the function into the middle of the `jmp` would run
+  a different instruction than the original's.
+- **Test:** `test_jit::test_no_entry_where_its_bytes_are_used` (the loop head).
+- **Commit:** b2e65b0.
+
+### JIT-2 A fixed-address engine's entries opened before its header was mapped (python3.12)
+- **Transfer:** none; the loader's page opening (rt.c `jit_open`).
+- **Where:** Ubuntu's `/usr/bin/python3.12`, a non-PIE program that holds the interpreter
+  (the cpython-perf engine), run through the loader (`ld.so python3.12`), opted in: it crashed
+  at start-up, with or without `-X perf`.
+- **Shape:** ld.so maps a fixed-address program segment by segment. `jit_open` ran when the
+  module's link page was filled (`fill_link`), which happens with the data segment, before
+  the binCFI segment holding the header and the entry table is mapped.
+- **Symptom:** SIGSEGV in rt.c reading the entry table (`mov 0xa0(%r13)`, the header's
+  `jit_ent`).
+- **Fix:** `jit_open` runs when the segment holding the header, the last one, is mapped
+  (`rt_mmap`), and in `rt_init` for a program the kernel mapped.
+- **Why:** an image's tables are complete only when its last segment is mapped, and a later
+  mapping of an original code segment would close the pages again; mapped last, nothing comes
+  after it.
+- **Test:** `test_jit::test_program_that_is_an_engine` (a non-PIE `python3.12` stand-in, through
+  the loader and started by the kernel; it fails with the old placement).
+- **Commit:** b2e65b0.
+
+### JIT-3 PCRE2 10.34 to 10.39 asks twice: mmap(RWX), then mprotect(RWX)
+- **Transfer:** none; the engine's facts (rewrite/jit.py `_pcre2`).
+- **Where:** libpcre2-8 (and -16, -32) 10.34 to 10.39: Ubuntu 20.04 (10.34) and 22.04
+  (10.39), Debian 11 (10.36), Fedora 30–34. Found by the static sweep of the 29 roots.
+  10.32 (RHEL 8, Fedora 29) and 10.40 and later make only the mmap.
+- **Shape:** sljit's `alloc_chunk` maps a chunk RWX, then calls `mprotect(RWX)` on it, in the
+  same function.
+- **Symptom:** "pcre2 engine not supported here (expected one call to mmap with constant prot
+  7; found mmap(prot=7) …, mprotect(prot=7) …)": PCRE2's JIT stayed denied on those systems
+  (HAProxy's regexes fail, PHP's `preg_*` fall back to the interpreter).
+- **Fix:** the allocation sites are the one mmap(prot=7) and at most one mprotect(prot=7) in
+  the same function (its FDE). Any other constant PROT_EXEC request still makes the module
+  unsupported.
+- **Why:** both calls are the allocator's, on the chunk it just mapped; a zone made by the
+  mprotect merges with the mmap's. The rule still names each site exactly.
+- **Test:** `test_jit::test_older_sljit_mprotects_its_chunk_again` (both sites; an mprotect in
+  another function is refused); `tests/e2e/test_jit.py` (the stand-in allocates as these
+  versions do); run inside the Ubuntu 22.04 root: JIT code made only when opted in.
+- **Commit:** b2e65b0.
+
+### JIT-4 CPython's allocation site: where the trampoline is copied
+- **Transfer:** none; the engine's facts (rewrite/jit.py `_cpython`).
+- **Where:** libpython3.13 to 3.15 and Debian's and Ubuntu's python3.13 and 3.14 (Debian
+  13, Fedora 41–45, Ubuntu 26.04). Found by the static sweep of the 29 roots.
+- **Shape:** besides the perf trampoline's `mprotect(R|X)`, these builds ask for R|X memory
+  elsewhere: perf_jit's jitdump marker mapping (`mmap(prot=5)`) and, where it is built, the
+  experimental JIT's `mprotect(prot=5)`. The trampoline's call is reached in three ways:
+  `lea _Py_trampoline_func_start(%rip)` (Debian, Ubuntu), a load from its GOT slot (Fedora),
+  an immediate (a non-PIE python3.12); in Debian's PGO build GCC splits `new_code_arena`, and
+  the `mprotect` lies in its cold part, entered by a direct jump.
+- **Symptom:** "expected one call to mprotect with constant prot 5; found …": `-X perf`
+  stayed denied (a fatal error at start-up when opted in).
+- **Fix:** the allocation site is the `mprotect(prot=5)` in the function that takes the
+  address of `_Py_trampoline_func_start` (directly, through its GOT slot or as an immediate),
+  or in a part of that function a direct jump enters. Exactly one is required; the other R|X
+  requests stay denied, so `-X perf_jit` and the experimental JIT do not work.
+- **Why:** `new_code_arena` maps the arena RW, copies the trampoline from
+  `_Py_trampoline_func_start`, then makes it R|X: the copy names the trampoline's own
+  allocator, in every build, where "the only R|X request" no longer does.
+- **Test:** `test_jit::test_fake_cpython_requester_is_the_trampoline_arena` (direct, GOT,
+  cold part, with the other sites present), `test_fake_cpython_without_the_arena_is_strict`;
+  `tests/e2e/test_jit.py` (the stand-in copies from `_Py_trampoline_func_start`); `python3.13
+  -X perf` and `python3.14 -X perf` run inside the Debian 13 and Ubuntu 26.04 roots, only when
+  opted in.
+- **Commit:** b2e65b0.
+
+### JIT-5 A `python3.1x` that loads libpython is not the engine (Fedora, RHEL)
+- **Transfer:** none; the name list (rewrite/jit.py `listed`).
+- **Where:** `/usr/bin/python3.12` to `python3.15` on Fedora 39–45 and RHEL 10: a launcher
+  linked to `libpython3.1x.so.1.0`, which holds the interpreter.
+- **Shape:** the program matches the list's file name `python3\.1[2-9]` but has no perf
+  trampoline: the library does.
+- **Symptom:** a misleading summary line, "cpython-perf engine not supported here (no export
+  `_Py_trampoline_func_start`); its JIT stays denied", while the library's JIT worked.
+- **Fix:** a program the file-name list matches is an engine only if it does not load that
+  engine's library (DT_NEEDED).
+- **Why:** the engine is the module that holds the interpreter; Debian and Ubuntu link it into
+  the program, Fedora and RHEL into libpython.
+- **Test:** `test_jit::test_python_launcher_is_no_engine`.
+- **Commit:** b2e65b0.
+
+### JIT-6 A library's e_entry is no address its JIT takes (ld 2.38 and older)
+- **Transfer:** JIT code → static code (rewrite/jit.py `_pcre2`, the allowed set A).
+- **Where:** libpcre2-8 of Debian 11, Ubuntu 20.04, Fedora 30–35 and Rocky 9: 9 of the 29
+  roots' PCRE2 libraries.
+- **Shape:** ld 2.38 and older set a shared object's `e_entry` to the start of `.text` when
+  there is no `_start`. There, `.text` starts with a GCC cold part (`pcre2_config_8.cold`:
+  `mov $-34,%eax; jmp …`), which has an FDE of its own. `entry_points` makes `e_entry` a
+  code-pointer constant (CK), so A took it in as if the module took its address.
+- **Symptom:** one entry too many (25 instead of 24; 11 instead of 10 on Ubuntu 20.04): five
+  bytes of original code written, and in opted-in processes, possibly a page opened, for a
+  target no JIT code calls. Found when the test stand-in, linked by such an ld, got its first
+  function in A.
+- **Fix:** A is the CK targets that start an FDE and that the module itself materializes: a
+  relocation, an instruction (`lea`), or in position-dependent code a scanned word. The
+  loader's entry points and personality routines are CK, but no JIT compiler embeds them.
+- **Why:** sljit embeds the addresses PCRE2's own code takes. On the 32 PCRE2 libraries of the
+  roots and the host, the only member this removes is `e_entry`, in 9 of them; none gains one.
+- **Test:** `test_jit::test_fake_pcre2_is_an_engine`, linked with `-e` at the stand-in's first
+  function, as old ld does.
+- **Commit:** fc32dd8.
 
 ## Open cases and explained residue
 

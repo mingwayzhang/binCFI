@@ -185,6 +185,11 @@ Every difference below is handled: the fixes are in cases.md, with a test each.
 - libffi 3.1 places a table right after its jump (JT-14). libffi before 3.3 passes the carry flag (LDR-14). libffi 3.5 has static trampolines (LDR-12).
 - openSUSE's libicudata has no code at all (RW-9).
 
+**JIT engines** (design.md, "JIT engines"; every root that has them, checked statically, and by running where noted)
+
+- PCRE2 10.32 to the current one verifies as an engine in every root (8-, 16- and 32-bit libraries). 10.34 to 10.39 (Ubuntu 20.04 and 22.04, Debian 11, Fedora 30–34) make two allocation calls, `mmap` then `mprotect`, both RWX (JIT-3; run in the Ubuntu 22.04 root). The allowed set is 10 functions in Ubuntu's builds, 22 to 25 in the others (JIT-6: a library's `e_entry` is not in it).
+- CPython's perf trampolines: libpython 3.12 to 3.15 verifies everywhere, and so do Debian's and Ubuntu's `python3.12` to `python3.14`, which hold the interpreter; Fedora's and RHEL's are launchers linked to libpython (JIT-5). From 3.13 other R|X requests exist (perf_jit's jitdump mapping, the experimental JIT): they stay denied, and the trampoline's own call is told apart by the trampoline it copies, read directly, through the GOT or as an immediate, and in Debian's PGO build from a function's cold part (JIT-4; `-X perf` run in the Debian 13 and Ubuntu 26.04 roots). Python 3.11 and older have no perf trampolines.
+
 **Distribution layouts:** Debian multiarch and lib64 library directories, merged and non-merged /usr, and RPM's ld.so.conf. A plugin found by its soname alone, as RHEL 8's hawkey test module is (DEP-4).
 
 **Explained residue, not differences in behaviour**

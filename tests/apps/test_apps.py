@@ -118,6 +118,19 @@ open(my $fh, ">", "out.txt") or die; printf $fh "%d %.3f\n", $_, sqrt($_) for 1.
 my %m; $m{$_ % 7}++ for 1..1000; print join(" ", map { "$_:$m{$_}" } sort keys %m), "\n";
 """
 
+# `python3 -X perf` (3.12 and later): calls go through trampolines in JIT memory, the
+# cpython-perf engine; app_runtime opts python3 in (`bincfi jit enable`). Older Pythons
+# ignore the option. The perf map file goes, as it is written outside the scratch directory.
+PYTHON_PERF = r"""
+import os, sys
+def fib(n): return n if n < 2 else fib(n - 1) + fib(n - 2)
+print("perf trampoline", getattr(sys, "is_stack_trampoline_active", lambda: None)(), "fib", fib(22))
+try:
+    os.unlink(f"/tmp/perf-{os.getpid()}.map")
+except OSError:
+    pass
+"""
+
 PYTHON_SCRIPT = r"""
 import array, base64, bisect, bz2, collections, csv, ctypes, datetime, decimal, difflib
 import fractions, functools, hashlib, heapq, hmac, io, itertools, json, lzma, pickle, re
@@ -377,8 +390,8 @@ def scenarios(keys: dict[str, bytes], http_url: str, made: dict[str, bytes]) -> 
                  modes={"child.sh": 0o755, "check.sh": 0o755}),
         Scenario("perl", PROG["perl"], [["script.pl"]], files={"script.pl": PERL_SCRIPT.encode()},
                  outputs=["out.txt"]),
-        Scenario("python3", PROG["python3"], [["-I", "script.py"]], files={"script.py": PYTHON_SCRIPT.encode()},
-                 outputs=["out.json"]),
+        Scenario("python3", PROG["python3"], [["-I", "script.py"], ["-I", "-X", "perf", "perf.py"]],
+                 files={"script.py": PYTHON_SCRIPT.encode(), "perf.py": PYTHON_PERF.encode()}, outputs=["out.json"]),
         Scenario("vim", PROG["vim"],
                  [["-es", "-u", "NONE", "-i", "NONE", "-N", "-c", "%s/foo/FOO/g", "-c", "g/^#/d", "-c", "sort u",
                    "-c", "2,4t$", "-c", "w out.txt", "-c", "q!", "in.txt"]],
