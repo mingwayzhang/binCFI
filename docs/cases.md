@@ -2290,7 +2290,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   roots and the host, the only member this removes is `e_entry`, in 9 of them; none gains one.
 - **Test:** `test_jit::test_fake_pcre2_is_an_engine`, linked with `-e` at the stand-in's first
   function, as old ld does.
-- **Commit:** this commit.
+- **Commit:** fc32dd8.
 
 ## Open cases and explained residue
 
