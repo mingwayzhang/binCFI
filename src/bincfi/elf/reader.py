@@ -315,6 +315,19 @@ class ElfImage:
         return [t.needed for t in self._dynamic.iter_tags() if t.entry.d_tag == "DT_NEEDED"]
 
     @cached_property
+    def runpath(self) -> list[str]:
+        """The directories of DT_RUNPATH, else of DT_RPATH (ld.so ignores DT_RPATH when DT_RUNPATH
+        is present), as written: `$ORIGIN` and the like unexpanded."""
+        if self._dynamic is None:
+            return []
+        tags = list(self._dynamic.iter_tags())
+        for kind, attr in (("DT_RUNPATH", "runpath"), ("DT_RPATH", "rpath")):
+            for t in tags:
+                if t.entry.d_tag == kind:
+                    return [d for d in getattr(t, attr).split(":") if d]
+        return []
+
+    @cached_property
     def soname(self) -> str | None:
         if self._dynamic is None:
             return None

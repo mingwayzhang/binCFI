@@ -154,15 +154,52 @@ bincfi prewarm ./deploy.sh          # prewarms /bin/sh (dash) and what it loads
 bincfi run ./deploy.sh --dry-run
 ```
 
-**Libraries loaded with `dlopen`** don't appear in a program's dependency list, so `prewarm` also follows manifests:
+### What prewarm finds
 
-- By default it includes what glibc loads itself: the NSS modules named in `/etc/nsswitch.conf`, and libgcc_s.
-- Built-in manifests cover more: `--manifest perl`, `python3`, `binutils` and `gconv`.
-- You can pass your own file with `--manifest FILE`, one path or glob per line.
+A program's dependency list doesn't name the **libraries it loads with `dlopen`** or the **programs it starts**. `prewarm` predicts them and rewrites everything it predicts. A wrong guess costs only rewrite time and store space. A miss means a module the store lacks: `deny` stops the program there, and `warn` runs it unprotected. For each module it takes (the programs, their libraries, and each module found this way, in turn), `prewarm` looks at:
 
-```bash
-bincfi prewarm /usr/bin/perl --manifest perl
+- **Names in the module's read-only data:**
+  - a library name (`libthread_db.so.1`), looked up in the module's RUNPATH, its own directory and the system library path;
+  - a name pattern (`libnss_%s.so.2`, `lib%s-plugin.so`), with each `%` conversion as a wildcard, when the name is specific enough (`lib%s.so` alone is not);
+  - an absolute path to a library, a program or a `#!` script;
+  - a directory of plugins (`/usr/lib/x86_64-linux-gnu/sasl2`, PAM's `security`, Wireshark's `extcap`): every library and program in it;
+  - a path relative to the install prefix (`lib/gdb`).
+- **A program's private RUNPATH directories**, for the programs you name: every library in them. (A library's RUNPATH is only where the names it holds are looked up: libLLVM's is LLVM's whole library directory.)
+- **Programs next to a program you name**, when its data names them by a bare name: tshark starts `dumpcap`, git starts `less` and `gpg`. Only the programs on the command line get this, so it doesn't spread across `/usr/bin`.
+- **Manifests:**
+  - The default manifest: what glibc loads itself (the NSS modules named in `/etc/nsswitch.conf`, and libgcc_s).
+  - Each built-in manifest whose software is loaded: `perl` when libperl is, `python3` for python3 or libpython3, `binutils` for libbfd, `gconv` (glibc's character set converters) for libc.
+  - Your own files with `--manifest FILE`, one path or glob per line.
+
+It never takes a whole system directory, because every program would get all of it. Those are `/`, `/usr/bin`, `/usr/lib`, the library directories, `/etc`, `/opt`, `/tmp` and home directories. It skips directories under `/proc`, `/sys`, `/dev` or `/run`, and directories with more than 2000 entries.
+
+Each module found says why:
+
 ```
+  rewritten   /usr/lib/x86_64-linux-gnu/sasl2/libplain.so.2  (0.3 s)  ["/usr/lib/x86_64-linux-gnu/sasl2" in libsasl2.so.2]
+```
+
+**Cost.** With an empty store, `bincfi prewarm /usr/bin/curl -j 8` rewrites 335 modules in 34 s, using about 1 GB of memory. 299 of them were found this way, most of them glibc's converters and NSS modules, which every program shares. Later programs rewrite only what is new. A module found this way that can't be rewritten (one without a build-id, say) is listed, but the command still succeeds.
+
+**Options:**
+
+- `-n` (`--dry-run`) lists what would be rewritten and why, and rewrites nothing.
+- `--exclude GLOB` leaves out matching modules (by name or path), and what only they would bring in: `--exclude '*/libLLVM*'`. Repeat it for more.
+- `--no-discover` takes only the programs, their dependencies and the manifests.
+- `--trace` runs a command once and adds every program and library its processes load, children included:
+
+  ```bash
+  bincfi prewarm --trace -- git clone --depth 1 https://example.org/repo.git /tmp/repo
+  ```
+
+  It is the surest list. It catches what the strings don't show: a name computed at run time, or a command a shell script starts. The command runs for real, unprotected, under the system loader with an audit library (`LD_AUDIT`). Run something harmless.
+
+**What prewarm still misses:**
+
+- library names that come only from configuration files or the user (Python modules a script imports beyond the `python3` manifest, plugins listed in a configuration file outside the plugin directory);
+- programs a script or a user starts by name (a shell running commands: prewarm them, or use `--trace`).
+
+Such a program runs unprotected with a warning. Such a library stops the program in `deny` mode.
 
 ## 5. Make sure nothing runs unprotected
 
@@ -205,7 +242,7 @@ Loader messages go to stderr. To send them to a file instead, set `BINCFI_LOG=/p
 
 **Child programs run protected too, when the store has them.** When a protected program starts another one (`system`, `popen`, `posix_spawn`, a shell running commands, a `#!` script) whose copy is in the store, the loader runs the child through itself, just as `bincfi run` would. So the child's own store copy and libraries are used. The child sees its normal `argv[0]`, and `/proc/self/exe` names the child program. The environment, including the `BINCFI_*` settings, is passed on.
 
-This means the store must also hold the programs your program runs. A shell script needs its commands there; prewarm them with the script's interpreter:
+This means the store must also hold the programs your program runs. `prewarm` finds the ones a program names by path, in a directory it names, or next to it (section 4, "What prewarm finds"). It can't find the commands a shell script runs. Prewarm them with the script's interpreter, or use `prewarm --trace`:
 
 ```bash
 bincfi prewarm /usr/bin/bash /usr/bin/sort /usr/bin/grep /usr/bin/sed
@@ -382,7 +419,8 @@ rm -rf ~/.cache/bincfi                           # your store (and the test cach
 |---|---|
 | `sudo bincfi install-loader [--if-stale] [--apt-hook]` | Install or refresh `/lib64/ld-bincfi64.so.2`; optionally the apt hook. |
 | `bincfi rewrite PROG -o OUT [--prewarm]` | Write a protected copy of a program, which runs as `./OUT`. |
-| `bincfi prewarm PROG... [--manifest NAME\|FILE]` | Rewrite programs and everything they load into the store. |
+| `bincfi prewarm PROG... [--manifest NAME\|FILE] [-n] [--exclude GLOB] [--no-discover]` | Rewrite programs and everything they load or start into the store, predicted from their strings, directories and manifests. |
+| `bincfi prewarm --trace -- CMD [ARGS]` | Run a command once, unprotected, and rewrite everything its processes loaded. |
 | `bincfi run PROG [ARGS]` | Run an installed program or a `#!` script with store copies. |
 | `bincfi audit PROG` | Show which of a program's modules the store has. |
 | `bincfi store put\|path FILE...` | Add one module to the store, or show where its copy is. |

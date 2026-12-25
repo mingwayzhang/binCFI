@@ -23,7 +23,7 @@ binCFI is a new implementation, written from the published paper and this reposi
 ## Project Structure
 
 ```
-src/bincfi/      the tool: cli.py, store.py, deploy.py, elf/ (reader, writer), disasm/, analysis/ (anchors: M5d shadow stack hooks), rewrite/ (emit, mtt, assemble, rewriter, ldso, libffi, ehframe: translated FDEs and LSDAs, rseq: translated rseq descriptors, jit: JIT engines' identification, allowed sets and entries), runtime/ (lookup.s; ldso/rt.c + rt.s: the loader's runtime), daemon/ (later)
+src/bincfi/      the tool: cli.py, store.py, deploy.py, discover.py (prewarm's predictions), elf/ (reader, writer), disasm/, analysis/ (anchors: M5d shadow stack hooks), rewrite/ (emit, mtt, assemble, rewriter, ldso, libffi, ehframe: translated FDEs and LSDAs, rseq: translated rseq descriptors, jit: JIT engines' identification, allowed sets and entries), runtime/ (lookup.s; ldso/rt.c + rt.s: the loader's runtime), daemon/ (later)
 tests/unit/      unit tests
 tests/e2e/       harness.py (run original vs rewritten, hash originals) and end-to-end tests; test_shadow_stack.py + shadow_stack.cc (M5d: longjmp, signals, contexts and coroutines, threads, vfork, exceptions, cancellation; strict returns, the debug loader reports unfollowed switches)
                  test_kernel_interfaces.py: every way a code address passes between a process and the kernel (docs/syscalls.md §0, cases A1–A12 and B1–B6)
@@ -92,6 +92,8 @@ BINCFI_STORE=DIR /tmp/ld.so.cfi /usr/bin/ls      # whole process under binCFI (o
                                  # store copies of executables also run directly: "$(bincfi store path PROG | cut -d' ' -f2)" args
 uv run bincfi audit /usr/bin/ls                  # which modules the store has
 uv run bincfi prewarm /usr/bin/perl --manifest perl [--store DIR] [-j N]   # rewrite everything a program loads (deps, NSS, libgcc_s, manifests) into the store
+                                 # plus what discovery predicts (discover.py: strings, plugin dirs, RUNPATH, siblings; -n shows why;
+                                 # --exclude GLOB, --no-discover); --trace -- CMD ARGS: what a real run loads (LD_AUDIT)
 uv run bincfi sites FILE [--all] [--site ADDR]   # a rewritten file's indirect-branch sites: label, policy, evidence, relaxed
 uv run bincfi override add|remove|list ORIGINAL [SITE...] [--reason TEXT]   # relax a mislabelled jump to CALL-then-RET (store copy patched by rename)
 uv run bincfi jit enable|disable|status [PROG] [ENGINE...] [--store DIR]   # opt a program in to its JIT engines (pcre2, cpython-perf):

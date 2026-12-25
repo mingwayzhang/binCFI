@@ -1,4 +1,5 @@
 # Python's extension modules, loaded with dlopen on import.
+# applies to: python3* libpython3*.so*
 # Debian, Ubuntu
 /usr/lib/python3*/lib-dynload/*.so
 /usr/lib/python3/dist-packages/**/*.so

@@ -4,6 +4,7 @@
 # needs libLLVM: 123 MB, 54 MB of code; its rewrite took 8 to 13 minutes and about 14 GB of
 # memory (2026-12-25). Left out, nm and ar fail on their first object file (deny: exit 127;
 # warn: a fault at the plugin's first call).
+# applies to: libbfd*.so*
 # Debian, Ubuntu
 /usr/lib/x86_64-linux-gnu/bfd-plugins/*.so
 /usr/lib/bfd-plugins/*.so

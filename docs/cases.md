@@ -2116,6 +2116,52 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
 - **Test:** `test_deploy::test_read_manifest` (every `.so` in the plugin directories that exist).
 - **Commit:** (this change).
 
+### DEP-7 prewarm missed what programs load by a computed name or start
+- **Where:** found by an independent coverage suite, whose scenarios needed hand-written
+  manifests:
+  - curl: libsasl2 loads `/usr/lib/x86_64-linux-gnu/sasl2/*` for LDAP and SMTP authentication.
+  - gdb: libthread_db, loaded by name for any threaded inferior.
+  - pdfsig: NSS loads `libsoftokn3.so` and `libfreeblpriv3.so` by name.
+  - nm and ar: BFD's plugin directory.
+  - tshark: runs `dumpcap` from its own directory, and the programs in `extcap/`.
+  - apt-get: runs `/usr/bin/ischroot` and its methods in `/usr/lib/apt/methods`.
+  - sshd: PAM loads modules from `security/`.
+- **Symptom:**
+  - deny mode: "denied: not instrumented: .../sasl2/libplain.so.2" (exit 127).
+  - warn mode: a fault at the plugin's first call.
+  - A missed program runs unprotected, with a warning.
+  - `prewarm` took only dependency lists, the NSS/libgcc_s default and the manifests named on
+    the command line, so each of these needed a user who already knew.
+- **Fix:** prewarm discovers (`discover.py`, on by default, `--no-discover`). For each module,
+  and again for each module found:
+  - Library names, `%` patterns, absolute paths, plugin directories and prefix-relative paths
+    in its read-only strings, resolved on disk.
+  - For the programs named on the command line, their private RUNPATH directories.
+  - For the programs named on the command line, programs next to them that their strings name.
+  - Built-in manifests applied by the software loaded (`# applies to:`: perl, python3,
+    binutils, gconv).
+  - System directories are never taken whole, and a pattern needs 3 characters of its own name.
+  - `--dry-run` shows each module's reason; `--exclude` drops a module and what only it brings.
+  - `--trace CMD` adds what a real run's processes open (LD_AUDIT).
+- **Why:**
+  - A wrong prediction costs rewrite time and store space, while a miss stops the program
+    (deny) or crashes it (warn).
+  - Plugin hosts name their directory or file name pattern in their own data: this follows the
+    program's own rule rather than a list of software.
+  - Measured: curl predicts 310 modules in 3 s and rewrites 335 into an empty store in 34 s.
+    All of the misses above except sshd's are found (sshd's stty comes from a user's shell).
+- **Test:** `test_discover.py`:
+  - a synthetic library naming each source, plus names that must find nothing (`lib%s.so`, a
+    system directory, `/proc/self/exe`);
+  - transitive discovery through a plugin;
+  - auto manifests;
+  - siblings only for named programs;
+  - `trace` of a computed `dlopen` in a child;
+  - the command's `--dry-run`, `--no-discover` and `--exclude`, and a found module that can't
+    be rewritten;
+  - libsasl2, gdb and libnss3 on this system.
+- **Commit:** (this change).
+
 ## Toolchains and distributions (M5e)
 
 ### TC-1 GCC 7 does not know `-fcf-protection`

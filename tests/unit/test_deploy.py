@@ -424,13 +424,13 @@ def test_prewarm(prog_with_lib, cfi_runtime, tmp_path):
 def test_prewarm_command(prog_with_lib, cfi_runtime, tmp_path, capsys):
     root = tmp_path / "store"
     shutil.copytree(cfi_runtime.store, root)  # libc
-    argv = ["prewarm", str(prog_with_lib["uses_lib"]), "--store", str(root), "--no-default-manifest", "-j", "1"]
+    argv = ["prewarm", str(prog_with_lib["uses_lib"]), "--store", str(root), "--no-default-manifest", "--no-discover", "-j", "1"]
     assert main(argv) == 0
     out = capsys.readouterr().out
     assert "rewritten" in out and "3 modules: 2 rewritten, 1 cached" in out
     assert main(argv + ["-q"]) == 0
     assert capsys.readouterr().out.startswith("3 modules: 3 cached")
-    assert main(["prewarm", str(prog_with_lib["uses_gone"]), "--store", str(root), "--no-default-manifest"]) == 1
+    assert main(["prewarm", str(prog_with_lib["uses_gone"]), "--store", str(root), "--no-default-manifest", "--no-discover"]) == 1
     assert "not found   libgone.so" in capsys.readouterr().out
     assert main(["prewarm", str(prog_with_lib["uses_lib"]), "--store", str(root), "--manifest", "nope"]) == 2
 
@@ -445,7 +445,7 @@ def test_rewrite_with_prewarm(prog_with_lib, cfi_runtime, tmp_path, capsys):
     assert main(argv) == 0
     err = capsys.readouterr().err
     assert ": lib.so; the copy runs only among rewritten modules (rewrite with --prewarm" in err, err
-    assert main([*argv, "--prewarm", "--no-default-manifest", "-j", "1"]) == 0
+    assert main([*argv, "--prewarm", "--no-default-manifest", "--no-discover", "-j", "1"]) == 0
     assert store.lookup(root, prog_with_lib["lib"]) is not None
     assert store.lookup(root, prog) is None
     capsys.readouterr()

@@ -449,6 +449,31 @@ def read_manifest(spec: str | Path) -> list[Path]:
     return out
 
 
+def manifest_triggers() -> dict[str, list[str]]:
+    """Built-in manifest name -> the module names (globs) that make it apply on its own under
+    discovery: its `# applies to:` line (perl's manifest applies when libperl is loaded)."""
+    out = {}
+    for name, text in builtin_manifests().items():
+        for line in text.splitlines():
+            if line.startswith("# applies to:"):
+                out[name] = line.split(":", 1)[1].split()
+    return out
+
+
+def auto_manifests(names: Iterable[str]) -> dict[str, str]:
+    """The built-in manifests that apply to a set of modules (by file name): manifest name ->
+    the module that made it apply."""
+    import fnmatch
+
+    names = sorted(set(names))
+    out = {}
+    for manifest, patterns in manifest_triggers().items():
+        hit = next((n for n in names if any(fnmatch.fnmatchcase(n, pat) for pat in patterns)), None)
+        if hit is not None:
+            out[manifest] = hit
+    return out
+
+
 def default_jobs() -> int:
     """Rewrites to run at once: half the cores, as many as memory allows, at most 8."""
     cores = os.cpu_count() or 1
@@ -468,28 +493,93 @@ class PrewarmEntry:
     store_path: Path | None = None
     seconds: float = 0.0
     error: str = ""
+    found: str = ""  # why discovery took it (DEP-7); empty for what the programs and manifests need
 
     @property
     def ok(self) -> bool:
-        return self.status in ("rewritten", "cached")
+        return self.status in ("rewritten", "cached", "to rewrite")
 
 
-def prewarm_modules(programs: Iterable[Path], manifest: Iterable[Path] = ()) -> list[tuple[str, Path | None]]:
+def prewarm_modules(
+    programs: Iterable[Path],
+    manifest: Iterable[Path] = (),
+    discover: bool = False,
+    found: dict[str, str] | None = None,
+    extra: Iterable[tuple[Path, str]] = (),
+    skip: Iterable[str] = (),
+) -> list[tuple[str, Path | None]]:
     """The programs, the modules each needs (`ld.so --list`), the manifest's modules and
     theirs: (name, path or None if not found), without repeats. A `#!` script stands for the
     programs it runs (`script_programs`: its interpreter; for `env`, the command).
+
+    With `discover`, also what the set may load with dlopen or start with exec, by the sources
+    in bincfi/discover.py, applied again to what they bring in until nothing new turns up,
+    and the built-in manifests whose software is in the set (`auto_manifests`); `extra`:
+    (path, why) to add the same way (`bincfi prewarm --trace`). `found` is filled with
+    realpath (or `?name`) -> why, for each module only discovery brought in (docs/cases.md
+    DEP-7). `skip`: globs matched against a module's name, path and realpath: such a module
+    is left out, and so is what only it would bring in.
 
     A needed name that the search path does not resolve is satisfied by a module of the set
     whose soname it is (DEP-4): the loader takes an already loaded object with that soname, so
     a plugin may need its sibling by soname alone (RHEL 8's python3 hawkey/test/_hawkey_test.so
     needs `_hawkey.so`, which `import hawkey` has loaded)."""
+    import fnmatch
+
     out: dict[str, tuple[str, Path | None]] = {}
-    programs = [run for p in programs for run in script_programs(p) or [Path(p)]]  # a script: its interpreters (DEP-5)
-    for top in [*programs, *manifest]:
-        top = Path(top)
+    why_of: dict[str, str] = {}
+    skip = list(skip)
+
+    def skipped(name: str, path: Path | None, key: str) -> bool:
+        return any(fnmatch.fnmatchcase(t, pat) for pat in skip for t in (name, str(path), key))
+
+    def add(top: Path, why: str | None = None) -> list[Path]:
+        """`top` and what it needs; returns the paths new to the set."""
+        new = []
+        if skip and skipped(top.name, top, os.path.realpath(top)):
+            return new
         for name, path in [(top.name, top if top.exists() else None), *(dependencies(top) if top.exists() else [])]:
             key = os.path.realpath(path) if path is not None else f"?{name}"
-            out.setdefault(key, (name, path))
+            if key in out or (skip and skipped(name, path, key)):
+                continue
+            out[key] = (name, path)
+            if why is not None:
+                why_of[key] = why if path is not None and key == os.path.realpath(top) else f"needed by {top.name} ({why})"
+            if path is not None:
+                new.append(path)
+        return new
+
+    programs = [run for p in programs for run in script_programs(p) or [Path(p)]]  # a script: its interpreters (DEP-5)
+    named = {os.path.realpath(p) for p in programs if Path(p).exists()}
+    for top in [*programs, *manifest]:
+        add(Path(top))
+    pending = [p for p in (Path(x) for x, _ in extra) if p.exists()]
+    for path, why in extra:
+        add(Path(path), why)
+    if discover:
+        from bincfi import discover as disc
+
+        pending += [p for _, p in out.values() if p is not None]
+        scanned: set[str] = set()
+        applied: set[str] = set()
+        while pending:
+            while pending and len(out) < disc.MAX_MODULES:
+                path = pending.pop()
+                real = os.path.realpath(path)
+                if real in scanned:
+                    continue
+                scanned.add(real)
+                for cand, why in disc.module_candidates(path, named=real in named):
+                    pending += add(cand, why)
+            if len(out) >= disc.MAX_MODULES:
+                why_of["?"] = f"discovery stopped at {disc.MAX_MODULES} modules"
+                break
+            names = [name for name, p in out.values() if p is not None]
+            for m, hit in auto_manifests(names).items():
+                if m not in applied:
+                    applied.add(m)
+                    for p in read_manifest(m):
+                        pending += add(p, f"manifest {m} ({hit} is loaded)")
     if any(path is None for _, path in out.values()):
         sonames = set()
         for _, path in out.values():
@@ -499,6 +589,8 @@ def prewarm_modules(programs: Iterable[Path], manifest: Iterable[Path] = ()) -> 
                 except Exception:  # not an ELF module of ours: reported later, per module
                     pass
         out = {k: v for k, v in out.items() if v[1] is not None or v[0] not in sonames}
+    if found is not None:
+        found.update((k, w) for k, w in why_of.items() if k in out or k == "?")
     return list(out.values())
 
 
@@ -518,40 +610,53 @@ def prewarm(
     force: bool = False,
     progress: Callable[[PrewarmEntry], None] | None = None,
     exclude: Iterable[Path] = (),
+    discover: bool = False,
+    extra: Iterable[tuple[Path, str]] = (),
+    skip: Iterable[str] = (),
+    dry_run: bool = False,
     **rewrite_options,
 ) -> list[PrewarmEntry]:
     """Rewrite into the store every module the programs and the manifest need that it does
     not have yet (all of them with `force`), `jobs` at a time in separate processes, largest
     first. Modules with the same build-id are rewritten once. `exclude`: files to leave out
-    (a program `bincfi rewrite` has just written a copy of). `rewrite_options` go to
-    `store.put` (`loader`)."""
+    (a program `bincfi rewrite` has just written a copy of). `discover`, `extra` and `skip`: as in
+    `prewarm_modules`; an entry discovery brought in says why in `found`. `dry_run`: decide,
+    rewrite nothing (status "to rewrite"). `rewrite_options` go to `store.put` (`loader`)."""
+
     entries: list[PrewarmEntry] = []
     pending: dict[str, list[PrewarmEntry]] = {}
-    skip = {os.path.realpath(p) for p in exclude}
-    for name, path in prewarm_modules(programs, manifest):
-        if path is not None and os.path.realpath(path) in skip:
+    excluded = {os.path.realpath(p) for p in exclude}
+    found: dict[str, str] = {}
+    for name, path in prewarm_modules(programs, manifest, discover=discover, found=found, extra=extra, skip=skip):
+        real = os.path.realpath(path) if path is not None else f"?{name}"
+        why = found.get(real, "")
+        if path is not None and real in excluded:
             continue
         if path is None:
-            entries.append(PrewarmEntry(name, None, "not found"))
+            entries.append(PrewarmEntry(name, None, "not found", found=why))
             continue
         try:
             bid = ElfImage.from_path(path).build_id
         except Exception as exc:
-            entries.append(PrewarmEntry(name, path, "failed", error=str(exc)))
+            entries.append(PrewarmEntry(name, path, "failed", error=str(exc), found=why))
             continue
         if not bid:
-            entries.append(PrewarmEntry(name, path, "no build-id"))
+            entries.append(PrewarmEntry(name, path, "no build-id", found=why))
             continue
         hit = None if force else store.lookup(root, path)
         if hit is not None:
-            entries.append(PrewarmEntry(name, path, "cached", hit))
+            entries.append(PrewarmEntry(name, path, "cached", hit, found=why))
             continue
-        entry = PrewarmEntry(name, path, "rewritten")
+        entry = PrewarmEntry(name, path, "to rewrite" if dry_run else "rewritten", found=why)
         entries.append(entry)
         pending.setdefault(bid, []).append(entry)
+    if "?" in found:  # discovery's limit: reported once, as a module it could not take
+        entries.append(PrewarmEntry("(discovery)", None, "not found", error=found["?"], found=found["?"]))
     for e in entries:
-        if progress and e.status != "rewritten":
+        if progress and (e.status != "rewritten" or dry_run):
             progress(e)
+    if dry_run:
+        return entries
 
     def finish(group: list[PrewarmEntry], result: tuple[Path | None, float, str]) -> None:
         dst, seconds, error = result

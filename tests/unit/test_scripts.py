@@ -173,7 +173,7 @@ def test_prewarm_and_audit_a_script(showargs, cfi_runtime, tmp_path, capsys):
     root = tmp_path / "store"
     shutil.copytree(cfi_runtime.store, root)  # libc
     s = _script(tmp_path / "s", b"#!" + bytes(showargs) + b"\n")
-    assert main(["prewarm", str(s), "--store", str(root), "--no-default-manifest", "-j", "1"]) == 0
+    assert main(["prewarm", str(s), "--store", str(root), "--no-default-manifest", "--no-discover", "-j", "1"]) == 0
     out = capsys.readouterr().out
     assert f"script      {s}: run by {showargs}" in out and "rewritten   " + str(showargs) in out, out
     assert main(["audit", str(s), "--store", str(root)]) in (0, 1)  # 1: the loader is not installed
