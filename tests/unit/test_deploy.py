@@ -399,6 +399,46 @@ def test_prewarm_modules_needed_by_soname_of_a_sibling(tmp_path):
     assert ("_sib.so", None) in deploy.prewarm_modules([], [plug])
 
 
+def test_rewrite_memory():
+    """The estimate stays above what rewrites were measured to use (deploy.REWRITE_BASE)."""
+    from bincfi import deploy
+
+    libc = deploy.rewrite_memory(system_lib("libc.so.6"))
+    assert 0.48e9 < libc < 1.2e9, libc
+    assert deploy.rewrite_memory(Path("/nonexistent")) == deploy.REWRITE_MEMORY
+
+
+def test_put_parallel_memory_budget(monkeypatch, tmp_path):
+    """Rewrites run in processes of their own, as many at once as fit the memory budget: one
+    too large for it runs alone; a process that dies (the OOM killer) fails only its module."""
+    from bincfi import deploy
+
+    sizes = {"big": 100, "s1": 40, "s2": 40, "s3": 40, "dies": 10}
+
+    def fake_put(root, path, options):
+        if path.name == "dies":
+            os.kill(os.getpid(), 9)
+        t0 = time.monotonic()
+        time.sleep(0.4)
+        return path, 0.0, f"{t0} {time.monotonic()} {Path('/proc/self/oom_score_adj').read_text().strip()}"
+
+    monkeypatch.setattr(deploy, "rewrite_memory", lambda p: sizes[p.name])
+    monkeypatch.setattr(deploy, "_put", fake_put)
+    work = [[deploy.PrewarmEntry(n, tmp_path / n, "rewritten")] for n in sizes]
+    done = {}
+    deploy._put_parallel(tmp_path, work, {}, 4, lambda g, r: done.setdefault(g[0].name, r), budget=100)
+    assert done["dies"][0] is None and done["dies"][2] == "killed by signal 9 (out of memory?)", done
+    spans = {n: tuple(map(float, r[2].split()[:2])) for n, r in done.items() if n != "dies"}
+    assert {r[2].split()[2] for n, r in done.items() if n != "dies"} == {"1000"}
+
+    def overlap(a, b):
+        return spans[a][0] < spans[b][1] and spans[b][0] < spans[a][1]
+
+    assert not any(overlap("big", n) for n in ("s1", "s2", "s3")), spans
+    smalls = [("s1", "s2"), ("s1", "s3"), ("s2", "s3")]
+    assert any(overlap(a, b) for a, b in smalls) and not all(overlap(a, b) for a, b in smalls), spans
+
+
 def test_prewarm(prog_with_lib, cfi_runtime, tmp_path):
     from bincfi import deploy
 

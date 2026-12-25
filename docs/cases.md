@@ -2162,6 +2162,29 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   - libsasl2, gdb and libnss3 on this system.
 - **Commit:** (this change).
 
+### DEP-8 Parallel rewrites ran out of memory with libLLVM
+- **Where:**
+  - `bincfi prewarm` of nm, ar or objdump on a 16 GB machine with LLVM installed: the binutils
+    manifest, applied by libbfd since DEP-7, brings LLVMgold, which needs libLLVM.
+  - A CI runner whose python3 manifest reached lldb's bindings (PROGRESS.md, M4).
+- **Symptom:** the kernel's OOM killer ended the run or other processes: libLLVM's rewrite
+  peaks at 14.3 GB, and up to 7 more rewrites ran beside it. The job count assumed 1.5 GB per
+  rewrite, and the pool's workers kept their memory between modules.
+- **Fix:** `_put_parallel` runs each rewrite in a forked process of its own, with
+  oom_score_adj 1000 and its memory returned at exit. A module starts when its estimated peak
+  (`rewrite_memory`, from its code size) fits beside the running ones within 85% of the
+  available memory; one that fits nowhere runs alone. A killed process fails only its module,
+  reported as "killed by signal 9 (out of memory?)".
+- **Why:** rewrite memory grows with code size, and sizes span four orders of magnitude (8 KB
+  to 115 MB of code). One per-job figure is either too small for libLLVM or wastes the cores
+  on the hundreds of small modules discovery brings.
+- **Test:** `test_deploy::test_put_parallel_memory_budget`: a module too large for the budget
+  runs alone, smaller ones share it, a killed process fails only its module, and the children
+  carry oom_score_adj 1000. `test_rewrite_memory` checks the estimate against libc's measured
+  peak. Measured: `bincfi prewarm /usr/bin/nm -j 8` into an empty store on this 16 GB machine
+  rewrote libLLVM alone in 482 s at a 14.6 GB peak, and nothing was killed.
+- **Commit:** (this change).
+
 ## Toolchains and distributions (M5e)
 
 ### TC-1 GCC 7 does not know `-fcf-protection`

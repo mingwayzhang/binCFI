@@ -374,6 +374,14 @@ NSSWITCH = Path("/etc/nsswitch.conf")
 BUILTIN_NSS = frozenset({"files", "dns"})
 # Estimated peak memory of one rewrite (python3.12, 776k instructions: 0.8 GB).
 REWRITE_MEMORY = 1536 << 20
+# Peak memory of a rewrite, by module (rewrite_memory): measured 2026-12-25, bytes of code ->
+# peak RSS: gconv's UTF-16.so 8 KB -> 36 MB, libstdc++ 1.3 MB -> 0.41 GB, libc 1.5 MB ->
+# 0.48 GB, python3.12 2.9 MB -> 0.91 GB, libcrypto 3.3 MB -> 0.96 GB, gdb 5.7 MB -> 1.7 GB,
+# libLLVM 115 MB -> 14.3 GB; libicudata (no code, a 30 MB file) -> 0.18 GB.
+REWRITE_BASE = 48 << 20
+REWRITE_PER_CODE_BYTE = 320
+# The share of the memory available at the start that rewrites may use together.
+REWRITE_BUDGET = 0.85
 
 
 def find_library(name: str, dirs: Iterable[Path] = LIBRARY_DIRS) -> Path | None:
@@ -475,14 +483,10 @@ def auto_manifests(names: Iterable[str]) -> dict[str, str]:
 
 
 def default_jobs() -> int:
-    """Rewrites to run at once: half the cores, as many as memory allows, at most 8."""
+    """Rewrites to run at once: half the cores, as many as memory allows, at most 8 (each
+    still waits for its own estimated memory: `_put_parallel`)."""
     cores = os.cpu_count() or 1
-    try:
-        meminfo = Path("/proc/meminfo").read_text()
-        avail = int(re.search(r"^MemAvailable:\s+(\d+) kB", meminfo, re.M).group(1)) << 10
-    except (OSError, AttributeError):
-        avail = REWRITE_MEMORY
-    return max(1, min(cores // 2, avail // REWRITE_MEMORY, 8))
+    return max(1, min(cores // 2, available_memory() // REWRITE_MEMORY, 8))
 
 
 @dataclass
@@ -602,6 +606,87 @@ def _put(root: Path, path: Path, options: dict) -> tuple[Path | None, float, str
         return None, time.monotonic() - t0, str(exc) or type(exc).__name__
 
 
+def rewrite_memory(path: Path) -> int:
+    """Estimated peak memory of rewriting `path`: a base, the file, and a share per byte of
+    code (the measurements at REWRITE_BASE; an overestimate for the largest modules, which
+    are rewritten alone anyway)."""
+    try:
+        size = path.stat().st_size
+        code = sum(seg.filesz for seg in ElfImage.from_path(path).load_segments if seg.executable)
+    except Exception:
+        return REWRITE_MEMORY
+    return REWRITE_BASE + size + REWRITE_PER_CODE_BYTE * code
+
+
+def available_memory() -> int:
+    try:
+        meminfo = Path("/proc/meminfo").read_text()
+        return int(re.search(r"^MemAvailable:\s+(\d+) kB", meminfo, re.M).group(1)) << 10
+    except (OSError, AttributeError):
+        return REWRITE_MEMORY
+
+
+def _put_child(conn, root: Path, path: Path, options: dict) -> None:
+    """A rewrite in its own process: the first one the kernel's OOM killer takes (it can be
+    redone; the user's other processes cannot), and its memory goes back when it exits."""
+    try:
+        Path("/proc/self/oom_score_adj").write_text("1000")
+    except OSError:
+        pass
+    conn.send(_put(root, path, options))
+    conn.close()
+
+
+def _put_parallel(
+    root: Path,
+    work: list[list[PrewarmEntry]],
+    options: dict,
+    jobs: int,
+    finish: Callable[[list[PrewarmEntry], tuple[Path | None, float, str]], None],
+    budget: int | None = None,
+) -> None:
+    """Rewrite each group's module in a forked process of its own, at most `jobs` at once and
+    within a memory budget (REWRITE_BUDGET of what is available now): a module starts when
+    its estimated peak (rewrite_memory) fits beside those running, largest first; one that
+    fits nowhere runs alone. A process killed (the OOM killer) fails its module only."""
+    import multiprocessing
+    from multiprocessing.connection import wait
+
+    ctx = multiprocessing.get_context("fork")
+    budget = int(available_memory() * REWRITE_BUDGET) if budget is None else budget
+    queue = sorted(((rewrite_memory(g[0].path), g) for g in work), key=lambda t: -t[0])
+    running: dict = {}  # sentinel -> (process, reader, estimate, group, start)
+    used = 0
+    while queue or running:
+        i = 0
+        while len(running) < jobs and i < len(queue):
+            est, group = queue[i]
+            if running and used + est > budget:
+                i += 1
+                continue
+            del queue[i]
+            reader, writer = ctx.Pipe(duplex=False)
+            proc = ctx.Process(target=_put_child, args=(writer, root, group[0].path, options), daemon=True)
+            proc.start()
+            writer.close()
+            running[proc.sentinel] = (proc, reader, est, group, time.monotonic())
+            used += est
+        for sentinel in wait(list(running)):
+            proc, reader, est, group, t0 = running.pop(sentinel)
+            used -= est
+            try:
+                result = reader.recv()
+            except (EOFError, OSError):
+                proc.join()
+                code = proc.exitcode
+                why = (f"killed by signal {-code}" + (" (out of memory?)" if code == -9 else "")
+                       if code is not None and code < 0 else f"rewrite process exited with status {code}")
+                result = (None, time.monotonic() - t0, why)
+            reader.close()
+            proc.join()
+            finish(group, result)
+
+
 def prewarm(
     programs: Iterable[Path],
     root: Path,
@@ -618,7 +703,7 @@ def prewarm(
 ) -> list[PrewarmEntry]:
     """Rewrite into the store every module the programs and the manifest need that it does
     not have yet (all of them with `force`), `jobs` at a time in separate processes, largest
-    first. Modules with the same build-id are rewritten once. `exclude`: files to leave out
+    first, as memory allows (`_put_parallel`). Modules with the same build-id are rewritten once. `exclude`: files to leave out
     (a program `bincfi rewrite` has just written a copy of). `discover`, `extra` and `skip`: as in
     `prewarm_modules`; an entry discovery brought in says why in `found`. `dry_run`: decide,
     rewrite nothing (status "to rewrite"). `rewrite_options` go to `store.put` (`loader`)."""
@@ -673,11 +758,6 @@ def prewarm(
         for group in work:
             finish(group, _put(root, group[0].path, rewrite_options))
     elif work:
-        from concurrent.futures import ProcessPoolExecutor, as_completed
-
-        with ProcessPoolExecutor(min(jobs, len(work))) as pool:
-            futures = {pool.submit(_put, root, g[0].path, rewrite_options): g for g in work}
-            for f in as_completed(futures):
-                finish(futures[f], f.result())
+        _put_parallel(root, work, rewrite_options, jobs, finish)
     return entries
 

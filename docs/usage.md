@@ -181,6 +181,8 @@ Each module found says why:
 
 **Cost.** With an empty store, `bincfi prewarm /usr/bin/curl -j 8` rewrites 335 modules in 34 s, using about 1 GB of memory. 299 of them were found this way, most of them glibc's converters and NSS modules, which every program shares. Later programs rewrite only what is new. A module found this way that can't be rewritten (one without a build-id, say) is listed, but the command still succeeds.
 
+Rewrites run in parallel as memory allows. Each module's peak memory is estimated from its code size (about 300 bytes per byte of code), and a module that doesn't fit beside the others runs alone. Each rewrite runs in its own process, which the kernel kills first if memory runs out, so the failure is that module's alone. The largest module you're likely to meet is libLLVM: BFD loads it through LLVM's linker plugin when LLVM is installed. It takes 8 to 13 minutes and about 14 GB of memory. On a smaller machine, leave it out with `--exclude '*/libLLVM*'`. `nm` and `ar` then stop in `deny` mode if they load the plugin.
+
 **Options:**
 
 - `-n` (`--dry-run`) lists what would be rewritten and why, and rewrites nothing.
@@ -383,7 +385,7 @@ The system calls binCFI intercepts, and those it leaves alone, are listed in [sy
 - **Static programs** have no loader: their copy carries binCFI's runtime and runs on its own, whether started by `bincfi run`, by a protected parent or as a `rewrite -o` copy. A static program's dynamically linked children aren't followed (they run as originals).
 - **Under `bincfi run`,** the auxiliary-vector entry `AT_EXECFN` names the loader. `/proc/self/exe` names the program.
 - **setuid/setgid programs:** `rewrite` never copies the set-id bits; an administrator grants them if wanted. A set-id copy runs with the loader ignoring your environment and store, so its libraries load unprotected, and it crashes at the first transfer into one of them.
-- **Very large libraries** such as libLLVM are currently too slow and memory-hungry to rewrite.
+- **Very large libraries are slow to rewrite.** libLLVM (115 MB of code) takes 8 to 13 minutes and about 14 GB of memory; `prewarm` rewrites such a module alone (section 4).
 - **The shadow stack** works like Intel CET's: every return must go back where its call came from, with no fallback. It follows `setjmp`/`longjmp`, `getcontext`/`setcontext`/`swapcontext`/`makecontext` (coroutines, also resumed on another thread), `vfork`, signals and C++ exceptions and thread cancellation, as glibc and libgcc do under CET. What it cannot follow is admitted and stops at a violation if it runs, as under CET:
   - **stack switches outside glibc and libgcc** (a coroutine library with its own switch, nongnu libunwind's `unw_resume`, Go's runtime): `bincfi rewrite` warns, "N stack switches binCFI does not follow";
   - **a signal handler that changes the interrupted address into another address in binCFI's code**, for example one that skips a faulting instruction (`RIP += 2`): refused, so that a forged signal frame cannot enter binCFI's code anywhere (SROP). A handler may resume at a function or a label of the program; any other address it sets is refused the same way;
