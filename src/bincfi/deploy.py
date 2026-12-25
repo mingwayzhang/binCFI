@@ -109,8 +109,9 @@ def exec_plan(program: str, args: list[str], argv0: str | None = None) -> tuple[
     args...], argv[0] dropped, as the kernel does; an interpreter that is a script itself is
     followed the same way, up to `SCRIPT_DEPTH` levels. A file the kernel cannot execute
     (ENOEXEC: neither ELF nor `#!`, or an interpreter that is neither) runs as [/bin/sh,
-    program, args...], as execvp does. The scripts and interpreters must be executable, as
-    the kernel requires; an ELF program named directly need not be (the loader opens it).
+    program, args...], as execvp does. Scripts, interpreters and files for the shell must be
+    executable, as the kernel requires (EACCES comes before ENOEXEC, so a data file is never
+    run); an ELF program named directly need not be (the loader opens it).
     Raises OSError with the kernel's errno: ENOENT for a missing program or interpreter
     ("bad interpreter"), EACCES, ELOOP. The file returned contains a slash (`_openable_path`)."""
     import errno
@@ -129,6 +130,10 @@ def exec_plan(program: str, args: list[str], argv0: str | None = None) -> tuple[
             raise OSError(errno.EACCES, "bad interpreter: Permission denied", file)
         if head[:4] == ELF_MAGIC:
             return _openable_path(file), argv
+        # execve checks permission before the format: a file without execute permission fails
+        # with EACCES, so execvp never reaches its shell fallback (a data file is not run).
+        if not os.access(file, os.X_OK):
+            raise OSError(errno.EACCES, "Permission denied", file)
         try:
             line = shebang(head)
         except ValueError:
@@ -137,8 +142,6 @@ def exec_plan(program: str, args: list[str], argv0: str | None = None) -> tuple[
             if file == SHELL:
                 raise OSError(errno.ENOEXEC, "Exec format error", file)
             return exec_plan(SHELL, [program, *args])
-        if not os.access(file, os.X_OK):
-            raise OSError(errno.EACCES, "Permission denied", file)
         name, arg = line
         argv = [name, *([arg] if arg is not None else []), file, *argv[1:]]
         file = name

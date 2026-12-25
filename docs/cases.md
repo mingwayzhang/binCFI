@@ -2135,7 +2135,9 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   as fs/binfmt_script.c parses it (256 bytes, the interpreter and one optional argument, a
   carriage return kept), nested interpreters followed up to the kernel's depth, the kernel's
   errors (ENOENT "bad interpreter", EACCES, ELOOP), and execvp's `/bin/sh` fallback for a file
-  that is neither. The loader opens a path with a slash; argv[0] is what the user typed, through
+  that is neither, if it may be executed (execve's EACCES comes before ENOEXEC, so a data file
+  is refused, as a shell refuses it; added in review: the first version ran a mode 0644 text
+  file under `/bin/sh`). The loader opens a path with a slash; argv[0] is what the user typed, through
   the loader's `--argv0`. `prewarm` and `audit` take a script for the programs it runs: its
   interpreter, and for `env` the command it runs (`script_programs`).
 - **Why:** a protected parent's exec of a script was already followed this way (syscalls.md
@@ -2143,7 +2145,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   a guess about scripts.
 - **Test:** `test_scripts.py`: each first-line shape is run by the kernel through an
   argv-printing interpreter and compared with `exec_plan`; nested interpreters, the errors and
-  the shell fallback; a script and `./prog` run whole-process in deny mode; prewarm and audit
+  the shell fallback (a mode 0644 data file: EACCES, exit 126 from a shell); a script and `./prog` run whole-process in deny mode; prewarm and audit
   of a script.
 - **Commit:** (this change).
 

@@ -89,11 +89,13 @@ def test_nested_interpreters(showargs, tmp_path):
 
 def test_exec_plan_errors_and_the_shell_fallback(showargs, tmp_path):
     """The kernel's errors (a missing or CRLF interpreter: ENOENT; no execute permission:
-    EACCES); a file that is neither ELF nor `#!` runs under /bin/sh, as execvp runs it."""
+    EACCES); a file that is neither ELF nor `#!` runs under /bin/sh, as execvp runs it, but
+    only if it may be executed: a data file is refused, as a shell refuses it."""
     cases = {
         "missing": (b"#!/nonexistent/x\n", 0o755, errno.ENOENT, "/nonexistent/x"),
         "crlf": (b"#!" + bytes(showargs) + b"\r\n", 0o755, errno.ENOENT, f"{showargs}\r"),
         "noexec": (b"#!" + bytes(showargs) + b"\n", 0o644, errno.EACCES, None),
+        "data": (b"echo hi\n", 0o644, errno.EACCES, None),
     }
     for name, (text, mode, err, filename) in cases.items():
         s = _script(tmp_path / name, text, mode)
@@ -101,6 +103,8 @@ def test_exec_plan_errors_and_the_shell_fallback(showargs, tmp_path):
             deploy.exec_plan(str(s), [])
         assert e.value.errno == err, name
         assert e.value.filename == (filename or str(s)), name
+    shell = subprocess.run([deploy.SHELL, "-c", f'"{tmp_path / "data"}"'], capture_output=True, check=False)
+    assert shell.returncode == 126, shell  # what a shell does with the data file: not run
     plain = _script(tmp_path / "plain", b"echo hi\n")
     file, argv = deploy.exec_plan(str(plain), ["x"])
     sh = deploy.exec_plan(deploy.SHELL, [])[0]
