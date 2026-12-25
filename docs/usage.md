@@ -147,7 +147,7 @@ bincfi run head -1 /etc/hostname
 
 `rewrite --prewarm` stores the libraries but not the program itself, because its copy is the file you named with `-o`. `bincfi run sort` therefore needs `bincfi prewarm /usr/bin/sort` as well.
 
-`bincfi run` starts a program the way a shell does (`execvp`): a name is looked up in `PATH`, and the program sees `argv[0]` as you typed it. **Scripts** work too: a `#!` script runs its interpreter protected, with the arguments the kernel would give it (the interpreter, its one optional argument, the script, your arguments), even when the interpreter is itself a script; a file that is neither a program nor a `#!` script runs under `/bin/sh`. `prewarm` and `audit` take a script for the programs it runs: its interpreter, and for `#!/usr/bin/env NAME` also `NAME` from `PATH`:
+`bincfi run` starts a program the way a shell does (`execvp`): a name is looked up in `PATH`, and the program sees `argv[0]` as you typed it. `prewarm` and `audit` look a name up in `PATH` too (`bincfi prewarm curl`), unless a file of that name is in the current directory. **Scripts** work too: a `#!` script runs its interpreter protected, with the arguments the kernel would give it (the interpreter, its one optional argument, the script, your arguments), even when the interpreter is itself a script; a file that is neither a program nor a `#!` script runs under `/bin/sh`. `prewarm` and `audit` take a script for the programs it runs: its interpreter, and for `#!/usr/bin/env NAME` also `NAME` from `PATH`:
 
 ```bash
 bincfi prewarm ./deploy.sh          # prewarms /bin/sh (dash) and what it loads
@@ -424,7 +424,7 @@ rm -rf ~/.cache/bincfi                           # your store (and the test cach
 | `bincfi prewarm PROG... [--manifest NAME\|FILE] [-n] [--exclude GLOB] [--no-discover]` | Rewrite programs and everything they load or start into the store, predicted from their strings, directories and manifests. |
 | `bincfi prewarm --trace -- CMD [ARGS]` | Run a command once, unprotected, and rewrite everything its processes loaded. |
 | `bincfi run PROG [ARGS]` | Run an installed program or a `#!` script with store copies. |
-| `bincfi audit PROG` | Show which of a program's modules the store has. |
+| `bincfi audit PROG` | Show which of a program's modules the store has (PROG: a path, or a name in `PATH`). |
 | `bincfi store put\|path FILE...` | Add one module to the store, or show where its copy is. |
 | `bincfi sites FILE` | List a rewritten file's indirect-branch sites and their checks. |
 | `bincfi override add\|remove\|list ORIGINAL [SITE...]` | Relax mislabelled jumps in a store copy. |

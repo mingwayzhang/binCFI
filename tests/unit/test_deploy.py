@@ -475,6 +475,26 @@ def test_prewarm_command(prog_with_lib, cfi_runtime, tmp_path, capsys):
     assert main(["prewarm", str(prog_with_lib["uses_lib"]), "--store", str(root), "--manifest", "nope"]) == 2
 
 
+def test_program_names_from_path(prog_with_lib, cfi_runtime, tmp_path, monkeypatch, capsys):
+    """`prewarm` and `audit` take a program's name, as `run` does: looked up in PATH."""
+    root = tmp_path / "store"
+    shutil.copytree(cfi_runtime.store, root)  # libc
+    bindir = tmp_path / "path-dir"
+    bindir.mkdir()
+    (bindir / "uses-lib").symlink_to(prog_with_lib["uses_lib"])
+    monkeypatch.setenv("PATH", str(bindir))
+    monkeypatch.chdir(tmp_path)
+    argv = ["--store", str(root), "--no-default-manifest", "--no-discover", "-j", "1"]
+    assert main(["prewarm", "uses-lib", *argv, "-n"]) == 0
+    out = capsys.readouterr().out
+    assert f"to rewrite  {bindir}/uses-lib" in out and "to rewrite  " + str(prog_with_lib["lib"]) in out, out
+    assert main(["audit", "uses-lib", "--store", str(root)]) in (0, 1)  # 1: the loader is not installed
+    out = capsys.readouterr().out
+    assert out.startswith("uses-lib ") and "lib.so " in out, out
+    assert main(["audit", "no-such-program", "--store", str(root)]) == 2
+    assert "no-such-program: no such file, nor a program in PATH" in capsys.readouterr().err
+
+
 def test_rewrite_with_prewarm(prog_with_lib, cfi_runtime, tmp_path, capsys):
     """`bincfi rewrite` says which modules the copy would load uninstrumented; with --prewarm
     it rewrites them into the store (not the program itself: its copy is the output)."""

@@ -278,10 +278,14 @@ def cmd_audit(args: argparse.Namespace) -> int:
     from bincfi import deploy
 
     root = _store_root(args)
-    runs = deploy.script_programs(args.program)
+    program = _program(args.program)
+    if not program.exists():
+        print(f"bincfi: {args.program}: no such file, nor a program in PATH", file=sys.stderr)
+        return 2
+    runs = deploy.script_programs(program)
     if runs:
-        print(f"{args.program}: a script, run by {' and '.join(map(str, runs))}")
-    entries = [e for prog in runs or [args.program] for e in deploy.audit(prog, root)]
+        print(f"{program}: a script, run by {' and '.join(map(str, runs))}")
+    entries = [e for prog in runs or [program] for e in deploy.audit(prog, root)]
     width = max(len(e.name) for e in entries)
     for e in entries:
         print(f"{e.name:<{width}}  {e.status:<12}  {e.path or ''}")
@@ -309,7 +313,7 @@ def cmd_prewarm(args: argparse.Namespace) -> int:
     except (OSError, ValueError) as exc:
         print(f"bincfi: {exc}", file=sys.stderr)
         return 2
-    programs = [Path(p) for p in args.programs]
+    programs = [_program(p) for p in args.programs]
     extra: list[tuple[Path, str]] = []
     if args.trace:  # PROGRAMS is one command line: run it, prewarm what its processes loaded
         programs = [_program(args.programs[0])]
@@ -553,7 +557,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_install_loader)
 
     p = sub.add_parser("audit", help="list a program's modules and whether the store has them")
-    p.add_argument("program", type=Path)
+    p.add_argument("program", help="a program (path, or name in PATH) or #! script")
     p.add_argument("--store", type=Path, help="store directory (default: $BINCFI_STORE or ~/.cache/bincfi/store)")
     p.set_defaults(func=cmd_audit)
 
@@ -561,7 +565,9 @@ def build_parser() -> argparse.ArgumentParser:
         "prewarm", help="rewrite into the store everything the programs load or start: dependencies, manifests and"
         " what discovery predicts"
     )
-    p.add_argument("programs", nargs="+", metavar="PROGRAM", help="programs or #! scripts (with --trace: one command line)")
+    p.add_argument(
+        "programs", nargs="+", metavar="PROGRAM", help="programs (paths, or names in PATH) or #! scripts (with --trace: one command line)"
+    )
     _add_manifest_options(p)
     p.add_argument(
         "--trace",
