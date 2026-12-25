@@ -100,6 +100,9 @@
 	.set	BINCFI_SS_LO, 32		# the current region: its lowest slot
 	.set	BINCFI_SS_HI, 40		# and its end
 	.set	BINCFI_SS_MASK, 72		# the signal mask, while a thread is created
+	.set	BINCFI_SS_ZLO, 88		# JIT engines: the last zone a gate found (rt.c op 9),
+	.set	BINCFI_SS_ZHI, 96		# its end,
+	.set	BINCFI_SS_ZENG, 104		# and its engine
 
 	.balign 16
 
@@ -172,9 +175,31 @@
 	add	%rcx, %rax
 .endm
 
+# A JIT engine module's call or tail call into a zone of its engine (rt.c rt_dispatch: %rax =
+# the zone address | bit 63). JIT code is native and returns with a plain `ret`, so the
+# frame's return slot (at `slot`(%rsp), holding R, the top entry's) gets R', the top entry's
+# twin, and the entry is popped: the JIT code's return lands where the return stack buffer
+# predicted. 8(%rsp) := the zone address, where the site goes. Anything else on the shadow
+# stack is a violation, `bad`. Clobbers %rax, %rcx, %rdx (the routine restores them).
+.macro BINCFI_JIT slot, bad
+	btr	$63, %rax
+	mov	%rax, 8(%rsp)
+	mov	%gs:BINCFI_SS_SSP, %rax
+	mov	\slot(%rsp), %rcx		# R
+	cmp	(%rax), %rcx
+	jne	\bad
+	mov	%gs:BINCFI_SS_TWIN, %rdx
+	mov	(%rax,%rdx), %rcx		# R'
+	add	$8, %rax
+	mov	%rax, %gs:BINCFI_SS_SSP	# pop
+	mov	%rcx, \slot(%rsp)
+.endm
+
 # A function-boundary routine (ret, plt, icall): 8(%rsp) := the translation of the target
-# found in `table`; targets outside the module go to the dispatcher in `slot`.
-.macro BINCFI_BOUNDARY name, kind, table, shift, mask, slot
+# found in `table`; targets outside the module go to the dispatcher in `slot`. With `jit`
+# (a JIT engine's module, for icall), the dispatcher may answer a zone of its engine (rt.c
+# rt_dispatch): BINCFI_JIT, with the call's return slot at 16(%rsp).
+.macro BINCFI_BOUNDARY name, kind, table, shift, mask, slot, jit=0
 	.type	\name, @function
 \name:
 	.cfi_startproc
@@ -185,12 +210,21 @@
 	BINCFI_LOOKUP \table, \shift, \mask, .Lbother\@, .Lbinside\@
 .Lbfound\@:
 	mov	%rax, 8(%rsp)
+.Lbgo\@:
 	mov	-8(%rsp), %rax
 	mov	-16(%rsp), %rcx
 	mov	-24(%rsp), %rdx
 	ret
 .Lbother\@:
+.if \jit
+	BINCFI_OTHER __bincfi_link_jcall, .Lbbad\@
+	bt	$63, %rax
+	jnc	.Lbfound\@
+	BINCFI_JIT 16, .Lbbad\@
+	jmp	.Lbgo\@
+.else
 	BINCFI_OTHER \slot, .Lbbad\@
+.endif
 	jmp	.Lbfound\@
 .Lbinside\@:
 	BINCFI_INSIDE \slot, .Lbbad\@
@@ -391,14 +425,80 @@ __bincfi_ss_commit:
 	BINCFI_SS_HOOK .Lbincfi_ss_commit_slow, 7	# P2: a longjmp __bincfi_ss_commit does not make
 	BINCFI_SS_HOOK .Lbincfi_ss_ctx_commit, 8	# P5: before a context return
 
+.if __bincfi_jit_engine
+	BINCFI_SS_HOOK .Lbincfi_jit_zone, 9		# a JIT gate's slow check (%rdi = R, %rsi = engine)
+
+# JIT code called one of its engine's allowed targets T (rewrite/jit.py): the entry over T's
+# first bytes jumped to T's gate stub, `call __bincfi_jit_gate; nopl T; jmp T'`. 8(%rsp) = R, the
+# caller's return address. R must lie in a zone of this module's engine (the per-thread cache,
+# which rt.c fills on a miss, op 9) or in this module's translated code (a tail jump from a
+# frame whose return slot holds R', rewrite/jit.py). The gate then pushes {R, R}, so T'
+# returns to R through __bincfi_ret, and returns to the stub. It is a function's entry:
+# the flags are dead; every register is preserved.
+	.type	__bincfi_jit_gate, @function
+__bincfi_jit_gate:
+	.cfi_startproc
+	push	%rax
+	.cfi_adjust_cfa_offset 8
+	push	%rcx
+	.cfi_adjust_cfa_offset 8
+	mov	24(%rsp), %rax			# R
+	lea	__bincfi_seg(%rip), %rcx
+	cmp	%rcx, %rax
+	jb	1f
+	lea	__bincfi_end(%rip), %rcx
+	cmp	%rcx, %rax
+	jb	3f
+1:	cmp	%gs:BINCFI_SS_ZLO, %rax
+	jb	2f
+	cmp	%gs:BINCFI_SS_ZHI, %rax
+	jae	2f
+	cmpq	$__bincfi_jit_engine, %gs:BINCFI_SS_ZENG
+	je	3f
+2:	push	%rdi
+	.cfi_adjust_cfa_offset 8
+	push	%rsi
+	.cfi_adjust_cfa_offset 8
+	mov	%rax, %rdi
+	mov	$__bincfi_jit_engine, %esi
+	call	.Lbincfi_jit_zone
+	pop	%rsi
+	.cfi_adjust_cfa_offset -8
+	pop	%rdi
+	.cfi_adjust_cfa_offset -8
+	cmp	%gs:BINCFI_SS_ZLO, %rax
+	jb	4f
+	cmp	%gs:BINCFI_SS_ZHI, %rax
+	jae	4f
+	cmpq	$__bincfi_jit_engine, %gs:BINCFI_SS_ZENG
+	jne	4f
+3:	mov	%gs:BINCFI_SS_SSP, %rcx
+	sub	$8, %rcx
+	mov	%rcx, %gs:BINCFI_SS_SSP	# SSP first, as __bincfi_ss_push
+	mov	%rax, (%rcx)			# R
+	add	%gs:BINCFI_SS_TWIN, %rcx
+	mov	%rax, (%rcx)			# and R as its twin: T' returns to the caller
+	pop	%rcx
+	.cfi_adjust_cfa_offset -8
+	pop	%rax
+	.cfi_adjust_cfa_offset -8
+	ret
+4:	add	$16, %rsp			# (%rsp): the stub's nopl, naming T; 8(%rsp): R
+	.cfi_adjust_cfa_offset -16
+	lea	.Lbincfi_kind_jit(%rip), %rdi
+	jmp	.Lbincfi_report
+	.cfi_endproc
+.endif
+
 	BINCFI_BOUNDARY __bincfi_plt, .Lbincfi_kind_plt, __bincfi_mtt_call, __bincfi_call_shift, __bincfi_call_mask, __bincfi_link_call
-	BINCFI_BOUNDARY __bincfi_icall, .Lbincfi_kind_icall, __bincfi_mtt_call, __bincfi_call_shift, __bincfi_call_mask, __bincfi_link_call
+	BINCFI_BOUNDARY __bincfi_icall, .Lbincfi_kind_icall, __bincfi_mtt_call, __bincfi_call_shift, __bincfi_call_mask, __bincfi_link_call, __bincfi_jit_engine
 
 # An indirect-jump routine (the "jumps" protocol above), flags saved with lahf/seto. Looks
 # the target up in the CALL table and, with `both` = 1, then in the RET table; targets
 # outside the module go to the dispatcher in `slot`. `kind` names the policy in a violation
-# report.
-.macro BINCFI_JUMP name, kind, slot, both
+# report. With `jit` (a JIT engine's module, for tail calls), as BINCFI_BOUNDARY's: the
+# tail-calling function's return slot is at F = 144(%rsp).
+.macro BINCFI_JUMP name, kind, slot, both, jit=0
 	.type	\name, @function
 \name:
 	.cfi_startproc
@@ -416,6 +516,7 @@ __bincfi_ss_commit:
 .endif
 .Ljfound\@:					# %rax = translation: go there
 	mov	%rax, 8(%rsp)
+.Ljgo\@:
 	mov	-32(%rsp), %rax
 	add	$0x7f, %al			# OF := (%al == 1)
 	sahf
@@ -434,7 +535,15 @@ __bincfi_ss_commit:
 	jmp	.Ljfound\@
 .endif
 .Ljother\@:					# another module: the dispatcher's translation
+.if \jit
+	BINCFI_OTHER __bincfi_link_jcall, .Ljbad\@
+	bt	$63, %rax
+	jnc	.Ljfound\@
+	BINCFI_JIT 144, .Ljbad\@
+	jmp	.Ljgo\@
+.else
 	BINCFI_OTHER \slot, .Ljbad\@
+.endif
 	jmp	.Ljfound\@
 .Ljinside\@:					# in a hole of this module's span (the vDSO)?
 	BINCFI_INSIDE \slot, .Ljbad\@
@@ -445,7 +554,7 @@ __bincfi_ss_commit:
 	.cfi_endproc
 .endm
 
-	BINCFI_JUMP __bincfi_tail, .Lbincfi_kind_tail, __bincfi_link_call, 0
+	BINCFI_JUMP __bincfi_tail, .Lbincfi_kind_tail, __bincfi_link_call, 0, __bincfi_jit_engine
 	BINCFI_JUMP __bincfi_jtab, .Lbincfi_kind_jtab, __bincfi_link_call, 0
 	BINCFI_JUMP __bincfi_ij, .Lbincfi_kind_ij, __bincfi_link_ijmp, 1
 
@@ -817,6 +926,7 @@ __bincfi_clone_child:
 .Lbincfi_kind_jtab:	.asciz	"jump table"
 .Lbincfi_kind_ss:	.asciz	"ret (return address changed; shadow stack)"
 .Lbincfi_kind_retjmp:	.asciz	"ret (a jump: push; ret)"
+.Lbincfi_kind_jit:	.asciz	"JIT call (return address outside its engine's JIT code)"
 .Lbincfi_msg_loader:	.ascii	"binCFI: WARNING: not loaded by the binCFI loader: "
 			.ascii	"control transfers to other modules are not checked\n"
 .Lbincfi_msg_loader_end:

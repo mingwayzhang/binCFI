@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -34,7 +35,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
 
 
 def cmd_rewrite(args: argparse.Namespace) -> int:
-    from bincfi import deploy
+    from bincfi import deploy, store
     from bincfi.elf import ElfImage, UnsupportedBinary
     from bincfi.elf.writer import ElfWriteError
     from bincfi.rewrite.assemble import AssemblyError
@@ -58,8 +59,17 @@ def cmd_rewrite(args: argparse.Namespace) -> int:
     except (OSError, UnsupportedBinary, RewriteError, AssemblyError, ElfWriteError, ValueError) as exc:
         print(f"bincfi: {exc}", file=sys.stderr)
         return 2
+    root = _store_root(args)
+    # A program opted in to JIT engines (`bincfi jit enable`, a record keyed by its path)
+    # carries the opt-in in every copy made of it, this one as the store's.
+    word = store.jit_word(root, image.build_id) if interp is not None and image.build_id else 0
+    if word:
+        out = Path(args.output)
+        out.write_bytes(store.with_jit_word(bytearray(out.read_bytes()), word, str(out)))
     if not args.quiet:
         print(result.summary())
+        if word:
+            print(f"  JIT engines enabled (bincfi jit status {args.elf})")
         if interp is not None:
             print(f"  interpreter: {interp}")
     if interp is not None and not Path(interp).exists():
@@ -70,7 +80,6 @@ def cmd_rewrite(args: argparse.Namespace) -> int:
             " (chown, chmod u+s); a set-id copy ignores the user's store, so its libraries load uninstrumented",
             file=sys.stderr,
         )
-    root = _store_root(args)
     if args.prewarm:
         entries = deploy.prewarm(
             [args.elf], root, manifest=manifest, jobs=args.jobs, exclude=[args.elf],
@@ -269,6 +278,13 @@ def cmd_audit(args: argparse.Namespace) -> int:
     missing = [e for e in entries if e.status != "instrumented"]
     if missing:
         print(f"{len(missing)} of {len(entries)} modules would run uninstrumented (bincfi store put <file>)")
+    from bincfi import store
+
+    engines = store.read_jit(root, args.program)
+    if engines:
+        print(f"JIT engines enabled: {', '.join(engines)} (bincfi jit status {args.program})")
+    for note in deploy.jit_notes([args.program], root):
+        print(note)
     return 1 if missing or not loader_ok else 0
 
 
@@ -306,7 +322,84 @@ def cmd_prewarm(args: argparse.Namespace) -> int:
     )
     if not deploy.LOADER.exists():
         print(f"note: the binCFI loader {deploy.LOADER} is not installed (sudo bincfi install-loader)")
+    for note in deploy.jit_notes(args.programs, root):
+        print(note)
     return 0 if all(e.ok for e in entries) else 1
+
+
+def _program(text: str) -> Path:
+    """A program named on the command line: a path, or a name looked up in PATH."""
+    import shutil
+
+    if "/" not in text and not Path(text).exists():
+        found = shutil.which(text)
+        if found:
+            return Path(found)
+    return Path(text)
+
+
+def cmd_jit(args: argparse.Namespace) -> int:
+    from bincfi import deploy, store
+    from bincfi.elf import ElfImage, UnsupportedBinary
+    from bincfi.rewrite import jit
+
+    root = _store_root(args)
+    if args.action == "status":
+        records = store.jit_records(root)
+        if args.program is not None:
+            path = os.path.realpath(_program(args.program))
+            records = {path: records[path]} if path in records else {}
+        for program, engines in records.items():
+            copy = None
+            try:
+                copy = store.lookup(root, program)
+            except (OSError, UnsupportedBinary, ValueError):
+                pass
+            if copy is None:
+                state = "no store copy yet"
+            else:
+                from bincfi.rewrite.emit import HEADER_JIT_ENGINES
+                from bincfi.rewrite.sites import RewrittenModule
+
+                word = RewrittenModule.from_path(copy).header_u32(HEADER_JIT_ENGINES)
+                state = "store copy enabled" if word & jit.engine_word(engines) == jit.engine_word(engines) else "store copy out of date"
+            print(f"{program}: {', '.join(engines)} ({state})")
+        if not records:
+            print(f"{args.program}: no JIT engine enabled" if args.program else "no program has JIT engines enabled")
+        return 0
+    if args.program is None:
+        print("bincfi: name the program", file=sys.stderr)
+        return 2
+    program = _program(args.program)
+    try:
+        image = ElfImage.from_path(program)
+        if image.interp is None:
+            raise ValueError(f"{program} is not a dynamically linked program")
+        bid = store.build_id_of(program)
+        engines = store.read_jit(root, program)
+        if args.action == "enable":
+            names = args.engines or deploy.jit_engines_loaded(program)
+            if not names:
+                raise ValueError(
+                    f"{program} loads no JIT engine binCFI supports; name one ({', '.join(jit.ENGINE_BY_NAME)}) "
+                    "if it is loaded with dlopen"
+                )
+            engines = sorted(set(engines) | set(names))
+        else:
+            engines = sorted(set(engines) - set(args.engines)) if args.engines else []
+        path = store.write_jit(root, program, engines)
+        patched = store.apply_jit(root, bid)
+    except (OSError, UnsupportedBinary, ValueError) as exc:
+        print(f"bincfi: {exc}", file=sys.stderr)
+        return 2
+    if engines:
+        print(f"{os.path.realpath(program)}: JIT engines {', '.join(engines)} enabled ({path})")
+        print("  in its processes, those engines' modules may make JIT code; binCFI does not check JIT code (docs/usage.md)")
+    else:
+        print(f"{os.path.realpath(program)}: no JIT engine enabled")
+    print(f"store copy: {patched} updated" if patched else "store copy: none yet (bincfi prewarm applies it)")
+    print("  a copy made elsewhere with `bincfi rewrite -o` gets it when it is made again")
+    return 0
 
 
 def _add_manifest_options(p: argparse.ArgumentParser) -> None:
@@ -430,6 +523,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--store", type=Path, help="store directory (default: $BINCFI_STORE or ~/.cache/bincfi/store)")
     p.add_argument("-q", "--quiet", action="store_true", help="list only modules that are not in the store")
     p.set_defaults(func=cmd_prewarm)
+
+    p = sub.add_parser("jit", help="let a program's JIT engines (PCRE2, CPython perf) make JIT code, or stop it")
+    p.add_argument("action", choices=("enable", "disable", "status"))
+    p.add_argument("program", nargs="?", help="a dynamically linked program (path, or name in PATH)")
+    p.add_argument("engines", nargs="*", help="engines (default for enable: those the program loads; for disable: all)")
+    p.add_argument("--store", type=Path, help="store directory (default: $BINCFI_STORE or ~/.cache/bincfi/store)")
+    p.set_defaults(func=cmd_jit)
     return parser
 
 
