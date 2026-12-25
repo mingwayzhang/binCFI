@@ -246,7 +246,7 @@ Use `deny`: it says which module is missing and stops cleanly. `warn` only names
 - `BINCFI_LOG=syslog`: the system log.
 - `BINCFI_LOG=/path/to/file`: a file, each line tagged with the process id.
 
-Without a system log (a minimal container), warnings on a non-terminal are dropped. Set `BINCFI_LOG` there.
+Without a system log (a minimal container), warnings on a non-terminal are dropped, as they are when the system log isn't keeping up: the loader never waits for it. Set `BINCFI_LOG` there.
 
 ### Programs it starts, and code it generates
 

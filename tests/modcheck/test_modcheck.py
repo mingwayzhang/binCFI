@@ -243,6 +243,46 @@ def test_messages_to_a_stream_syslog(progs, cfi_runtime):
     assert msg.startswith(b"<12>binCFI[") and msg.endswith(WARN_C.format(progs.c).encode()), msg
 
 
+@pytest.mark.parametrize("stream", [False, True], ids=["datagram", "stream"])
+def test_messages_to_a_syslog_that_is_not_reading(progs, cfi_runtime, stream):
+    """A syslog daemon that stops reading (its datagram queue or listen backlog full) costs
+    the message, never a hang: the runtime writes messages in vfork children and under ld.so's
+    load lock (docs/cases.md LDR-29). A blocking send would wait here until the timeout."""
+    import socket
+
+    from tests.conftest import FakeSyslog
+
+    log = FakeSyslog(stream=stream)
+    fillers = []
+    try:
+        # Fill the daemon's datagram queue or listen backlog. A sender's own buffer can fill
+        # first, so it is full only when a fresh socket cannot send or connect at all.
+        for _ in range(4096):
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM if stream else socket.SOCK_DGRAM)
+            s.setblocking(False)
+            fillers.append(s)
+            sent = 0
+            try:
+                if stream:
+                    s.connect(str(log.path))
+                else:
+                    while True:
+                        s.sendto(b"x", str(log.path))
+                        sent += 1
+            except BlockingIOError:
+                if stream or sent == 0:
+                    break
+        else:
+            pytest.fail("the fake syslog's queue never filled")
+        env = cfi_runtime.env(BINCFI_LOG="syslog", BINCFI_SYSLOG=str(log.path))
+        after = cfi_runtime.run([progs.host, "reload", progs.c], env=env, timeout=20)
+        assert faulted(after) and after.stderr == b"", after
+    finally:
+        for s in fillers:
+            s.close()
+        log.close()
+
+
 def test_call_into_a_plugin_body_is_stopped(progs, cfi_runtime):
     """The target is in a module that was dlopen'ed: the loader registered it in the GTT."""
     before = original(progs.host, "body", progs.a)

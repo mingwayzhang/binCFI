@@ -1717,7 +1717,9 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   - A warning or refusal the process goes on after goes to fd 2 only if fd 2 is a terminal
     (`TCGETS` succeeds). Otherwise it goes to syslog, as one datagram `<12>binCFI[pid]: text`
     on an `AF_UNIX` socket made for the message and closed again (stream sockets
-    NUL-terminated; no syslog: dropped).
+    NUL-terminated; no syslog: dropped). Neither send waits (`MSG_DONTWAIT`, a non-blocking
+    stream socket): a daemon that is not reading drops the message (added in review: a
+    blocking send hung the process at its warning).
   - A message the process exits after (`say_fatal`) also goes to fd 2.
   - `BINCFI_LOG=stderr|syslog|FILE` picks one channel; `BINCFI_SYSLOG` names the socket.
   - Debug reports and CFI violations stay on fd 2.
@@ -1729,7 +1731,9 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   - Syslog is where a system's other out-of-band warnings go (a kernel's segfault lines,
     sudo, PAM), and journald or rsyslog keep it with the pid.
   - A dropped warning (no syslog, no terminal) loses information but changes nothing; the
-    user can still pick a channel. A message the process dies after goes to fd 2 as well,
+    user can still pick a channel. Waiting would change something: warnings are written in
+    vfork children (the parent is suspended) and under ld.so's load lock, and journald is
+    known to stall its clients under load. A message the process dies after goes to fd 2 as well,
     since nothing is left to protect and the parent must see why.
   - The tests keep `BINCFI_LOG=stderr`, where they read every message.
 - **Test:**
@@ -1740,6 +1744,8 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
     no syslog.
   - `test_modcheck::test_messages_on_a_terminal` (a pty).
   - `test_modcheck::test_messages_to_a_stream_syslog`.
+  - `test_modcheck::test_messages_to_a_syslog_that_is_not_reading` (datagram queue and listen
+    backlog full; hung until its timeout with blocking sends).
   - `test_syscalls::test_no_warning_for_an_exec_that_fails` (a mode 0644 child).
   - Each test uses a fake syslog socket (`FakeSyslog`). Checked once against this system's
     journald (`journalctl -t binCFI`).

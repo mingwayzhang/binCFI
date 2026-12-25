@@ -264,7 +264,8 @@ static u32 hash(const char *s) {
    it can see why it stopped. BINCFI_LOG=stderr, syslog or a file chooses one channel for all. */
 enum { LOG_AUTO, LOG_STDERR, LOG_SYSLOG, LOG_FILE };
 enum { SYS_writev = 20, SYS_ioctl = 16, SYS_socket = 41, SYS_connect = 42, SYS_sendmsg = 46 };
-enum { TCGETS = 0x5401, AF_UNIX = 1, SOCK_STREAM = 1, SOCK_DGRAM = 2, SOCK_CLOEXEC = 0x80000, MSG_NOSIGNAL = 0x4000 };
+enum { TCGETS = 0x5401, AF_UNIX = 1, SOCK_STREAM = 1, SOCK_DGRAM = 2, SOCK_NONBLOCK = 0x800, SOCK_CLOEXEC = 0x80000 };
+enum { MSG_DONTWAIT = 0x40, MSG_NOSIGNAL = 0x4000 };
 enum { EPROTOTYPE = 91, SYSLOG_USER_ERR = 8 + 3, SYSLOG_USER_WARNING = 8 + 4 };
 
 /* Each message is one writev or one datagram from pieces in place: no copy of the text on a
@@ -303,7 +304,9 @@ static void to_file(const struct state *s, const char *text) {
 
 /* One datagram to the syslog socket, as syslog(3) sends it ("<pri>binCFI[pid]: text"; the
    daemon adds the time), on a socket made for it and closed again; a stream socket (some
-   syslog daemons) gets the message NUL-terminated. Returns 0 if there is no syslog. */
+   syslog daemons) gets the message NUL-terminated. Never waits: the runtime writes messages
+   in vfork children and under ld.so's load lock, so a syslog daemon that is not reading (a
+   full queue or listen backlog) costs the message, not a hang. Returns 0 if it was not sent. */
 static int to_syslog(const struct state *s, int pri, const char *text) {
     char head[48];
     u64 n = cat(head, 0, sizeof head, "<");
@@ -318,14 +321,14 @@ static int to_syslog(const struct state *s, int pri, const char *text) {
     struct msghdr_ m = {&addr, sizeof addr, 0, v, 2, 0, 0, 0, 0};
     i64 fd = sc3(SYS_socket, AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return 0;
-    i64 r = sc3(SYS_sendmsg, fd, &m, MSG_NOSIGNAL);
+    i64 r = sc3(SYS_sendmsg, fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT);
     sc1(SYS_close, fd);
-    if (r == -EPROTOTYPE && (fd = sc3(SYS_socket, AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)) >= 0) {
+    if (r == -EPROTOTYPE && (fd = sc3(SYS_socket, AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)) >= 0) {
         r = sc3(SYS_connect, fd, &addr, sizeof addr);
         m.name = 0;
         m.namelen = 0;
         m.iovlen = 3;
-        if (r == 0) r = sc3(SYS_sendmsg, fd, &m, MSG_NOSIGNAL);
+        if (r == 0) r = sc3(SYS_sendmsg, fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT);
         sc1(SYS_close, fd);
     }
     return r >= 0;
