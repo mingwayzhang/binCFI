@@ -83,9 +83,9 @@ def cmd_rewrite(args: argparse.Namespace) -> int:
     if args.prewarm:
         entries = deploy.prewarm(
             [args.elf], root, manifest=manifest, jobs=args.jobs, exclude=[args.elf],
-            loader=args.loader,
+            discover=not args.no_discover, loader=args.loader,
         )
-        failed = [e for e in entries if not e.ok]
+        failed = [e for e in entries if not e.ok and not e.found]
         for e in failed:
             print(f"bincfi: {e.status}: {e.path or e.name} {e.error}".rstrip(), file=sys.stderr)
         if not args.quiet:
@@ -141,7 +141,16 @@ def cmd_run(args: argparse.Namespace) -> int:
     env = dict(os.environ)
     if args.store is not None:
         env["BINCFI_STORE"] = str(args.store.resolve())
-    file, argv = deploy.launch(Path(prog), args.args, loader, _store_root(args))
+    # Started as execvp would: argv[0] as typed, a script through its interpreter (DEP-5).
+    try:
+        file, argv = deploy.launch(prog, args.args, loader, _store_root(args), argv0=args.program)
+    except OSError as exc:
+        import errno
+
+        name = exc.filename if exc.filename and exc.filename.isprintable() else repr(exc.filename)  # "/bin/sh\r"
+        what = f"{name}: " if exc.filename and exc.filename != prog else ""
+        print(f"bincfi: {args.program}: {what}{exc.strerror}", file=sys.stderr)
+        return 127 if exc.errno == errno.ENOENT else 126
     if not loader.exists():
         print(f"bincfi: {loader} is not installed: run `sudo bincfi install-loader`, or pass --loader", file=sys.stderr)
         return 2
@@ -269,7 +278,14 @@ def cmd_audit(args: argparse.Namespace) -> int:
     from bincfi import deploy
 
     root = _store_root(args)
-    entries = deploy.audit(args.program, root)
+    program = _program(args.program)
+    if not program.exists():
+        print(f"bincfi: {args.program}: no such file, nor a program in PATH", file=sys.stderr)
+        return 2
+    runs = deploy.script_programs(program)
+    if runs:
+        print(f"{program}: a script, run by {' and '.join(map(str, runs))}")
+    entries = [e for prog in runs or [program] for e in deploy.audit(prog, root)]
     width = max(len(e.name) for e in entries)
     for e in entries:
         print(f"{e.name:<{width}}  {e.status:<12}  {e.path or ''}")
@@ -280,16 +296,16 @@ def cmd_audit(args: argparse.Namespace) -> int:
         print(f"{len(missing)} of {len(entries)} modules would run uninstrumented (bincfi store put <file>)")
     from bincfi import store
 
-    engines = store.read_jit(root, args.program)
+    engines = store.read_jit(root, program)  # the record is keyed by the program's real path
     if engines:
         print(f"JIT engines enabled: {', '.join(engines)} (bincfi jit status {args.program})")
-    for note in deploy.jit_notes([args.program], root):
+    for note in deploy.jit_notes(runs or [program], root):
         print(note)
     return 1 if missing or not loader_ok else 0
 
 
 def cmd_prewarm(args: argparse.Namespace) -> int:
-    from bincfi import deploy
+    from bincfi import deploy, discover
 
     root = _store_root(args)
     try:
@@ -297,34 +313,59 @@ def cmd_prewarm(args: argparse.Namespace) -> int:
     except (OSError, ValueError) as exc:
         print(f"bincfi: {exc}", file=sys.stderr)
         return 2
+    programs = [_program(p) for p in args.programs]
+    extra: list[tuple[Path, str]] = []
+    if args.trace:  # PROGRAMS is one command line: run it, prewarm what its processes loaded
+        programs = [_program(args.programs[0])]
+        try:
+            rc, seen = discover.trace(list(args.programs))
+        except (OSError, RuntimeError) as exc:
+            print(f"bincfi: --trace: {exc}", file=sys.stderr)
+            return 2
+        print(f"  traced      {' '.join(args.programs)}: exit status {rc}, {len(seen)} programs and libraries", flush=True)
+        extra = [(p, f"traced: {args.programs[0]}") for p in seen]
 
     def show(e) -> None:
         if args.quiet and e.ok:
             return
         where = e.path or e.name
-        detail = f"  ({e.seconds:.1f} s)" if e.status == "rewritten" else (f"  {e.error}" if e.error else "")
-        print(f"  {e.status:<11s} {where}{detail}", flush=True)
+        detail = f"  ({e.seconds:.1f} s)" if e.status == "rewritten" else (f"  {e.error}" if e.error and not e.found else "")
+        why = f"  [{e.found}]" if e.found else ""
+        print(f"  {e.status:<11s} {where}{detail}{why}", flush=True)
 
+    for prog in programs:
+        if runs := deploy.script_programs(prog):
+            print(f"  script      {prog}: run by {' and '.join(map(str, runs))}")
     entries = deploy.prewarm(
-        args.programs,
+        programs,
         root,
         manifest=manifest,
         jobs=args.jobs,
         force=args.force,
         progress=show,
+        discover=not args.no_discover,
+        extra=extra,
+        skip=args.exclude or (),
+        dry_run=args.dry_run,
         loader=args.loader,
     )
-    counts = {s: sum(1 for e in entries if e.status == s) for s in ("rewritten", "cached", "failed", "no build-id", "not found")}
+    statuses = ("to rewrite", "rewritten", "cached", "failed", "no build-id", "not found")
+    counts = {s: sum(1 for e in entries if e.status == s) for s in statuses}
+    found = [e for e in entries if e.found]
     print(
         f"{len(entries)} modules: "
         + ", ".join(f"{n} {s}" for s, n in counts.items() if n)
+        + (f" ({len(found)} found by discovery)" if found else "")
         + f"; store {root}"
     )
+    if bad := [e for e in found if not e.ok]:
+        print(f"note: {len(bad)} modules discovery found could not be rewritten (listed above): the programs"
+              " fail only if they load them")
     if not deploy.LOADER.exists():
         print(f"note: the binCFI loader {deploy.LOADER} is not installed (sudo bincfi install-loader)")
-    for note in deploy.jit_notes(args.programs, root):
+    for note in deploy.jit_notes([r for p in programs for r in deploy.script_programs(p) or [p]], root):
         print(note)
-    return 0 if all(e.ok for e in entries) else 1
+    return 0 if all(e.ok or e.found for e in entries) else 1
 
 
 def _program(text: str) -> Path:
@@ -416,6 +457,13 @@ def _add_manifest_options(p: argparse.ArgumentParser) -> None:
         help="leave out what glibc loads with dlopen (NSS modules from /etc/nsswitch.conf, libgcc_s)",
     )
     p.add_argument("-j", "--jobs", type=int, help="rewrites at once (default: by cores and memory, at most 8)")
+    p.add_argument(
+        "--no-discover",
+        action="store_true",
+        help="take only the programs, their dependencies and the manifests: not what discovery finds they may"
+        " load or start (library names, name patterns, paths and plugin directories in their strings, private"
+        " library directories, built-in manifests of the software they load)",
+    )
 
 
 def _hex(text: str) -> int:
@@ -509,15 +557,26 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_install_loader)
 
     p = sub.add_parser("audit", help="list a program's modules and whether the store has them")
-    p.add_argument("program", type=Path)
+    p.add_argument("program", help="a program (path, or name in PATH) or #! script")
     p.add_argument("--store", type=Path, help="store directory (default: $BINCFI_STORE or ~/.cache/bincfi/store)")
     p.set_defaults(func=cmd_audit)
 
     p = sub.add_parser(
-        "prewarm", help="rewrite into the store everything the programs load: dependencies and known dlopen modules"
+        "prewarm", help="rewrite into the store everything the programs load or start: dependencies, manifests and"
+        " what discovery predicts"
     )
-    p.add_argument("programs", nargs="+", type=Path)
+    p.add_argument(
+        "programs", nargs="+", metavar="PROGRAM", help="programs (paths, or names in PATH) or #! scripts (with --trace: one command line)"
+    )
     _add_manifest_options(p)
+    p.add_argument(
+        "--trace",
+        action="store_true",
+        help="run PROGRAM... as one command line, unprotected, and prewarm every program and library its processes"
+        " load (an LD_AUDIT library; put -- before the command if it has options)",
+    )
+    p.add_argument("-n", "--dry-run", action="store_true", help="list what would be rewritten, and why; rewrite nothing")
+    p.add_argument("--exclude", action="append", metavar="GLOB", help="leave out modules whose path or name matches; repeatable")
     p.add_argument("--force", action="store_true", help="rewrite modules the store already has")
     p.add_argument("--loader", type=Path, default=LOADER, help=f"interpreter for copies of executables (default {LOADER})")
     p.add_argument("--store", type=Path, help="store directory (default: $BINCFI_STORE or ~/.cache/bincfi/store)")

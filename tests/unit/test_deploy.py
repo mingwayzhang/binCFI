@@ -359,6 +359,10 @@ def test_read_manifest(tmp_path):
         deploy.read_manifest(m)
     assert set(deploy.builtin_manifests()) >= {"perl", "python3", "binutils", "gconv"}
     assert all(p.suffix == ".so" for p in deploy.read_manifest("gconv"))
+    # DEP-6: every plugin BFD would load from its directories, LLVMgold included
+    binutils = set(deploy.read_manifest("binutils"))
+    for d in ("/usr/lib/bfd-plugins", "/usr/lib64/bfd-plugins", "/usr/lib/x86_64-linux-gnu/bfd-plugins"):
+        assert {p for p in Path(d).glob("*.so") if p.is_file()} <= binutils, d
     with pytest.raises(ValueError, match="built-in manifest"):
         deploy.read_manifest("no-such-manifest")
 
@@ -395,6 +399,46 @@ def test_prewarm_modules_needed_by_soname_of_a_sibling(tmp_path):
     assert ("_sib.so", None) in deploy.prewarm_modules([], [plug])
 
 
+def test_rewrite_memory():
+    """The estimate stays above what rewrites were measured to use (deploy.REWRITE_BASE)."""
+    from bincfi import deploy
+
+    libc = deploy.rewrite_memory(system_lib("libc.so.6"))
+    assert 0.48e9 < libc < 1.2e9, libc
+    assert deploy.rewrite_memory(Path("/nonexistent")) == deploy.REWRITE_MEMORY
+
+
+def test_put_parallel_memory_budget(monkeypatch, tmp_path):
+    """Rewrites run in processes of their own, as many at once as fit the memory budget: one
+    too large for it runs alone; a process that dies (the OOM killer) fails only its module."""
+    from bincfi import deploy
+
+    sizes = {"big": 100, "s1": 40, "s2": 40, "s3": 40, "dies": 10}
+
+    def fake_put(root, path, options):
+        if path.name == "dies":
+            os.kill(os.getpid(), 9)
+        t0 = time.monotonic()
+        time.sleep(0.4)
+        return path, 0.0, f"{t0} {time.monotonic()} {Path('/proc/self/oom_score_adj').read_text().strip()}"
+
+    monkeypatch.setattr(deploy, "rewrite_memory", lambda p: sizes[p.name])
+    monkeypatch.setattr(deploy, "_put", fake_put)
+    work = [[deploy.PrewarmEntry(n, tmp_path / n, "rewritten")] for n in sizes]
+    done = {}
+    deploy._put_parallel(tmp_path, work, {}, 4, lambda g, r: done.setdefault(g[0].name, r), budget=100)
+    assert done["dies"][0] is None and done["dies"][2] == "killed by signal 9 (out of memory?)", done
+    spans = {n: tuple(map(float, r[2].split()[:2])) for n, r in done.items() if n != "dies"}
+    assert {r[2].split()[2] for n, r in done.items() if n != "dies"} == {"1000"}
+
+    def overlap(a, b):
+        return spans[a][0] < spans[b][1] and spans[b][0] < spans[a][1]
+
+    assert not any(overlap("big", n) for n in ("s1", "s2", "s3")), spans
+    smalls = [("s1", "s2"), ("s1", "s3"), ("s2", "s3")]
+    assert any(overlap(a, b) for a, b in smalls) and not all(overlap(a, b) for a, b in smalls), spans
+
+
 def test_prewarm(prog_with_lib, cfi_runtime, tmp_path):
     from bincfi import deploy
 
@@ -420,15 +464,41 @@ def test_prewarm(prog_with_lib, cfi_runtime, tmp_path):
 def test_prewarm_command(prog_with_lib, cfi_runtime, tmp_path, capsys):
     root = tmp_path / "store"
     shutil.copytree(cfi_runtime.store, root)  # libc
-    argv = ["prewarm", str(prog_with_lib["uses_lib"]), "--store", str(root), "--no-default-manifest", "-j", "1"]
+    argv = ["prewarm", str(prog_with_lib["uses_lib"]), "--store", str(root), "--no-default-manifest", "--no-discover", "-j", "1"]
     assert main(argv) == 0
     out = capsys.readouterr().out
     assert "rewritten" in out and "3 modules: 2 rewritten, 1 cached" in out
     assert main(argv + ["-q"]) == 0
     assert capsys.readouterr().out.startswith("3 modules: 3 cached")
-    assert main(["prewarm", str(prog_with_lib["uses_gone"]), "--store", str(root), "--no-default-manifest"]) == 1
+    assert main(["prewarm", str(prog_with_lib["uses_gone"]), "--store", str(root), "--no-default-manifest", "--no-discover"]) == 1
     assert "not found   libgone.so" in capsys.readouterr().out
     assert main(["prewarm", str(prog_with_lib["uses_lib"]), "--store", str(root), "--manifest", "nope"]) == 2
+
+
+def test_program_names_from_path(prog_with_lib, cfi_runtime, tmp_path, monkeypatch, capsys):
+    """`prewarm` and `audit` take a program's name, as `run` does: looked up in PATH."""
+    root = tmp_path / "store"
+    shutil.copytree(cfi_runtime.store, root)  # libc
+    bindir = tmp_path / "path-dir"
+    bindir.mkdir()
+    (bindir / "uses-lib").symlink_to(prog_with_lib["uses_lib"])
+    monkeypatch.setenv("PATH", str(bindir))
+    monkeypatch.chdir(tmp_path)
+    argv = ["--store", str(root), "--no-default-manifest", "--no-discover", "-j", "1"]
+    assert main(["prewarm", "uses-lib", *argv, "-n"]) == 0
+    out = capsys.readouterr().out
+    assert f"to rewrite  {bindir}/uses-lib" in out and "to rewrite  " + str(prog_with_lib["lib"]) in out, out
+    assert main(["audit", "uses-lib", "--store", str(root)]) in (0, 1)  # 1: the loader is not installed
+    out = capsys.readouterr().out
+    assert out.startswith("uses-lib ") and "lib.so " in out, out
+    # The JIT opt-in record is keyed by the program's real path: a name finds it too.
+    from bincfi import store
+
+    store.write_jit(root, bindir / "uses-lib", ["pcre2"])
+    assert main(["audit", "uses-lib", "--store", str(root)]) in (0, 1)
+    assert "JIT engines enabled: pcre2 (bincfi jit status uses-lib)" in capsys.readouterr().out
+    assert main(["audit", "no-such-program", "--store", str(root)]) == 2
+    assert "no-such-program: no such file, nor a program in PATH" in capsys.readouterr().err
 
 
 def test_rewrite_with_prewarm(prog_with_lib, cfi_runtime, tmp_path, capsys):
@@ -441,7 +511,7 @@ def test_rewrite_with_prewarm(prog_with_lib, cfi_runtime, tmp_path, capsys):
     assert main(argv) == 0
     err = capsys.readouterr().err
     assert ": lib.so; the copy runs only among rewritten modules (rewrite with --prewarm" in err, err
-    assert main([*argv, "--prewarm", "--no-default-manifest", "-j", "1"]) == 0
+    assert main([*argv, "--prewarm", "--no-default-manifest", "--no-discover", "-j", "1"]) == 0
     assert store.lookup(root, prog_with_lib["lib"]) is not None
     assert store.lookup(root, prog) is None
     capsys.readouterr()

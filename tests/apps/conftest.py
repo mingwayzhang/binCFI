@@ -59,6 +59,14 @@ NM_PLUGIN = next(
     "/usr/lib/x86_64-linux-gnu/bfd-plugins/libdep.so",
 )
 
+# The BFD plugins the binutils scenarios need: libdep and gcc's LTO plugin, not the whole
+# `binutils` manifest, which takes every plugin, LLVMgold too on a system with LLVM (GitHub's
+# runners): libLLVM's rewrite takes about 14 GB (docs/cases.md DEP-6). nm runs with --plugin.
+BFD_PLUGINS = ("/usr/lib/x86_64-linux-gnu/bfd-plugins/libdep.so", "/usr/lib64/bfd-plugins/libdep.so",
+               "/usr/lib/bfd-plugins/liblto_plugin.so", "/usr/lib64/bfd-plugins/liblto_plugin.so",
+               "/usr/lib/gcc/x86_64-linux-gnu/*/liblto_plugin.so", "/usr/libexec/gcc/x86_64-*-linux/*/liblto_plugin.so",
+               "/usr/lib64/gcc/x86_64-suse-linux/*/liblto_plugin.so")
+
 # Per scenario: the programs it runs protected (the ones not installed are skipped,
 # tests/apps/README.md) and the modules they load with dlopen: a built-in manifest name
 # (src/bincfi/manifests) or a glob. The first program is the one the scenario runs
@@ -82,11 +90,11 @@ SCENARIOS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "ssh-keygen": ((installed("ssh-keygen"),), ()),
     "pdftotext": ((installed("pdftotext"),), ()),
     "pdfinfo": ((installed("pdfinfo"),), ()),
-    "objdump": ((installed("objdump"),), ("binutils",)),
-    "readelf": ((installed("readelf"),), ("binutils",)),
-    "nm": ((installed("nm"),), ("binutils",)),
-    "as": ((installed("x86_64-linux-gnu-as", "as"),), ("binutils",)),
-    "ld": ((installed("x86_64-linux-gnu-ld.bfd", "ld.bfd"),), ("binutils",)),
+    "objdump": ((installed("objdump"),), BFD_PLUGINS),
+    "readelf": ((installed("readelf"),), BFD_PLUGINS),
+    "nm": ((installed("nm"),), BFD_PLUGINS),
+    "as": ((installed("x86_64-linux-gnu-as", "as"),), BFD_PLUGINS),
+    "ld": ((installed("x86_64-linux-gnu-ld.bfd", "ld.bfd"),), BFD_PLUGINS),
     # C++ programs (libstdc++ under real workloads: STL, exceptions, iostreams, locales)
     # gconv: iconv; libdebuginfod: elfutils 0.178's libdw loads it with dlopen (Fedora 30);
     # lib-dynload: the embedded Python's extension modules, where Fedora keeps _heapq & co.
@@ -181,7 +189,9 @@ class AppRuntime:
 
     def env(self, base: dict[str, str]) -> dict[str, str]:
         env = {k: v for k, v in base.items() if not k.startswith("BINCFI_")}
-        env.update(BINCFI_STORE=str(self.store), BINCFI_UNINSTRUMENTED="deny")
+        # Every message on stderr, where the scenarios compare output (by default a warning
+        # goes there only on a terminal: docs/cases.md LDR-29).
+        env.update(BINCFI_STORE=str(self.store), BINCFI_UNINSTRUMENTED="deny", BINCFI_LOG="stderr")
         return env
 
     def through_loader(self, program: str, args: list[str]) -> tuple[list[str], None]:

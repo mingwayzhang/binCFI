@@ -147,15 +147,61 @@ bincfi run head -1 /etc/hostname
 
 `rewrite --prewarm` stores the libraries but not the program itself, because its copy is the file you named with `-o`. `bincfi run sort` therefore needs `bincfi prewarm /usr/bin/sort` as well.
 
-**Libraries loaded with `dlopen`** don't appear in a program's dependency list, so `prewarm` also follows manifests:
-
-- By default it includes what glibc loads itself: the NSS modules named in `/etc/nsswitch.conf`, and libgcc_s.
-- Built-in manifests cover more: `--manifest perl`, `python3`, `binutils` and `gconv`.
-- You can pass your own file with `--manifest FILE`, one path or glob per line.
+`bincfi run` starts a program the way a shell does (`execvp`): a name is looked up in `PATH`, and the program sees `argv[0]` as you typed it. `prewarm` and `audit` look a name up in `PATH` too (`bincfi prewarm curl`), unless a file of that name is in the current directory. **Scripts** work too: a `#!` script runs its interpreter protected, with the arguments the kernel would give it (the interpreter, its one optional argument, the script, your arguments), even when the interpreter is itself a script; a file that is neither a program nor a `#!` script runs under `/bin/sh`. `prewarm` and `audit` take a script for the programs it runs: its interpreter, and for `#!/usr/bin/env NAME` also `NAME` from `PATH`:
 
 ```bash
-bincfi prewarm /usr/bin/perl --manifest perl
+bincfi prewarm ./deploy.sh          # prewarms /bin/sh (dash) and what it loads
+bincfi run ./deploy.sh --dry-run
 ```
+
+### What prewarm finds
+
+A program's dependency list doesn't name the **libraries it loads with `dlopen`** or the **programs it starts**. `prewarm` predicts them and rewrites everything it predicts. A wrong guess costs only rewrite time and store space. A miss means a module the store lacks: `deny` stops the program there, and `warn` runs it unprotected. For each module it takes (the programs, their libraries, and each module found this way, in turn), `prewarm` looks at:
+
+- **Names in the module's read-only data:**
+  - a library name (`libthread_db.so.1`), looked up in the module's RUNPATH, its own directory and the system library path;
+  - a name pattern (`libnss_%s.so.2`, `lib%s-plugin.so`), with each `%` conversion as a wildcard, when the name is specific enough (`lib%s.so` alone is not);
+  - an absolute path to a library, a program or a `#!` script;
+  - a directory of plugins (`/usr/lib/x86_64-linux-gnu/sasl2`, PAM's `security`, Wireshark's `extcap`): every library and program in it;
+  - a path relative to the install prefix (`lib/gdb`).
+- **A program's private RUNPATH directories**, for the programs you name: every library in them. (A library's RUNPATH is only where the names it holds are looked up: libLLVM's is LLVM's whole library directory.)
+- **Programs next to a program you name**, when its data names them by a bare name: tshark starts `dumpcap`, git starts `less` and `gpg`. Only the programs on the command line get this, so it doesn't spread across `/usr/bin`.
+- **Manifests:**
+  - The default manifest: what glibc loads itself (the NSS modules named in `/etc/nsswitch.conf`, and libgcc_s).
+  - Each built-in manifest whose software is loaded: `perl` when libperl is, `python3` for python3 or libpython3, `binutils` for libbfd, `gconv` (glibc's character set converters) for libc.
+  - Your own files with `--manifest FILE`, one path or glob per line.
+
+It never takes a whole system directory, because every program would get all of it. Those are `/`, `/usr/bin`, `/usr/lib`, the library directories, `/etc`, `/opt`, `/tmp` and home directories. It skips directories under `/proc`, `/sys`, `/dev` or `/run`, and directories with more than 2000 entries.
+
+Each module found says why:
+
+```
+  rewritten   /usr/lib/x86_64-linux-gnu/sasl2/libplain.so.2  (0.3 s)  ["/usr/lib/x86_64-linux-gnu/sasl2" in libsasl2.so.2]
+```
+
+**Cost.** With an empty store, `bincfi prewarm /usr/bin/curl -j 8` rewrites 335 modules in 34 s, using about 1 GB of memory. 299 of them were found this way, most of them glibc's converters and NSS modules, which every program shares. Later programs rewrite only what is new. A module found this way that can't be rewritten (one without a build-id, say) is listed, but the command still succeeds.
+
+Rewrites run in parallel as memory allows. Each module's peak memory is estimated from its code size (about 300 bytes per byte of code), and a module that doesn't fit beside the others runs alone. Each rewrite runs in its own process, which the kernel kills first if memory runs out, so the failure is that module's alone. The largest module you're likely to meet is libLLVM: BFD loads it through LLVM's linker plugin when LLVM is installed. It takes 8 to 13 minutes and about 14 GB of memory. On a smaller machine, leave it out with `--exclude '*/libLLVM*'`. `nm` and `ar` then stop in `deny` mode if they load the plugin.
+
+**Options:**
+
+- `-n` (`--dry-run`) lists what would be rewritten and why, and rewrites nothing.
+- `--exclude GLOB` leaves out matching modules (by name or path), and what only they would bring in: `--exclude '*/libLLVM*'`. Repeat it for more.
+- `--no-discover` takes only the programs, their dependencies and the manifests.
+- `--trace` runs a command once and adds every program and library its processes load, children included:
+
+  ```bash
+  bincfi prewarm --trace -- git clone --depth 1 https://example.org/repo.git /tmp/repo
+  ```
+
+  It is the surest list. It catches what the strings don't show: a name computed at run time, or a command a shell script starts. The command runs for real, unprotected, under the system loader with an audit library (`LD_AUDIT`). Run something harmless.
+
+**What prewarm still misses:**
+
+- library names that come only from configuration files or the user (Python modules a script imports beyond the `python3` manifest, plugins listed in a configuration file outside the plugin directory);
+- programs a script or a user starts by name (a shell running commands: prewarm them, or use `--trace`).
+
+Such a program runs unprotected with a warning. Such a library stops the program in `deny` mode.
 
 ## 5. Make sure nothing runs unprotected
 
@@ -192,13 +238,21 @@ BINCFI_UNINSTRUMENTED=deny ./sort.cfi data.txt
 
 Use `deny`: it says which module is missing and stops cleanly. `warn` only names the module before the crash. (A rewritten module's original code isn't executable, so an original library can't call into it or return to it; see section 9.)
 
-Loader messages go to stderr. To send them to a file instead, set `BINCFI_LOG=/path/to/file`; each line is tagged with the process id.
+**Where messages go.** A program's stderr isn't always a terminal. It may be a pipe that another program reads as data: Wireshark's capture child reports to its parent through stderr, and a test suite compares a program's stderr with what it expects. A warning written there would change what the program does. So the loader writes a warning to stderr only when stderr is a terminal. Otherwise it sends the warning to the system log (`journalctl -t binCFI`, or `/var/log/syslog`). A message that stops the program (`denied: ...`) goes to stderr as well, so that whoever started it can see why. A CFI violation is reported on stderr only.
+
+`BINCFI_LOG` sends every message to one place:
+
+- `BINCFI_LOG=stderr`: stderr, terminal or not.
+- `BINCFI_LOG=syslog`: the system log.
+- `BINCFI_LOG=/path/to/file`: a file, each line tagged with the process id.
+
+Without a system log (a minimal container), warnings on a non-terminal are dropped, as they are when the system log isn't keeping up: the loader never waits for it. Set `BINCFI_LOG` there.
 
 ### Programs it starts, and code it generates
 
 **Child programs run protected too, when the store has them.** When a protected program starts another one (`system`, `popen`, `posix_spawn`, a shell running commands, a `#!` script) whose copy is in the store, the loader runs the child through itself, just as `bincfi run` would. So the child's own store copy and libraries are used. The child sees its normal `argv[0]`, and `/proc/self/exe` names the child program. The environment, including the `BINCFI_*` settings, is passed on.
 
-This means the store must also hold the programs your program runs. A shell script needs its commands there; prewarm them with the script's interpreter:
+This means the store must also hold the programs your program runs. `prewarm` finds the ones a program names by path, in a directory it names, or next to it (section 4, "What prewarm finds"). It can't find the commands a shell script runs. Prewarm them with the script's interpreter, or use `prewarm --trace`:
 
 ```bash
 bincfi prewarm /usr/bin/bash /usr/bin/sort /usr/bin/grep /usr/bin/sed
@@ -339,7 +393,7 @@ The system calls binCFI intercepts, and those it leaves alone, are listed in [sy
 - **Static programs** have no loader: their copy carries binCFI's runtime and runs on its own, whether started by `bincfi run`, by a protected parent or as a `rewrite -o` copy. A static program's dynamically linked children aren't followed (they run as originals).
 - **Under `bincfi run`,** the auxiliary-vector entry `AT_EXECFN` names the loader. `/proc/self/exe` names the program.
 - **setuid/setgid programs:** `rewrite` never copies the set-id bits; an administrator grants them if wanted. A set-id copy runs with the loader ignoring your environment and store, so its libraries load unprotected, and it crashes at the first transfer into one of them.
-- **Very large libraries** such as libLLVM are currently too slow and memory-hungry to rewrite.
+- **Very large libraries are slow to rewrite.** libLLVM (115 MB of code) takes 8 to 13 minutes and about 14 GB of memory; `prewarm` rewrites such a module alone (section 4).
 - **The shadow stack** works like Intel CET's: every return must go back where its call came from, with no fallback. It follows `setjmp`/`longjmp`, `getcontext`/`setcontext`/`swapcontext`/`makecontext` (coroutines, also resumed on another thread), `vfork`, signals and C++ exceptions and thread cancellation, as glibc and libgcc do under CET. What it cannot follow is admitted and stops at a violation if it runs, as under CET:
   - **stack switches outside glibc and libgcc** (a coroutine library with its own switch, nongnu libunwind's `unw_resume`, Go's runtime): `bincfi rewrite` warns, "N stack switches binCFI does not follow";
   - **a signal handler that changes the interrupted address into another address in binCFI's code**, for example one that skips a faulting instruction (`RIP += 2`): refused, so that a forged signal frame cannot enter binCFI's code anywhere (SROP). A handler may resume at a function or a label of the program; any other address it sets is refused the same way;
@@ -375,9 +429,10 @@ rm -rf ~/.cache/bincfi                           # your store (and the test cach
 |---|---|
 | `sudo bincfi install-loader [--if-stale] [--apt-hook]` | Install or refresh `/lib64/ld-bincfi64.so.2`; optionally the apt hook. |
 | `bincfi rewrite PROG -o OUT [--prewarm]` | Write a protected copy of a program, which runs as `./OUT`. |
-| `bincfi prewarm PROG... [--manifest NAME\|FILE]` | Rewrite programs and everything they load into the store. |
-| `bincfi run PROG [ARGS]` | Run an installed program with store copies. |
-| `bincfi audit PROG` | Show which of a program's modules the store has. |
+| `bincfi prewarm PROG... [--manifest NAME\|FILE] [-n] [--exclude GLOB] [--no-discover]` | Rewrite programs and everything they load or start into the store, predicted from their strings, directories and manifests. |
+| `bincfi prewarm --trace -- CMD [ARGS]` | Run a command once, unprotected, and rewrite everything its processes loaded. |
+| `bincfi run PROG [ARGS]` | Run an installed program or a `#!` script with store copies. |
+| `bincfi audit PROG` | Show which of a program's modules the store has (PROG: a path, or a name in `PATH`). |
 | `bincfi store put\|path FILE...` | Add one module to the store, or show where its copy is. |
 | `bincfi sites FILE` | List a rewritten file's indirect-branch sites and their checks. |
 | `bincfi override add\|remove\|list ORIGINAL [SITE...]` | Relax mislabelled jumps in a store copy. |
@@ -388,5 +443,6 @@ rm -rf ~/.cache/bincfi                           # your store (and the test cach
 |---|---|
 | `BINCFI_UNINSTRUMENTED=warn\|quiet\|deny\|wait` | What the loader does with an unprotected module, generated code, or a stale loader; `quiet` also silences the warning for a child that runs unprotected. |
 | `BINCFI_FOLLOW_EXEC=follow\|warn\|off` | Whether children of a protected program run protected (default `follow`). |
-| `BINCFI_LOG=FILE` | Write the loader's messages to a file instead of stderr. |
+| `BINCFI_LOG=stderr\|syslog\|FILE` | Where the loader's messages go. By default a warning goes to stderr on a terminal, else to the system log; a message that stops the program goes to stderr in any case. |
+| `BINCFI_SYSLOG=SOCKET` | The system log's socket (default `/dev/log`). |
 | `BINCFI_STORE=DIR` | Use another store. |

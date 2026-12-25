@@ -162,7 +162,7 @@ struct state {
     struct fdent fds[MAXFDS];
     u32 warned[256]; /* hashes of the paths already warned about */
     char store[512]; /* store root, empty if none */
-    char log[512];   /* BINCFI_LOG, absolute; empty for stderr */
+    char log[512];   /* BINCFI_LOG=FILE, absolute (logto LOG_FILE) */
     char loader[256]; /* this loader's path, for exec following; empty: not followed */
     char main[256];   /* the program's path when ld.so was run as the program (/proc/self/exe) */
     i32 follow, main_pending, anon_warned, nanon;
@@ -180,6 +180,8 @@ struct state {
     char **envp;             /* and later run one (rt_openat, static_main; LDR-15) */
     u32 jit_engines;         /* the main program's opt-in (its header's jit_engines): engines */
     u32 pad2;                /* whose modules may make and use JIT code in this process */
+    i32 logto, pad3;         /* where messages go: LOG_AUTO, LOG_STDERR, LOG_SYSLOG, LOG_FILE (log) */
+    char syslog[108];        /* BINCFI_SYSLOG: the syslog socket; empty for /dev/log */
 };
 /* struct state is read-only except during an update; the last page of the area stays
    writable and holds the lock that serialises updates (ld.so's own hooks run under its load
@@ -253,31 +255,121 @@ static u32 hash(const char *s) {
 
 /* -- messages ---------------------------------------------------------------------------- */
 
-static void say(const char *a, const char *b, const char *c) {
-    char buf[600];
-    u64 n = cat(buf, 0, sizeof buf, "binCFI: ");
-    n = cat(buf, n, sizeof buf, a);
-    n = cat(buf, n, sizeof buf, b);
-    n = cat(buf, n, sizeof buf, c);
-    struct state *s = ST();
-    if (!s->log[0]) {
-        n = cat(buf, n, sizeof buf, "\n");
-        sc3(SYS_write, 2, buf, n);
-        return;
-    }
-    /* Opened for each message: a descriptor kept open could be closed or reused by the
-       program. The pid tells processes apart in a shared log. */
-    char num[24];
-    i32 k = sizeof num;
-    num[--k] = 0;
-    for (u64 pid = (u64)sc0(SYS_getpid); pid || k == sizeof num - 1; pid /= 10) num[--k] = (char)('0' + pid % 10);
-    n = cat(buf, n, sizeof buf, " (pid ");
-    n = cat(buf, n, sizeof buf, num + k);
-    n = cat(buf, n, sizeof buf, ")\n");
+/* Where messages go (docs/usage.md section 5; docs/cases.md LDR-29). A message must never
+   change what a program does, and fd 2 is not always a terminal: a program may have put a pipe
+   there that its parent reads as a protocol (Wireshark's dumpcap child writes its sync pipe to
+   fd 2), or a test may compare its stderr. So by default (LOG_AUTO) a note goes to fd 2 only
+   when fd 2 is a terminal, else to syslog (dropped if there is none: no file of the program's
+   is ever written). A message that ends the process also goes to fd 2, so that whoever started
+   it can see why it stopped. BINCFI_LOG=stderr, syslog or a file chooses one channel for all. */
+enum { LOG_AUTO, LOG_STDERR, LOG_SYSLOG, LOG_FILE };
+enum { SYS_writev = 20, SYS_ioctl = 16, SYS_socket = 41, SYS_connect = 42, SYS_sendmsg = 46 };
+enum { TCGETS = 0x5401, AF_UNIX = 1, SOCK_STREAM = 1, SOCK_DGRAM = 2, SOCK_NONBLOCK = 0x800, SOCK_CLOEXEC = 0x80000 };
+enum { MSG_DONTWAIT = 0x40, MSG_NOSIGNAL = 0x4000 };
+enum { EPROTOTYPE = 91, SYSLOG_USER_ERR = 8 + 3, SYSLOG_USER_WARNING = 8 + 4 };
+
+/* Each message is one writev or one datagram from pieces in place: no copy of the text on a
+   stack that may be a posix_spawn child's or a small signal stack. */
+struct iov { const void *base; u64 len; };
+struct msghdr_ { void *name; u32 namelen, pad; struct iov *iov; u64 iovlen; void *control; u64 controllen; i32 flags, pad2; };
+
+static struct iov piece(const char *s) { return (struct iov){s, slen(s)}; }
+
+static u64 cat_dec(char *buf, u64 n, u64 cap, u64 v) {
+    char t[24];
+    i32 k = sizeof t;
+    t[--k] = 0;
+    do t[--k] = (char)('0' + v % 10); while (v /= 10);
+    return cat(buf, n, cap, t + k);
+}
+
+static void to_stderr(const char *text) {
+    struct iov v[3] = {piece("binCFI: "), piece(text), piece("\n")};
+    sc3(SYS_writev, 2, v, 3);
+}
+
+/* Opened for each message: a descriptor kept open could be closed or reused by the program.
+   The pid tells processes apart in a shared log. */
+static void to_file(const struct state *s, const char *text) {
+    char tail[40];
+    u64 n = cat(tail, 0, sizeof tail, " (pid ");
+    n = cat_dec(tail, n, sizeof tail, (u64)sc0(SYS_getpid));
+    cat(tail, n, sizeof tail, ")\n");
+    struct iov v[3] = {piece("binCFI: "), piece(text), piece(tail)};
     i64 fd = sc4(SYS_openat, AT_FDCWD, s->log, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
     if (fd < 0) fd = 2;
-    sc3(SYS_write, fd, buf, n);
+    sc3(SYS_writev, fd, v, 3);
     if (fd != 2) sc1(SYS_close, fd);
+}
+
+/* One datagram to the syslog socket, as syslog(3) sends it ("<pri>binCFI[pid]: text"; the
+   daemon adds the time), on a socket made for it and closed again; a stream socket (some
+   syslog daemons) gets the message NUL-terminated. Never waits: the runtime writes messages
+   in vfork children and under ld.so's load lock, so a syslog daemon that is not reading (a
+   full queue or listen backlog) costs the message, not a hang. Returns 0 if it was not sent. */
+static int to_syslog(const struct state *s, int pri, const char *text) {
+    char head[48];
+    u64 n = cat(head, 0, sizeof head, "<");
+    n = cat_dec(head, n, sizeof head, (u64)pri);
+    n = cat(head, n, sizeof head, ">binCFI[");
+    n = cat_dec(head, n, sizeof head, (u64)sc0(SYS_getpid));
+    cat(head, n, sizeof head, "]: ");
+    struct iov v[3] = {piece(head), piece(text), {"", 1}};
+    struct { u16 family; char path[108]; } addr;
+    addr.family = AF_UNIX;
+    cat(addr.path, 0, sizeof addr.path, s->syslog[0] ? s->syslog : "/dev/log");
+    struct msghdr_ m = {&addr, sizeof addr, 0, v, 2, 0, 0, 0, 0};
+    i64 fd = sc3(SYS_socket, AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return 0;
+    i64 r = sc3(SYS_sendmsg, fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT);
+    sc1(SYS_close, fd);
+    if (r == -EPROTOTYPE && (fd = sc3(SYS_socket, AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)) >= 0) {
+        r = sc3(SYS_connect, fd, &addr, sizeof addr);
+        m.name = 0;
+        m.namelen = 0;
+        m.iovlen = 3;
+        if (r == 0) r = sc3(SYS_sendmsg, fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT);
+        sc1(SYS_close, fd);
+    }
+    return r >= 0;
+}
+
+static int stderr_is_terminal(void) {
+    u8 termios[64];
+    return sc3(SYS_ioctl, 2, TCGETS, termios) == 0;
+}
+
+static void message(int fatal, const char *a, const char *b, const char *c) {
+    char text[600];
+    u64 n = cat(text, 0, sizeof text, a);
+    n = cat(text, n, sizeof text, b);
+    cat(text, n, sizeof text, c);
+    const struct state *s = ST();
+    if (s->logto == LOG_FILE) {
+        to_file(s, text);
+        return;
+    }
+    if (s->logto == LOG_STDERR || (s->logto == LOG_AUTO && stderr_is_terminal())) {
+        to_stderr(text);
+        return;
+    }
+    to_syslog(s, fatal ? SYSLOG_USER_ERR : SYSLOG_USER_WARNING, text);
+    if (fatal) to_stderr(text);
+}
+
+/* A message the process goes on after (a warning, a refusal), by the rules above. */
+static void say(const char *a, const char *b, const char *c) { message(0, a, b, c); }
+
+/* A message before the process exits: also on fd 2, unless BINCFI_LOG names a file. */
+static void say_fatal(const char *a, const char *b, const char *c) { message(1, a, b, c); }
+
+/* Debug loaders' reports (BINCFI_DEBUG_SS, tests only): always on fd 2. */
+static void say_debug(const char *a, const char *b, const char *c) {
+    char text[600];
+    u64 n = cat(text, 0, sizeof text, a);
+    n = cat(text, n, sizeof text, b);
+    cat(text, n, sizeof text, c);
+    to_stderr(text);
 }
 
 /* A CFI violation the runtime finds itself: reported like lookup.s's (on stderr,
@@ -754,7 +846,7 @@ static int static_main(struct state *s, const char *path, i64 fd, int cls, const
     if (at >= s->argc) return 0;
     if (cls == X_MISS) {
         if (s->mode == MODE_DENY) {
-            say("denied: not instrumented: ", path, "");
+            say_fatal("denied: not instrumented: ", path, "");
             sc1(SYS_exit_group, 127);
         }
         unprotected_child(s, path, " (static, not in the store)");
@@ -864,7 +956,7 @@ static void reserve_gaps(u64 *lo, u64 *hi, u32 n) {
 
 static void report_original(struct state *s, const struct fdent *e) {
     if (s->mode == MODE_DENY) {
-        say("denied: not instrumented: ", e->path, "");
+        say_fatal("denied: not instrumented: ", e->path, "");
         sc1(SYS_exit_group, 127);
     }
     if (s->mode == MODE_QUIET) return;
@@ -1079,6 +1171,12 @@ static void unprotected_child(const struct state *s, const char *path, const cha
     if (s->mode != MODE_QUIET) say("WARNING: exec not followed, CFI not enforced: ", path, why);
 }
 
+/* Whether this process may execute `path` (faccessat: the real ids, as access(2)). If it may
+   not, the exec fails (the kernel says why) and no child runs, protected or not: nothing to
+   warn about (dumpcap is mode 0750, group wireshark, on Ubuntu; docs/cases.md LDR-29). */
+enum { SYS_faccessat = 269, X_OK = 1 };
+static int may_execute(const char *path) { return sc3(SYS_faccessat, AT_FDCWD, path, X_OK) == 0; }
+
 /* execve(path, argv, envp), followed: a child that is ready for CFI (a store copy) runs
    protected (docs/design.md, M5); any other runs as it is. Runs in vfork and posix_spawn
    children, which share the parent's memory: no state is written, and the new argument
@@ -1124,15 +1222,18 @@ static i64 exec_follow(struct state *s, const char *path, char *const *argv, cha
     /* No loader path (a static program's runtime): dynamically linked children are not
        followed. */
     if (!s->loader[0] && (cls == X_LOADER || cls == X_NOCOPY || cls == X_LDSO)) return sc3(SYS_execve, path, argv, envp);
+    int runs = may_execute(path) && (!interp || may_execute(interp));
     if (cls == X_SETID || cls == X_MISS || cls == X_NOCOPY) {
-        unprotected_child(s, what,
-                          cls == X_SETID  ? " (set-id or capabilities)"
-                          : cls == X_MISS ? " (static, not in the store)"
-                                          : " (not in the store)");
+        if (runs)
+            unprotected_child(s, what,
+                              cls == X_SETID  ? " (set-id or capabilities)"
+                              : cls == X_MISS ? " (static, not in the store)"
+                                              : " (not in the store)");
         return sc3(SYS_execve, path, argv, envp);
     }
     if (s->follow == FOLLOW_WARN) {
-        if (s->mode != MODE_QUIET) say("WARNING: exec not followed (BINCFI_FOLLOW_EXEC=warn), CFI not enforced: ", what, "");
+        if (runs && s->mode != MODE_QUIET)
+            say("WARNING: exec not followed (BINCFI_FOLLOW_EXEC=warn), CFI not enforced: ", what, "");
         return sc3(SYS_execve, path, argv, envp);
     }
     i64 argc = 0;
@@ -1612,7 +1713,7 @@ static void ss_install(u64 bytes) {
     struct region r = {0}; /* GCC 8 and 9: maybe-uninitialized (docs/cases.md TC-7) */
     u64 tid = (u64)sc0(SYS_gettid);
     if (!region_new(ss_size(bytes), 1, &r)) {
-        say("cannot map a shadow stack for a thread", "", "");
+        say_fatal("cannot map a shadow stack for a thread", "", "");
         sc1(SYS_exit_group, 127);
     }
     u64 h = r.hi; /* the header, above the region */
@@ -1630,7 +1731,7 @@ static void ss_install(u64 bytes) {
     reg_insert(&r);
     reg_end(&u);
     if (sc2(SYS_arch_prctl, ARCH_SET_GS, h) != 0) {
-        say("cannot set %gs for a thread's shadow stack", "", "");
+        say_fatal("cannot set %gs for a thread's shadow stack", "", "");
         sc1(SYS_exit_group, 127);
     }
 }
@@ -1681,7 +1782,7 @@ static void ss_event(const char *what, u64 v) {
     if (!s->debug_ss) return;
     char buf[24];
     buf[cat_hex(buf, 0, sizeof buf, v)] = 0;
-    say("shadow stack: ", what, buf);
+    say_debug("shadow stack: ", what, buf);
 }
 
 /* A clone-family child (rt.s __bincfi_child_init), before it runs anything else. Its %gs
@@ -2352,7 +2453,7 @@ static void check_current(struct state *s, const struct hdr *h, const char *othe
     for (i32 i = 0; same && i < bidlen; i++) same = bid[i] == h->bid[i];
     if (same || s->mode == MODE_QUIET) return;
     if (s->mode == MODE_DENY) {
-        say("denied: the binCFI loader is stale (made from another build than ", sys, "): run `sudo bincfi install-loader`");
+        say_fatal("denied: the binCFI loader is stale (made from another build than ", sys, "): run `sudo bincfi install-loader`");
         sc1(SYS_exit_group, 127);
     }
     say("WARNING: the binCFI loader is stale (made from another build than ", sys, "): run `sudo bincfi install-loader`");
@@ -2382,6 +2483,8 @@ HID u64 *rt_init(u64 *sp) {
     s->secure = (i32)secure;
     s->mode = MODE_WARN;
     s->log[0] = 0;
+    s->logto = LOG_AUTO;
+    s->syslog[0] = 0;
     s->store[0] = 0;
     s->loader[0] = 0;
     s->main[0] = 0;
@@ -2406,7 +2509,10 @@ HID u64 *rt_init(u64 *sp) {
         if (v && prefix(v, "quiet")) s->mode = MODE_QUIET;
         else if (v && prefix(v, "deny")) s->mode = MODE_DENY;
         const char *log = getenv_(envp, "BINCFI_LOG");
-        if (log && *log) {
+        if (log && prefix(log, "stderr") && !log[6]) s->logto = LOG_STDERR;
+        else if (log && prefix(log, "syslog") && !log[6]) s->logto = LOG_SYSLOG;
+        else if (log && *log) {
+            s->logto = LOG_FILE;
             u64 n = 0;
             if (*log != '/' && sc2(SYS_getcwd, s->log, sizeof s->log - 1) > 0) {
                 n = slen(s->log);
@@ -2414,6 +2520,8 @@ HID u64 *rt_init(u64 *sp) {
             }
             cat(s->log, n, sizeof s->log, log);
         }
+        const char *sock = getenv_(envp, "BINCFI_SYSLOG");
+        if (sock && *sock == '/') cat(s->syslog, 0, sizeof s->syslog, sock);
         const char *store = getenv_(envp, "BINCFI_STORE");
         if (store && *store) {
             cat(s->store, 0, sizeof s->store, store);
@@ -2435,13 +2543,13 @@ HID u64 *rt_init(u64 *sp) {
        shadow stack (at most 2 GiB: ss_size). A loader rewritten with --debug-options reports shadow stack events
        under BINCFI_DEBUG_SS (tests; ignored under AT_SECURE). */
     s->debug_ss = (h->flags & FLAG_DEBUG) && !secure && getenv_(envp, "BINCFI_DEBUG_SS");
-    if (s->debug_ss) say("debug options: shadow stack events reported", "", "");
+    if (s->debug_ss) say_debug("debug options: shadow stack events reported", "", "");
     u64 lim[2] = {8UL << 20, 8UL << 20};
     sc4(SYS_prlimit64, 0, 3 /* RLIMIT_STACK */, 0, lim);
     s->ss_bytes = lim[0];
     i64 reg = sc6(SYS_mmap, 0, REGISTRY_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if ((u64)reg > (u64)-4096) {
-        say("cannot map the shadow stack registry", "", "");
+        say_fatal("cannot map the shadow stack registry", "", "");
         sc1(SYS_exit_group, 127);
     }
     s->registry = (u64)reg;

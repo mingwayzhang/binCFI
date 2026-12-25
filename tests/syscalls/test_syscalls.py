@@ -278,6 +278,32 @@ def test_children_without_a_store_copy_run_as_they_are(progs, cfi_runtime):
     assert f"child unprotected: {progs.stranger} y\n" in out and f"child protected: {progs.child} z\n" in out, r
 
 
+def test_unprotected_child_warning_stays_off_its_pipe(progs, cfi_runtime, fake_syslog):
+    """Wireshark's shape (docs/cases.md LDR-29): a child puts a pipe its parent reads as a
+    protocol on fd 2 (dumpcap's sync pipe) and execs a program binCFI cannot follow. The
+    warning, written at that exec, used to land in the pipe. By default it goes to syslog,
+    since fd 2 is not a terminal; with BINCFI_LOG=stderr it is where it was."""
+    cmd = f"{progs.stranger} x 2>&1 | while IFS= read -r l; do echo \"got: $l\"; done"
+    clean = f"got: child unprotected: {progs.stranger} x\n"
+    r = run(cfi_runtime, progs.parent, "system", cmd, BINCFI_LOG="", BINCFI_SYSLOG=str(fake_syslog.path))
+    assert (r.returncode, r.stdout.decode().splitlines(True)[0], r.stderr) == (0, clean, b""), r
+    warning = f"WARNING: exec not followed, CFI not enforced: {progs.stranger} (not in the store)"
+    assert [m.split(b": ", 1)[1] for m in fake_syslog.messages()] == [warning.encode()]
+    r = run(cfi_runtime, progs.parent, "system", cmd, BINCFI_LOG="stderr")
+    assert r.stdout.decode().startswith(f"got: binCFI: {warning}\n{clean}"), r
+
+
+
+def test_no_warning_for_an_exec_that_fails(progs, cfi_runtime, tmp_path):
+    """A child the process may not execute never runs, so nothing runs unprotected: no
+    warning (dumpcap, mode 0750 group wireshark, for a user outside the group; LDR-29)."""
+    noexec = tmp_path / "noexec"
+    shutil.copy(progs.stranger, noexec)
+    noexec.chmod(0o644)
+    r = run(cfi_runtime, progs.parent, "system", f"{noexec} x; echo status $?")
+    assert "status 126" in r.stdout.decode() and b"binCFI" not in r.stderr, r
+
+
 def test_static_children(progs, cfi_runtime):
     """A static child runs as its store copy; without one, as it is, in every mode."""
     r = run(cfi_runtime, progs.parent, "spawn", str(progs.static_cached))

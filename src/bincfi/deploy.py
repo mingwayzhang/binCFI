@@ -32,12 +32,163 @@ def interpreter_for(image: ElfImage, loader: str | os.PathLike = LOADER) -> str 
     return None
 
 
-def launch(program: Path, args: list[str], loader: Path, root: Path) -> tuple[Path, list[str]]:
+def launch(
+    program: str | os.PathLike, args: list[str], loader: Path, root: Path, argv0: str | None = None
+) -> tuple[Path, list[str]]:
     """How `bincfi run` starts `program`: (file to execute, argv): the binCFI loader, which
-    swaps in store copies as it opens the program and its libraries. A static program is
-    re-executed by glibc's loader by its path; the binCFI loader's execve runs its store copy
-    instead, or applies the mode (docs/cases.md LDR-4). `root` is kept for callers."""
-    return loader, [str(loader), str(program), *args]
+    swaps in store copies as it opens the program and its libraries. `program` is started as
+    execvp would start it (`exec_plan`): a `#!` script through its interpreter, a file that is
+    neither ELF nor a script through /bin/sh (docs/cases.md DEP-5). The ELF program gets
+    `argv0` (default: `program`) as its argv[0], through the loader's `--argv0` when it is not
+    the path the loader opens. A static program is re-executed by glibc's loader by its path;
+    the binCFI loader's execve runs its store copy instead, or applies the mode (docs/cases.md
+    LDR-4). `root` is kept for callers."""
+    file, argv = exec_plan(os.fspath(program), args, argv0)
+    head = [str(loader)] if argv[0] == file else [str(loader), "--argv0", argv[0]]
+    return loader, [*head, file, *argv[1:]]
+
+
+# -- starting a program as execve and execvp would (docs/cases.md DEP-5) -------------------
+
+SCRIPT_HEAD = 256  # BINPRM_BUF_SIZE: the bytes the kernel reads of a file to find `#!`
+SCRIPT_DEPTH = 4  # interpreters that are scripts themselves, before the kernel's ELOOP
+SHELL = "/bin/sh"  # what execvp runs a file with that is neither ELF nor `#!` (_PATH_BSHELL)
+ELF_MAGIC = b"\x7fELF"
+
+
+def shebang(head: bytes) -> tuple[str, str | None] | None:
+    """The interpreter and its optional argument named by `head`, a file's first bytes, parsed
+    as Linux parses them (fs/binfmt_script.c): None if it does not start with `#!`. The line
+    ends at the first newline within 256 bytes. Spaces and tabs around it are dropped; the
+    interpreter is its first word (up to a space, tab or NUL), and the rest, from the next
+    non-blank character, is ONE argument (nothing is split or unquoted; a NUL ends it). A
+    carriage return is kept, as by the kernel, so a CRLF script names "/bin/sh\\r". Raises
+    ValueError (the kernel's ENOEXEC) for a line with no interpreter, or one whose name runs
+    past the 256 bytes."""
+    if head[:2] != b"#!":
+        return None
+    buf = head[:SCRIPT_HEAD].ljust(SCRIPT_HEAD, b"\0")
+    last = SCRIPT_HEAD - 1  # the kernel's buf_end: an inclusive bound, as in its loops below
+
+    def non_blank(i: int, j: int) -> int | None:
+        return next((k for k in range(i, j + 1) if buf[k] not in b" \t"), None)
+
+    def terminator(i: int, j: int) -> int | None:
+        return next((k for k in range(i, j + 1) if buf[k] in b" \t\0"), None)
+
+    end = buf.find(b"\n", 0, SCRIPT_HEAD)
+    if end < 0:
+        start = non_blank(2, last)
+        if start is None or terminator(start, last) is None:
+            raise ValueError("no interpreter, or its name does not fit in the first 256 bytes")
+        end = last
+    while buf[end - 1] in b" \t":
+        end -= 1
+    name = non_blank(2, end)
+    if name is None or name == end:
+        raise ValueError("no interpreter")
+    sep = terminator(name, end)
+    arg = None
+    if sep is not None and sep < end and buf[sep] != 0:
+        start = non_blank(sep, end)
+        arg = buf[start:end].split(b"\0", 1)[0]
+    interp = buf[name : sep if sep is not None and sep < end else end].split(b"\0", 1)[0]
+    return os.fsdecode(interp), (os.fsdecode(arg) if arg is not None else None)
+
+
+def _openable_path(path: str) -> str:
+    """`path` as the loader must be given it: with a slash, since ld.so looks a bare name up
+    in the library path, and not starting with `-`, which it would take for an option."""
+    return path if "/" in path and not path.startswith("-") else "./" + path
+
+
+def exec_plan(program: str, args: list[str], argv0: str | None = None) -> tuple[str, list[str]]:
+    """(the ELF file, its argv) that execvp(program, [argv0 or program, *args]) ends up
+    running, `program` being a path (a name from PATH is resolved by the caller, as execvp
+    does). A `#!` script runs its interpreter with argv [interpreter, (argument), script,
+    args...], argv[0] dropped, as the kernel does; an interpreter that is a script itself is
+    followed the same way, up to `SCRIPT_DEPTH` levels. A file the kernel cannot execute
+    (ENOEXEC: neither ELF nor `#!`, or an interpreter that is neither) runs as [/bin/sh,
+    program, args...], as execvp does. Scripts, interpreters and files for the shell must be
+    executable, as the kernel requires (EACCES comes before ENOEXEC, so a data file is never
+    run); an ELF program named directly need not be (the loader opens it).
+    Raises OSError with the kernel's errno: ENOENT for a missing program or interpreter
+    ("bad interpreter"), EACCES, ELOOP. The file returned contains a slash (`_openable_path`)."""
+    import errno
+
+    argv = [program if argv0 is None else argv0, *args]
+    file = program
+    for depth in range(SCRIPT_DEPTH + 1):
+        try:
+            with open(file, "rb") as f:
+                head = f.read(SCRIPT_HEAD)
+        except OSError as exc:
+            if depth == 0:
+                raise
+            raise OSError(exc.errno, f"bad interpreter: {exc.strerror}", file) from None
+        if depth and not os.access(file, os.X_OK):
+            raise OSError(errno.EACCES, "bad interpreter: Permission denied", file)
+        if head[:4] == ELF_MAGIC:
+            return _openable_path(file), argv
+        # execve checks permission before the format: a file without execute permission fails
+        # with EACCES, so execvp never reaches its shell fallback (a data file is not run).
+        if not os.access(file, os.X_OK):
+            raise OSError(errno.EACCES, "Permission denied", file)
+        try:
+            line = shebang(head)
+        except ValueError:
+            line = None
+        if line is None:  # ENOEXEC: execvp runs the program with the shell
+            if file == SHELL:
+                raise OSError(errno.ENOEXEC, "Exec format error", file)
+            return exec_plan(SHELL, [program, *args])
+        name, arg = line
+        argv = [name, *([arg] if arg is not None else []), file, *argv[1:]]
+        file = name
+    raise OSError(errno.ELOOP, "too many levels of #! interpreters", program)
+
+
+def _env_command(words: list[str]) -> str | None:
+    """The program `env WORDS` runs (GNU coreutils' env): after its options and NAME=VALUE
+    assignments; `-S` splits its string into words (`#!/usr/bin/env -S python3 -u`)."""
+    words = " ".join(words).split()
+    i = 0
+    while i < len(words):
+        w = words[i]
+        if w == "--":
+            return words[i + 1] if i + 1 < len(words) else None
+        if w in ("-u", "--unset", "-C", "--chdir"):
+            i += 2
+            continue
+        if w.startswith("-") or "=" in w:
+            i += 1
+            continue
+        return w
+    return None
+
+
+def script_programs(program: str | os.PathLike) -> list[Path]:
+    """The ELF programs that running `program` starts if it is a script: the interpreter it
+    ends at (`exec_plan`) and, when that is `env`, the command env runs, looked up in PATH
+    (and its own interpreters if it is a script too). [] for an ELF program, a file that is
+    not there, or one that cannot be run."""
+    import shutil
+
+    path = os.fspath(program)
+    try:
+        with open(path, "rb") as f:
+            if f.read(4) == ELF_MAGIC:
+                return []
+        file, argv = exec_plan(path, [])
+    except OSError:
+        return []
+    out = [Path(file)]
+    if Path(file).name == "env":
+        name = _env_command(argv[1 : argv.index(path)] if path in argv else argv[1:])
+        found = shutil.which(name) if name else None
+        if found:
+            out += script_programs(found) or [Path(found)]
+    return out
 
 
 def install_loader(dest: Path = LOADER, source: Path = SYSTEM_LOADER, **rewrite_options) -> Path:
@@ -226,6 +377,14 @@ NSSWITCH = Path("/etc/nsswitch.conf")
 BUILTIN_NSS = frozenset({"files", "dns"})
 # Estimated peak memory of one rewrite (python3.12, 776k instructions: 0.8 GB).
 REWRITE_MEMORY = 1536 << 20
+# Peak memory of a rewrite, by module (rewrite_memory): measured 2026-12-25, bytes of code ->
+# peak RSS: gconv's UTF-16.so 8 KB -> 36 MB, libstdc++ 1.3 MB -> 0.41 GB, libc 1.5 MB ->
+# 0.48 GB, python3.12 2.9 MB -> 0.91 GB, libcrypto 3.3 MB -> 0.96 GB, gdb 5.7 MB -> 1.7 GB,
+# libLLVM 115 MB -> 14.3 GB; libicudata (no code, a 30 MB file) -> 0.18 GB.
+REWRITE_BASE = 48 << 20
+REWRITE_PER_CODE_BYTE = 320
+# The share of the memory available at the start that rewrites may use together.
+REWRITE_BUDGET = 0.85
 
 
 def find_library(name: str, dirs: Iterable[Path] = LIBRARY_DIRS) -> Path | None:
@@ -301,15 +460,36 @@ def read_manifest(spec: str | Path) -> list[Path]:
     return out
 
 
+def manifest_triggers() -> dict[str, list[str]]:
+    """Built-in manifest name -> the module names (globs) that make it apply on its own under
+    discovery: its `# applies to:` line (perl's manifest applies when libperl is loaded)."""
+    out = {}
+    for name, text in builtin_manifests().items():
+        for line in text.splitlines():
+            if line.startswith("# applies to:"):
+                out[name] = line.split(":", 1)[1].split()
+    return out
+
+
+def auto_manifests(names: Iterable[str]) -> dict[str, str]:
+    """The built-in manifests that apply to a set of modules (by file name): manifest name ->
+    the module that made it apply."""
+    import fnmatch
+
+    names = sorted(set(names))
+    out = {}
+    for manifest, patterns in manifest_triggers().items():
+        hit = next((n for n in names if any(fnmatch.fnmatchcase(n, pat) for pat in patterns)), None)
+        if hit is not None:
+            out[manifest] = hit
+    return out
+
+
 def default_jobs() -> int:
-    """Rewrites to run at once: half the cores, as many as memory allows, at most 8."""
+    """Rewrites to run at once: half the cores, as many as memory allows, at most 8 (each
+    still waits for its own estimated memory: `_put_parallel`)."""
     cores = os.cpu_count() or 1
-    try:
-        meminfo = Path("/proc/meminfo").read_text()
-        avail = int(re.search(r"^MemAvailable:\s+(\d+) kB", meminfo, re.M).group(1)) << 10
-    except (OSError, AttributeError):
-        avail = REWRITE_MEMORY
-    return max(1, min(cores // 2, avail // REWRITE_MEMORY, 8))
+    return max(1, min(cores // 2, available_memory() // REWRITE_MEMORY, 8))
 
 
 @dataclass
@@ -320,26 +500,93 @@ class PrewarmEntry:
     store_path: Path | None = None
     seconds: float = 0.0
     error: str = ""
+    found: str = ""  # why discovery took it (DEP-7); empty for what the programs and manifests need
 
     @property
     def ok(self) -> bool:
-        return self.status in ("rewritten", "cached")
+        return self.status in ("rewritten", "cached", "to rewrite")
 
 
-def prewarm_modules(programs: Iterable[Path], manifest: Iterable[Path] = ()) -> list[tuple[str, Path | None]]:
+def prewarm_modules(
+    programs: Iterable[Path],
+    manifest: Iterable[Path] = (),
+    discover: bool = False,
+    found: dict[str, str] | None = None,
+    extra: Iterable[tuple[Path, str]] = (),
+    skip: Iterable[str] = (),
+) -> list[tuple[str, Path | None]]:
     """The programs, the modules each needs (`ld.so --list`), the manifest's modules and
-    theirs: (name, path or None if not found), without repeats.
+    theirs: (name, path or None if not found), without repeats. A `#!` script stands for the
+    programs it runs (`script_programs`: its interpreter; for `env`, the command).
+
+    With `discover`, also what the set may load with dlopen or start with exec, by the sources
+    in bincfi/discover.py, applied again to what they bring in until nothing new turns up,
+    and the built-in manifests whose software is in the set (`auto_manifests`); `extra`:
+    (path, why) to add the same way (`bincfi prewarm --trace`). `found` is filled with
+    realpath (or `?name`) -> why, for each module only discovery brought in (docs/cases.md
+    DEP-7). `skip`: globs matched against a module's name, path and realpath: such a module
+    is left out, and so is what only it would bring in.
 
     A needed name that the search path does not resolve is satisfied by a module of the set
     whose soname it is (DEP-4): the loader takes an already loaded object with that soname, so
     a plugin may need its sibling by soname alone (RHEL 8's python3 hawkey/test/_hawkey_test.so
     needs `_hawkey.so`, which `import hawkey` has loaded)."""
+    import fnmatch
+
     out: dict[str, tuple[str, Path | None]] = {}
-    for top in [*programs, *manifest]:
-        top = Path(top)
+    why_of: dict[str, str] = {}
+    skip = list(skip)
+
+    def skipped(name: str, path: Path | None, key: str) -> bool:
+        return any(fnmatch.fnmatchcase(t, pat) for pat in skip for t in (name, str(path), key))
+
+    def add(top: Path, why: str | None = None) -> list[Path]:
+        """`top` and what it needs; returns the paths new to the set."""
+        new = []
+        if skip and skipped(top.name, top, os.path.realpath(top)):
+            return new
         for name, path in [(top.name, top if top.exists() else None), *(dependencies(top) if top.exists() else [])]:
             key = os.path.realpath(path) if path is not None else f"?{name}"
-            out.setdefault(key, (name, path))
+            if key in out or (skip and skipped(name, path, key)):
+                continue
+            out[key] = (name, path)
+            if why is not None:
+                why_of[key] = why if path is not None and key == os.path.realpath(top) else f"needed by {top.name} ({why})"
+            if path is not None:
+                new.append(path)
+        return new
+
+    programs = [run for p in programs for run in script_programs(p) or [Path(p)]]  # a script: its interpreters (DEP-5)
+    named = {os.path.realpath(p) for p in programs if Path(p).exists()}
+    for top in [*programs, *manifest]:
+        add(Path(top))
+    pending = [p for p in (Path(x) for x, _ in extra) if p.exists()]
+    for path, why in extra:
+        add(Path(path), why)
+    if discover:
+        from bincfi import discover as disc
+
+        pending += [p for _, p in out.values() if p is not None]
+        scanned: set[str] = set()
+        applied: set[str] = set()
+        while pending:
+            while pending and len(out) < disc.MAX_MODULES:
+                path = pending.pop()
+                real = os.path.realpath(path)
+                if real in scanned:
+                    continue
+                scanned.add(real)
+                for cand, why in disc.module_candidates(path, named=real in named):
+                    pending += add(cand, why)
+            if len(out) >= disc.MAX_MODULES:
+                why_of["?"] = f"discovery stopped at {disc.MAX_MODULES} modules"
+                break
+            names = [name for name, p in out.values() if p is not None]
+            for m, hit in auto_manifests(names).items():
+                if m not in applied:
+                    applied.add(m)
+                    for p in read_manifest(m):
+                        pending += add(p, f"manifest {m} ({hit} is loaded)")
     if any(path is None for _, path in out.values()):
         sonames = set()
         for _, path in out.values():
@@ -349,6 +596,8 @@ def prewarm_modules(programs: Iterable[Path], manifest: Iterable[Path] = ()) -> 
                 except Exception:  # not an ELF module of ours: reported later, per module
                     pass
         out = {k: v for k, v in out.items() if v[1] is not None or v[0] not in sonames}
+    if found is not None:
+        found.update((k, w) for k, w in why_of.items() if k in out or k == "?")
     return list(out.values())
 
 
@@ -360,6 +609,87 @@ def _put(root: Path, path: Path, options: dict) -> tuple[Path | None, float, str
         return None, time.monotonic() - t0, str(exc) or type(exc).__name__
 
 
+def rewrite_memory(path: Path) -> int:
+    """Estimated peak memory of rewriting `path`: a base, the file, and a share per byte of
+    code (the measurements at REWRITE_BASE; an overestimate for the largest modules, which
+    are rewritten alone anyway)."""
+    try:
+        size = path.stat().st_size
+        code = sum(seg.filesz for seg in ElfImage.from_path(path).load_segments if seg.executable)
+    except Exception:
+        return REWRITE_MEMORY
+    return REWRITE_BASE + size + REWRITE_PER_CODE_BYTE * code
+
+
+def available_memory() -> int:
+    try:
+        meminfo = Path("/proc/meminfo").read_text()
+        return int(re.search(r"^MemAvailable:\s+(\d+) kB", meminfo, re.M).group(1)) << 10
+    except (OSError, AttributeError):
+        return REWRITE_MEMORY
+
+
+def _put_child(conn, root: Path, path: Path, options: dict) -> None:
+    """A rewrite in its own process: the first one the kernel's OOM killer takes (it can be
+    redone; the user's other processes cannot), and its memory goes back when it exits."""
+    try:
+        Path("/proc/self/oom_score_adj").write_text("1000")
+    except OSError:
+        pass
+    conn.send(_put(root, path, options))
+    conn.close()
+
+
+def _put_parallel(
+    root: Path,
+    work: list[list[PrewarmEntry]],
+    options: dict,
+    jobs: int,
+    finish: Callable[[list[PrewarmEntry], tuple[Path | None, float, str]], None],
+    budget: int | None = None,
+) -> None:
+    """Rewrite each group's module in a forked process of its own, at most `jobs` at once and
+    within a memory budget (REWRITE_BUDGET of what is available now): a module starts when
+    its estimated peak (rewrite_memory) fits beside those running, largest first; one that
+    fits nowhere runs alone. A process killed (the OOM killer) fails its module only."""
+    import multiprocessing
+    from multiprocessing.connection import wait
+
+    ctx = multiprocessing.get_context("fork")
+    budget = int(available_memory() * REWRITE_BUDGET) if budget is None else budget
+    queue = sorted(((rewrite_memory(g[0].path), g) for g in work), key=lambda t: -t[0])
+    running: dict = {}  # sentinel -> (process, reader, estimate, group, start)
+    used = 0
+    while queue or running:
+        i = 0
+        while len(running) < jobs and i < len(queue):
+            est, group = queue[i]
+            if running and used + est > budget:
+                i += 1
+                continue
+            del queue[i]
+            reader, writer = ctx.Pipe(duplex=False)
+            proc = ctx.Process(target=_put_child, args=(writer, root, group[0].path, options), daemon=True)
+            proc.start()
+            writer.close()
+            running[proc.sentinel] = (proc, reader, est, group, time.monotonic())
+            used += est
+        for sentinel in wait(list(running)):
+            proc, reader, est, group, t0 = running.pop(sentinel)
+            used -= est
+            try:
+                result = reader.recv()
+            except (EOFError, OSError):
+                proc.join()
+                code = proc.exitcode
+                why = (f"killed by signal {-code}" + (" (out of memory?)" if code == -9 else "")
+                       if code is not None and code < 0 else f"rewrite process exited with status {code}")
+                result = (None, time.monotonic() - t0, why)
+            reader.close()
+            proc.join()
+            finish(group, result)
+
+
 def prewarm(
     programs: Iterable[Path],
     root: Path,
@@ -368,40 +698,53 @@ def prewarm(
     force: bool = False,
     progress: Callable[[PrewarmEntry], None] | None = None,
     exclude: Iterable[Path] = (),
+    discover: bool = False,
+    extra: Iterable[tuple[Path, str]] = (),
+    skip: Iterable[str] = (),
+    dry_run: bool = False,
     **rewrite_options,
 ) -> list[PrewarmEntry]:
     """Rewrite into the store every module the programs and the manifest need that it does
     not have yet (all of them with `force`), `jobs` at a time in separate processes, largest
-    first. Modules with the same build-id are rewritten once. `exclude`: files to leave out
-    (a program `bincfi rewrite` has just written a copy of). `rewrite_options` go to
-    `store.put` (`loader`)."""
+    first, as memory allows (`_put_parallel`). Modules with the same build-id are rewritten once. `exclude`: files to leave out
+    (a program `bincfi rewrite` has just written a copy of). `discover`, `extra` and `skip`: as in
+    `prewarm_modules`; an entry discovery brought in says why in `found`. `dry_run`: decide,
+    rewrite nothing (status "to rewrite"). `rewrite_options` go to `store.put` (`loader`)."""
+
     entries: list[PrewarmEntry] = []
     pending: dict[str, list[PrewarmEntry]] = {}
-    skip = {os.path.realpath(p) for p in exclude}
-    for name, path in prewarm_modules(programs, manifest):
-        if path is not None and os.path.realpath(path) in skip:
+    excluded = {os.path.realpath(p) for p in exclude}
+    found: dict[str, str] = {}
+    for name, path in prewarm_modules(programs, manifest, discover=discover, found=found, extra=extra, skip=skip):
+        real = os.path.realpath(path) if path is not None else f"?{name}"
+        why = found.get(real, "")
+        if path is not None and real in excluded:
             continue
         if path is None:
-            entries.append(PrewarmEntry(name, None, "not found"))
+            entries.append(PrewarmEntry(name, None, "not found", found=why))
             continue
         try:
             bid = ElfImage.from_path(path).build_id
         except Exception as exc:
-            entries.append(PrewarmEntry(name, path, "failed", error=str(exc)))
+            entries.append(PrewarmEntry(name, path, "failed", error=str(exc), found=why))
             continue
         if not bid:
-            entries.append(PrewarmEntry(name, path, "no build-id"))
+            entries.append(PrewarmEntry(name, path, "no build-id", found=why))
             continue
         hit = None if force else store.lookup(root, path)
         if hit is not None:
-            entries.append(PrewarmEntry(name, path, "cached", hit))
+            entries.append(PrewarmEntry(name, path, "cached", hit, found=why))
             continue
-        entry = PrewarmEntry(name, path, "rewritten")
+        entry = PrewarmEntry(name, path, "to rewrite" if dry_run else "rewritten", found=why)
         entries.append(entry)
         pending.setdefault(bid, []).append(entry)
+    if "?" in found:  # discovery's limit: reported once, as a module it could not take
+        entries.append(PrewarmEntry("(discovery)", None, "not found", error=found["?"], found=found["?"]))
     for e in entries:
-        if progress and e.status != "rewritten":
+        if progress and (e.status != "rewritten" or dry_run):
             progress(e)
+    if dry_run:
+        return entries
 
     def finish(group: list[PrewarmEntry], result: tuple[Path | None, float, str]) -> None:
         dst, seconds, error = result
@@ -418,11 +761,6 @@ def prewarm(
         for group in work:
             finish(group, _put(root, group[0].path, rewrite_options))
     elif work:
-        from concurrent.futures import ProcessPoolExecutor, as_completed
-
-        with ProcessPoolExecutor(min(jobs, len(work))) as pool:
-            futures = {pool.submit(_put, root, g[0].path, rewrite_options): g for g in work}
-            for f in as_completed(futures):
-                finish(futures[f], f.result())
+        _put_parallel(root, work, rewrite_options, jobs, finish)
     return entries
 

@@ -1697,6 +1697,60 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   `::test_same_as_native[vdso-interrupted]` (signals that interrupt the vDSO resume there).
 - **Commit:** `57a4aa8`.
 
+### LDR-29 A warning written into a pipe the program's parent reads (Wireshark's dumpcap)
+- **Transfer:** none: a message of the loader's runtime (rt.c `say`).
+- **Where:**
+  - tshark, found by an independent coverage suite. tshark forks, the child `dup2`s its
+    sync pipe onto fd 2 and execs dumpcap, which is set-capability (`cap_net_raw`) on Ubuntu.
+    So the exec is not followed, and the runtime warned "exec not followed, CFI not enforced:
+    /usr/bin/dumpcap (set-id or capabilities)" on the child's fd 2, into the pipe. It warned
+    even when the exec then failed: dumpcap is mode 0750, group wireshark, and the user was
+    not in the group (EACCES).
+  - The same shape: any program whose stderr is a pipe or file someone parses (`2>&1 |
+    parser`, a test suite comparing stderr, a CGI's error stream). Warnings come from a
+    module missing from the store, an exec binCFI cannot follow, executable memory, or a
+    refused system call.
+- **Symptom:** tshark read the warning as a sync-pipe message and reported "Unknown message
+  from dumpcap". In the shell shape, the parser got a `binCFI: WARNING: ...` line it doesn't
+  expect.
+- **Fix:** messages are routed by kind (rt.c `message`):
+  - A warning or refusal the process goes on after goes to fd 2 only if fd 2 is a terminal
+    (`TCGETS` succeeds). Otherwise it goes to syslog, as one datagram `<12>binCFI[pid]: text`
+    on an `AF_UNIX` socket made for the message and closed again (stream sockets
+    NUL-terminated; no syslog: dropped). Neither send waits (`MSG_DONTWAIT`, a non-blocking
+    stream socket): a daemon that is not reading drops the message (added in review: a
+    blocking send hung the process at its warning).
+  - A message the process exits after (`say_fatal`) also goes to fd 2.
+  - `BINCFI_LOG=stderr|syslog|FILE` picks one channel; `BINCFI_SYSLOG` names the socket.
+  - Debug reports and CFI violations stay on fd 2.
+  - An exec the process may not make (`faccessat(X_OK)` on the file and a script's
+    interpreter) gets no warning: it fails, and no child runs.
+- **Why:**
+  - A message must not change what the program does: fd 2 belongs to the program, and only
+    a terminal is surely a human reading. A file of the program's is never written.
+  - Syslog is where a system's other out-of-band warnings go (a kernel's segfault lines,
+    sudo, PAM), and journald or rsyslog keep it with the pid.
+  - A dropped warning (no syslog, no terminal) loses information but changes nothing; the
+    user can still pick a channel. Waiting would change something: warnings are written in
+    vfork children (the parent is suspended) and under ld.so's load lock, and journald is
+    known to stall its clients under load. A message the process dies after goes to fd 2 as well,
+    since nothing is left to protect and the parent must see why.
+  - The tests keep `BINCFI_LOG=stderr`, where they read every message.
+- **Test:**
+  - `test_syscalls::test_unprotected_child_warning_stays_off_its_pipe`: the shape through a
+    shell, `stranger 2>&1 | while read`. With `BINCFI_LOG=stderr` the warning is in the
+    pipe; by default it is in syslog and the pipe holds only the child's output.
+  - `test_modcheck::test_messages_stay_off_a_pipe`: warning and denial, `BINCFI_LOG=syslog`,
+    no syslog.
+  - `test_modcheck::test_messages_on_a_terminal` (a pty).
+  - `test_modcheck::test_messages_to_a_stream_syslog`.
+  - `test_modcheck::test_messages_to_a_syslog_that_is_not_reading` (datagram queue and listen
+    backlog full; hung until its timeout with blocking sends).
+  - `test_syscalls::test_no_warning_for_an_exec_that_fails` (a mode 0644 child).
+  - Each test uses a fake syslog socket (`FakeSyslog`). Checked once against this system's
+    journald (`journalctl -t binCFI`).
+- **Commit:** (this change).
+
 ## Shadow stack
 
 ### SS-1 A stack switch whose `ret` is under the next FDE (glibc `setcontext`)
@@ -2072,6 +2126,120 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
 - **Test:** `test_deploy::test_prewarm_modules_needed_by_soname_of_a_sibling`; the rocky8
   root's app suite.
 - **Commit:** 4c74ccc.
+
+### DEP-5 `bincfi run` on a `#!` script, or on `./prog`
+- **Where:** any script (`bincfi run zcat f.gz`, `bincfi run ./deploy.sh`; this system has 238
+  scripts in /usr/bin), and any program named by a relative path (`bincfi run ./a.out`). Found
+  by an independent coverage suite (zcat, zgrep, zdiff, xzgrep).
+- **Symptom:** "error while loading shared libraries: zcat: invalid ELF header" (exit 127):
+  `launch` handed the file to the loader, which is ld.so running a program, and ld.so takes
+  only ELF files (the system's ld.so refuses a script the same way). The kernel's `#!`
+  handling never ran, because nothing called execve on the script. `./a.out` became `a.out`
+  (`Path` normalises it), a name ld.so looks up in the library path: "cannot open shared
+  object file".
+- **Fix:** `deploy.launch` starts the program as execvp would (`exec_plan`): a `#!` line parsed
+  as fs/binfmt_script.c parses it (256 bytes, the interpreter and one optional argument, a
+  carriage return kept), nested interpreters followed up to the kernel's depth, the kernel's
+  errors (ENOENT "bad interpreter", EACCES, ELOOP), and execvp's `/bin/sh` fallback for a file
+  that is neither, if it may be executed (execve's EACCES comes before ENOEXEC, so a data file
+  is refused, as a shell refuses it; added in review: the first version ran a mode 0644 text
+  file under `/bin/sh`). The loader opens a path with a slash; argv[0] is what the user typed, through
+  the loader's `--argv0`. `prewarm` and `audit` take a script for the programs it runs: its
+  interpreter, and for `env` the command it runs (`script_programs`).
+- **Why:** a protected parent's exec of a script was already followed this way (syscalls.md
+  §3); the first program of a process now gets the same rules, which are the kernel's own, not
+  a guess about scripts.
+- **Test:** `test_scripts.py`: each first-line shape is run by the kernel through an
+  argv-printing interpreter and compared with `exec_plan`; nested interpreters, the errors and
+  the shell fallback (a mode 0644 data file: EACCES, exit 126 from a shell); a script and `./prog` run whole-process in deny mode; prewarm and audit
+  of a script.
+- **Commit:** (this change).
+
+### DEP-6 The `binutils` manifest missed plugins BFD loads
+- **Where:** nm, ar, ranlib and objdump on Ubuntu 24.04 with LLVM installed (clang pulls it in):
+  BFD loads every `.so` in `/usr/lib/bfd-plugins`, which holds `LLVMgold-18.so` (it needs
+  libLLVM) next to gcc's `liblto_plugin.so`. Found by an independent coverage suite (`ar`, `nm`
+  and `size` on archives).
+- **Symptom:** "denied: not instrumented: /usr/lib/bfd-plugins/LLVMgold-18.so" (exit 127) after
+  `bincfi prewarm --manifest binutils`; in warn mode a fault at the plugin's first call. The
+  manifest named `liblto_plugin.so` and `libdep.so` file by file, and left LLVMgold out on
+  purpose, since libLLVM was then too large for the rewriter.
+- **Fix:** the manifest takes the plugin directories as globs (`bfd-plugins/*.so`). libLLVM's
+  rewrite now completes: 8 to 13 minutes and about 14 GB of memory (2026-12-25). The app suite
+  names the two plugins its scenarios use (`BFD_PLUGINS`), so CI does not rewrite libLLVM.
+- **Why:** the manifest must list what the program loads; BFD's rule is the directory, not a
+  list of names.
+- **Test:** `test_deploy::test_read_manifest` (every `.so` in the plugin directories that exist).
+- **Commit:** (this change).
+
+### DEP-7 prewarm missed what programs load by a computed name or start
+- **Where:** found by an independent coverage suite, whose scenarios needed hand-written
+  manifests:
+  - curl: libsasl2 loads `/usr/lib/x86_64-linux-gnu/sasl2/*` for LDAP and SMTP authentication.
+  - gdb: libthread_db, loaded by name for any threaded inferior.
+  - pdfsig: NSS loads `libsoftokn3.so` and `libfreeblpriv3.so` by name.
+  - nm and ar: BFD's plugin directory.
+  - tshark: runs `dumpcap` from its own directory, and the programs in `extcap/`.
+  - apt-get: runs `/usr/bin/ischroot` and its methods in `/usr/lib/apt/methods`.
+  - sshd: PAM loads modules from `security/`.
+- **Symptom:**
+  - deny mode: "denied: not instrumented: .../sasl2/libplain.so.2" (exit 127).
+  - warn mode: a fault at the plugin's first call.
+  - A missed program runs unprotected, with a warning.
+  - `prewarm` took only dependency lists, the NSS/libgcc_s default and the manifests named on
+    the command line, so each of these needed a user who already knew.
+- **Fix:** prewarm discovers (`discover.py`, on by default, `--no-discover`). For each module,
+  and again for each module found:
+  - Library names, `%` patterns, absolute paths, plugin directories and prefix-relative paths
+    in its read-only strings, resolved on disk.
+  - For the programs named on the command line, their private RUNPATH directories.
+  - For the programs named on the command line, programs next to them that their strings name.
+  - Built-in manifests applied by the software loaded (`# applies to:`: perl, python3,
+    binutils, gconv).
+  - System directories are never taken whole, and a pattern needs 3 characters of its own name.
+  - `--dry-run` shows each module's reason; `--exclude` drops a module and what only it brings.
+  - `--trace CMD` adds what a real run's processes open (LD_AUDIT).
+- **Why:**
+  - A wrong prediction costs rewrite time and store space, while a miss stops the program
+    (deny) or crashes it (warn).
+  - Plugin hosts name their directory or file name pattern in their own data: this follows the
+    program's own rule rather than a list of software.
+  - Measured: curl predicts 310 modules in 3 s and rewrites 335 into an empty store in 34 s.
+    All of the misses above except sshd's are found (sshd's stty comes from a user's shell).
+- **Test:** `test_discover.py`:
+  - a synthetic library naming each source, plus names that must find nothing (`lib%s.so`, a
+    system directory, `/proc/self/exe`);
+  - transitive discovery through a plugin;
+  - auto manifests;
+  - siblings only for named programs;
+  - `trace` of a computed `dlopen` in a child;
+  - the command's `--dry-run`, `--no-discover` and `--exclude`, and a found module that can't
+    be rewritten;
+  - libsasl2, gdb and libnss3 on this system.
+- **Commit:** (this change).
+
+### DEP-8 Parallel rewrites ran out of memory with libLLVM
+- **Where:**
+  - `bincfi prewarm` of nm, ar or objdump on a 16 GB machine with LLVM installed: the binutils
+    manifest, applied by libbfd since DEP-7, brings LLVMgold, which needs libLLVM.
+  - A CI runner whose python3 manifest reached lldb's bindings (PROGRESS.md, M4).
+- **Symptom:** the kernel's OOM killer ended the run or other processes: libLLVM's rewrite
+  peaks at 14.3 GB, and up to 7 more rewrites ran beside it. The job count assumed 1.5 GB per
+  rewrite, and the pool's workers kept their memory between modules.
+- **Fix:** `_put_parallel` runs each rewrite in a forked process of its own, with
+  oom_score_adj 1000 and its memory returned at exit. A module starts when its estimated peak
+  (`rewrite_memory`, from its code size) fits beside the running ones within 85% of the
+  available memory; one that fits nowhere runs alone. A killed process fails only its module,
+  reported as "killed by signal 9 (out of memory?)".
+- **Why:** rewrite memory grows with code size, and sizes span four orders of magnitude (8 KB
+  to 115 MB of code). One per-job figure is either too small for libLLVM or wastes the cores
+  on the hundreds of small modules discovery brings.
+- **Test:** `test_deploy::test_put_parallel_memory_budget`: a module too large for the budget
+  runs alone, smaller ones share it, a killed process fails only its module, and the children
+  carry oom_score_adj 1000. `test_rewrite_memory` checks the estimate against libc's measured
+  peak. Measured: `bincfi prewarm /usr/bin/nm -j 8` into an empty store on this 16 GB machine
+  rewrote libLLVM alone in 482 s at a 14.6 GB peak, and nothing was killed.
+- **Commit:** (this change).
 
 ## Toolchains and distributions (M5e)
 
