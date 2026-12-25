@@ -1694,7 +1694,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   `::test_resume_in_the_vdso_is_a_violation` (both reproduced the symptoms on main first),
   `::test_resume_at_a_non_target_is_a_violation` (was `…_faults`), and
   `::test_same_as_native[vdso-interrupted]` (signals that interrupt the vDSO resume there).
-- **Commit:** the LDR-28 commit.
+- **Commit:** `57a4aa8`.
 
 ## Shadow stack
 

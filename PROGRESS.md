@@ -154,6 +154,7 @@ _Last updated: 2026-12-24 (M5d merged as PR #9; LDR-28, a stricter `rt_sigreturn
   - **Two gaps, both reproduced on main first:** a handler-set RIP at an original address that is no CALL or RET target was left to fault, and a SIGSEGV handler returning unchanged then had LDR-18's site mapping resume a generic-hook site's translation with registers the first handler chose ("gadget ran"); a changed RIP outside every rewritten module passed unchecked, so the vDSO's `syscall; ret` made `mprotect(PROT_EXEC)` succeed in deny mode.
   - **Fix (`rt_sigreturn_fix`):** both are violations now; the unchanged RIP and LDR-18's mapping are as before; nothing changes at delivery. Docs: cases.md LDR-28 (and a pointer from LDR-18), syscalls.md A3, §5a, §7, §9 (SROP residual corrected), design.md, usage.md.
   - **Tests:** three new in `test_kernel_interfaces.py` (syscall site, vDSO `syscall`, signals interrupting the vDSO still resume); `test_resume_at_a_non_target_faults` became `…_is_a_violation`.
+  - **Suites (commit `57a4aa8`):** host default + apps + pairing 1303 passed, 2 skipped; coreutils `make check` only the known difference (`tests/rm/r-root`); libstdc++ (both launches) no difference; the default suite in all 29 roots passes.
 
 ## In Progress
 
