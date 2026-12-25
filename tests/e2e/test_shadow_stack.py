@@ -448,4 +448,7 @@ def test_threads_under_an_address_space_limit(ss, tmp_path):
     if glibc >= (2, 34):
         assert (r.returncode, r.stdout, r.stderr) == (0, b"main\nthreads\n", b""), r
     else:
-        assert (r.returncode, r.stdout, r.stderr) == (127, b"main\n", b"binCFI: cannot map a shadow stack for a thread\n"), r
+        # each thread maps its own shadow stack; the first that cannot ends the process, and a
+        # thread main started meanwhile may report the same before it ends
+        lines = set(r.stderr.splitlines())
+        assert (r.returncode, r.stdout, lines) == (127, b"main\n", {b"binCFI: cannot map a shadow stack for a thread"}), r

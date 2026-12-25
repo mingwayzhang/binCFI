@@ -2016,8 +2016,9 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   4 GiB under `ulimit -s unlimited`.
 - **Test:** `test_shadow_stack::test_threads_under_an_address_space_limit`: 16 threads
   under `ulimit -s unlimited` and a 7 GiB address-space limit run as the original (glibc
-  2.34 and later; before, the first thread exceeds the limit, as it would under CET); fails
-  without the fix (the main thread alone needed 8 GiB).
+  2.34 and later; before, the first thread exceeds the limit, as it would under CET, and a
+  thread started before the process ended may report it too); fails without the fix (the
+  main thread alone needed 8 GiB).
 - **Commit:** 3f2b8a2.
 
 ## Deployment: what deny mode caught
