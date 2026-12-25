@@ -224,7 +224,24 @@ This applies to:
 | `warn` | Children run as originals, with a warning each. |
 | `off` | Children run as originals, silently. |
 
-**Code a program generates at run time** (JIT compilers) isn't supported. In `deny` mode, making memory executable fails with "Permission denied" (most JITs then fall back to an interpreter, as pcre2 does). In `warn` mode it is allowed with one warning per process (`binCFI: WARNING: executable memory outside any module, CFI not enforced in it`), but generated code that returns into rewritten code crashes.
+**Code a program generates at run time** (JIT compilers) is refused, except from two engines in programs you opt in (below). In `deny` mode, making memory executable fails with "Permission denied" (most JITs then fall back to an interpreter, as pcre2 does). In `warn` mode it is allowed with one warning per process (`binCFI: WARNING: executable memory outside any module, CFI not enforced in it`), but generated code that returns into rewritten code crashes.
+
+**JIT engines binCFI supports: PCRE2 and Python's perf trampolines.** A program that needs one is opted in once, when you deploy it:
+
+```bash
+bincfi jit enable /usr/sbin/haproxy      # its regexes use PCRE2's JIT
+bincfi jit enable /usr/bin/python3.12    # for python3 -X perf, PYTHONPERFSUPPORT=1
+bincfi jit status                        # opted-in programs, and whether their store copies carry it
+bincfi jit disable /usr/sbin/haproxy
+```
+
+The program is then launched as usual: there is no flag and no environment variable. `enable` records the choice under the store (`<store>/jit/<program path>`, kept across upgrades and prewarms) and marks the program's store copy; a copy made with `rewrite -o` carries it when it is made again. Without a name the engines are those the program loads; name one (`pcre2`, `cpython-perf`) for a library it loads with `dlopen`. `prewarm` and `audit` say which programs are known to need it:
+
+```
+note: /usr/sbin/haproxy uses the pcre2 JIT engine; unless `bincfi jit enable /usr/sbin/haproxy`, a regex in its configuration (path_reg, map_reg, ...) is a fatal error
+```
+
+Only the engine's own allocator may then make executable memory, and only in that program's processes: other programs keep refusing it (grep, git and GLib also load PCRE2, and fall back to its interpreter). JIT code may call only the static functions its engine hands it, and static code may enter JIT code only from the engine's library. PHP's `preg_*` works without the opt-in, 6–7 times slower, with a warning per process; with it, at full speed. PHP's opcache JIT, Node.js, Java, LuaJIT and LLVM-based JITs aren't supported. What binCFI does not check inside JIT code is listed under Limitations.
 
 **libffi closures** (python `ctypes` callbacks, GObject introspection) work in every mode: binCFI recognises a rewritten libffi's closure trampolines and carries out what they would do without running them, so a callback is entered like any checked indirect call.
 
@@ -317,7 +334,8 @@ The system calls binCFI intercepts, and those it leaves alone, are listed in [sy
 - **A copy runs only under binCFI**, among rewritten modules: its original code isn't executable. Under another loader it crashes at once; in `warn` or `quiet` mode, an uninstrumented library crashes the program at its first call into or return to rewritten code. Use `deny` and `bincfi prewarm` (section 5).
 - **Children that aren't ready** (no store copy, set-id, `execveat` on a descriptor) run unprotected, in every mode; see section 5. binCFI protects the process itself; protecting what it starts is best effort ([syscalls.md](syscalls.md) §8). A child started with an empty environment (`env -i prog`) is protected with its parent's store, but in the default mode (`warn`) and following (`follow`), since its environment has no `BINCFI_*` setting.
 - **binCFI's own memory isn't yet protected from the program it guards.** An exploit that can already make policy-compliant calls with chosen arguments (`madvise`, `mprotect`, writes through `/proc/self/mem`) can turn the checks off. The fix is planned for M7 ([syscalls.md](syscalls.md) §9).
-- **Generated code** (JITs) isn't supported: `deny` mode refuses it, and in `warn` mode it crashes when it returns into rewritten code. libffi closures (ctypes callbacks) are supported, as signal handlers too.
+- **Generated code** (JITs) isn't supported, except PCRE2's and Python's perf trampolines in programs opted in with `bincfi jit enable` (section 5): `deny` mode refuses it, and in `warn` mode it crashes when it returns into rewritten code. libffi closures (ctypes callbacks) are supported, as signal handlers too.
+- **In a program opted in to a JIT engine,** binCFI checks how control enters JIT code and how it leaves, not the JIT code itself, which runs natively: its own indirect jumps and calls, its system calls, and a return to any address it computes are unchecked (a corrupted pointer it loads can reach any of binCFI's translated code; the shadow stack catches such a call at its first return). The few pages of the engine's library that hold its entries (4 for PCRE2, 1 for Python) are executable in that program's processes, original code included. Python's `-X perf_jit` and its experimental JIT stay refused.
 - **Static programs** have no loader: their copy carries binCFI's runtime and runs on its own, whether started by `bincfi run`, by a protected parent or as a `rewrite -o` copy. A static program's dynamically linked children aren't followed (they run as originals).
 - **Under `bincfi run`,** the auxiliary-vector entry `AT_EXECFN` names the loader. `/proc/self/exe` names the program.
 - **setuid/setgid programs:** `rewrite` never copies the set-id bits; an administrator grants them if wanted. A set-id copy runs with the loader ignoring your environment and store, so its libraries load unprotected, and it crashes at the first transfer into one of them.
@@ -363,6 +381,7 @@ rm -rf ~/.cache/bincfi                           # your store (and the test cach
 | `bincfi store put\|path FILE...` | Add one module to the store, or show where its copy is. |
 | `bincfi sites FILE` | List a rewritten file's indirect-branch sites and their checks. |
 | `bincfi override add\|remove\|list ORIGINAL [SITE...]` | Relax mislabelled jumps in a store copy. |
+| `bincfi jit enable\|disable\|status [PROG] [ENGINE...]` | Let a program's JIT engines (PCRE2, Python's perf trampolines) make JIT code, or stop it. |
 | `bincfi analyze FILE [--json]` | Show the analysis only: targets by class, jump tables. |
 
 | Environment variable | Effect |

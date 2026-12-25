@@ -35,6 +35,7 @@ extern char __bincfi_rt_state[] HID;      /* struct state */
 extern char __bincfi_dispatch_ret[] HID;  /* rt.s wrappers around rt_dispatch */
 extern char __bincfi_dispatch_call[] HID;
 extern char __bincfi_dispatch_ijmp[] HID;
+extern char __bincfi_dispatch_jcall[] HID;
 extern char __bincfi_sys_generic[] HID;   /* rt.s wrapper around rt_syscall */
 extern char __bincfi_rt_start[] HID;      /* ld.so's new entry point (rt.s) */
 extern char __bincfi_rt_orig_entry[] HID; /* ld.so's original entry point, absolute */
@@ -60,22 +61,23 @@ enum { ARCH_SET_GS = 0x1001 };
 enum { MAP_PRIVATE = 2, MAP_ANONYMOUS = 0x20, MAP_NORESERVE = 0x4000, MAP_FIXED_NOREPLACE = 0x100000 };
 enum { SYS_getrandom = 318 };
 enum { PROT_NONE = 0, PROT_READ = 1, PROT_WRITE = 2, PROT_EXEC = 4 };
-enum { EPERM = 1, ESRCH = 3, EACCES = 13, EEXIST = 17, EINVAL = 22, ENOSYS = 38 };
+enum { EPERM = 1, ESRCH = 3, ENOMEM = 12, EACCES = 13, EEXIST = 17, EINVAL = 22, ENOSYS = 38 };
 enum { O_RDONLY = 0, O_WRONLY = 1, O_CREAT = 0x40, O_APPEND = 0x400, O_CLOEXEC = 0x80000 };
 enum { AT_FDCWD = -100 };
 enum { AT_PHDR = 3, AT_PHNUM = 5, AT_BASE = 7, AT_ENTRY = 9, AT_SECURE = 23, AT_EXECFN = 31, AT_SYSINFO_EHDR = 33 };
 enum { PT_LOAD = 1, PT_NOTE = 4, PT_PHDR = 6, PT_BINCFI = 0x62434649 };
 enum { PAGE = 4096 };
 
-#define FORMAT 9
+#define FORMAT 10
 #define FLAG_STATIC 4 /* header flags: a static program carrying this runtime (rewrite/ldso.py) */
 #define FLAG_FFI 8    /* header flags: libffi, closure entries in ffi[] (rewrite/libffi.py) */
 #define FLAG_DEBUG 32 /* header flags: this runtime honours BINCFI_DEBUG_SS */
 #define FLAG_FFI_CARRY 64 /* libffi before 3.3: ffi[0] takes CF; ffi[1], ffi[2]: stc, clc stubs to it */
+#define FLAG_JIT_RWX 128  /* a JIT engine whose memory may be writable and executable at once */
 #define MAP_FFI 0x1000000 /* mmap flags bit libffi's copy sets on its requests (rewrite/libffi.py) */
 #define STATE_MAGIC 0x5254494643424eUL /* "NBCFITR" */
 
-/* The binCFI header of a rewritten module (rewrite/emit.py, format 9). */
+/* The binCFI header of a rewritten module (rewrite/emit.py, format 10). */
 struct hdr {
     char magic[8];
     u32 format, flags;
@@ -91,8 +93,12 @@ struct hdr {
     u8 bid[31];
     u32 sys, sys_size; /* struct syssite[sys_size / 16]: the generic-hook system-call sites */
     u32 lp, lp_size;   /* {u32 start, end, pad}[lp_size / 12]: call sites with a landing pad (M5d P9) */
+    u32 jit_engine;    /* the JIT engine this module belongs to (rewrite/jit.py), 0 for none */
+    u32 jit_engines;   /* a program's opt-in: bit id-1 per engine it enables (`bincfi jit enable`) */
+    u32 jit_req, jit_req_size; /* u32[]: return addresses of the engine's verified allocation calls */
+    u32 jit_ent, jit_ent_size; /* {u32 target, gate stub}[]: the entries at its allowed targets */
 };
-_Static_assert(sizeof(struct hdr) == 144, "binCFI header size");
+_Static_assert(sizeof(struct hdr) == 168, "binCFI header size");
 
 /* A generic-hook `syscall` site (rewrite/emit.py, the system-call site table), module offsets:
    the site, its translation, the return address of its call to __bincfi_syscall, and the
@@ -102,20 +108,26 @@ struct syssite { u32 site, xlat, ret, next; };
 
 /* K_ANON: executable memory a program mapped itself (JIT code): not instrumented, treated
    like an original module. K_FFI: memory libffi mapped for its closures' trampolines,
-   without PROT_EXEC: a branch there is interpreted (ffi_target), never run. */
-enum { K_FREE, K_REWRITTEN, K_ORIGINAL, K_VDSO, K_ANON, K_FFI };
+   without PROT_EXEC: a branch there is interpreted (ffi_target), never run. K_JIT: a JIT
+   engine's zone (rewrite/jit.py), made from a verified allocation site of one of its modules
+   in a process whose program enables the engine (jit_memory); only that engine's modules
+   may call into it (rt_dispatch, CLS_JCALL). */
+enum { K_FREE, K_REWRITTEN, K_ORIGINAL, K_VDSO, K_ANON, K_FFI, K_JIT };
 /* CLS_IJMP: an indirect jump the analysis could not label (not a tail call, not a jump-table
    dispatch) may reach either class: CALL first, then RET (docs/design.md, "Policy"). Tail
-   calls and jump-table dispatches use CLS_CALL. */
-enum { CLS_RET = 0, CLS_CALL = 1, CLS_IJMP = 2 };
+   calls and jump-table dispatches use CLS_CALL. CLS_JCALL: an engine module's indirect call
+   or tail call, CLS_CALL that may also enter its engine's zones. */
+enum { CLS_RET = 0, CLS_CALL = 1, CLS_IJMP = 2, CLS_JCALL = 3 };
+#define JIT_MARK (1UL << 63) /* rt_dispatch's result for a zone: go there natively */
 enum { MODE_WARN = 0, MODE_QUIET = 1, MODE_DENY = 2 };
 enum { FOLLOW_ON = 0, FOLLOW_WARN = 1, FOLLOW_OFF = 2 }; /* BINCFI_FOLLOW_EXEC */
 
 /* A GTT entry: absolute [lo, hi), load bias, the MTTs and the binCFI header (module-relative);
-   linked: its link page is filled (fill_link). */
+   linked: its link page is filled (fill_link); engine: a rewritten module's jit_engine, or a
+   zone's engine (K_JIT). */
 struct mod {
     u64 lo, hi, base;
-    u32 kind, mtt_ret, ret_log2, mtt_call, call_log2, hdr, linked, pad;
+    u32 kind, mtt_ret, ret_log2, mtt_call, call_log2, hdr, linked, engine;
 };
 
 #define MAXMODS 512
@@ -166,6 +178,8 @@ struct state {
     const char **argv;       /* ld.so run as the program: its argument vector (argc entries) */
     i64 argc;                /* and environment, for a static program run as glibc 2.34 */
     char **envp;             /* and later run one (rt_openat, static_main; LDR-15) */
+    u32 jit_engines;         /* the main program's opt-in (its header's jit_engines): engines */
+    u32 pad2;                /* whose modules may make and use JIT code in this process */
 };
 /* struct state is read-only except during an update; the last page of the area stays
    writable and holds the lock that serialises updates (ld.so's own hooks run under its load
@@ -449,7 +463,24 @@ static void mod_from_hdr(struct mod *m, u64 base, u64 lo, const struct hdr *h, u
     m->mtt_call = h->mtt_call;
     m->call_log2 = h->call_log2;
     m->hdr = (u32)hdr_vaddr;
-    m->linked = m->pad = 0;
+    m->linked = 0;
+    m->engine = h->jit_engine;
+}
+
+/* A JIT engine's module (header h, loaded at base) in a process whose program enables the
+   engine: the pages holding its entries (the header's jit_ent: the 5-byte jumps to the gate
+   stubs over its allowed targets, rewrite/jit.py) become executable, never writable. In every
+   other process they stay as the copy maps them, not executable, and the entries are inert.
+   Called once the whole image is mapped: the table is in the binCFI segment, mapped last, and
+   a mapping of the original code made after this would close the pages again (docs/cases.md
+   JIT-2). */
+static void jit_open(const struct state *s, u64 base, const struct hdr *h) {
+    if (!h->jit_engine || !((s->jit_engines >> (h->jit_engine - 1)) & 1)) return;
+    const u32 *ent = (const u32 *)(base + h->jit_ent);
+    for (u32 i = 0; i < h->jit_ent_size / 8; i++) {
+        u64 t = base + ent[2 * i], lo = t & ~(u64)(PAGE - 1), hi = (t + 4) & ~(u64)(PAGE - 1);
+        sc3(SYS_mprotect, lo, hi + PAGE - lo, PROT_READ | PROT_EXEC);
+    }
 }
 
 /* Write the dispatcher addresses and the loader's handlers into a rewritten module's link page,
@@ -469,6 +500,7 @@ static void fill_link(struct state *s, u64 page, u64 base) {
     p[1] = (u64)__bincfi_dispatch_call;
     p[2] = (u64)__bincfi_dispatch_ijmp;
     p[4] = (u64)__bincfi_sys_generic;
+    p[5] = (u64)__bincfi_dispatch_jcall;
     p[6] = (u64)__bincfi_child_init;
     p[10] = (u64)__bincfi_ss_entry;
     if (!(((const struct hdr *)__bincfi_header)->flags & FLAG_STATIC)) {
@@ -550,10 +582,20 @@ static u64 ffi_target(struct state *s, u64 target, u64 hi, u64 *r10) {
 }
 
 /* The cross-module lookup: translated target, or 0 for a violation. `r10` points at the
-   caller's saved %r10, which a libffi closure gets (ffi_target). */
-HID u64 rt_dispatch(u64 target, i64 cls, u64 *r10) {
+   caller's saved %r10, which a libffi closure gets (ffi_target). `caller`: the calling
+   routine's return address, in the module that branches. A zone is entered only by an
+   engine module's indirect call or tail call (CLS_JCALL) whose module belongs to the zone's
+   engine: the result is the zone address itself with bit 63 set, which tells the routine to
+   go there natively (lookup.s, BINCFI_JIT). */
+HID u64 rt_dispatch(u64 target, i64 cls, u64 *r10, u64 caller) {
     struct mod m;
     if (!find_mod(ST(), target, &m)) return 0; /* not in any module: heap, stack, unmapped */
+    if (m.kind == K_JIT) {
+        struct mod c;
+        if (cls != CLS_JCALL || !find_mod(ST(), caller, &c) || c.kind != K_REWRITTEN || c.engine != m.engine) return 0;
+        return target | JIT_MARK;
+    }
+    if (cls == CLS_JCALL) cls = CLS_CALL;
     if (m.kind == K_ORIGINAL || m.kind == K_ANON) return target; /* not instrumented; reported when mapped */
     if (m.kind == K_VDSO) return cls != CLS_RET ? vdso_tramp(ST(), target) : 0;
     if (m.kind == K_FFI) return cls != CLS_RET ? ffi_target(ST(), target, m.hi, r10) : 0;
@@ -636,7 +678,7 @@ static i64 store_open(struct state *s, const u8 *bid, i32 bidlen, char *path, st
     }
     name[k] = 0;
     u64 n = cat(path, 0, 640, s->store);
-    n = cat(path, n, 640, "/f9/");
+    n = cat(path, n, 640, "/f10/");
     cat(path, n, 640, name);
     i64 sfd = sc4(SYS_openat, AT_FDCWD, path, O_CLOEXEC, 0);
     if (sfd < 0) return 0;
@@ -734,6 +776,7 @@ HID i64 rt_openat(i64 dirfd, i64 path, i64 flags, i64 mode) {
     u8 bid[32];
     i32 bidlen;
     if (!read_elf(fd, &e, bid, &bidlen)) return fd;
+    int is_main = s->main_pending;
     if (s->main_pending && s->argv) {
         char copy[640];
         int cls = exec_class(s, fd, copy);
@@ -769,6 +812,12 @@ HID i64 rt_openat(i64 dirfd, i64 path, i64 flags, i64 mode) {
         end_update(&u);
     }
     if (e.kind == K_ORIGINAL) swap_in(s, fd, flags, bid, bidlen, &e);
+    if (is_main && e.kind == K_REWRITTEN) {
+        struct upd u;
+        begin_update(&u);
+        s->jit_engines = e.hdr.jit_engines;
+        end_update(&u);
+    }
     e.fd = (i32)fd;
     e.registered = 0;
     e.base = 0;
@@ -856,7 +905,7 @@ HID i64 rt_mmap(i64 addr, i64 len, i64 prot, i64 flags, i64 fd, i64 off) {
             m.hi = base + hi;
             m.base = base;
             m.kind = K_ORIGINAL;
-            m.mtt_ret = m.ret_log2 = m.mtt_call = m.call_log2 = m.hdr = m.linked = m.pad = 0;
+            m.mtt_ret = m.ret_log2 = m.mtt_call = m.call_log2 = m.hdr = m.linked = m.engine = 0;
         }
         add_mod(s, &m);
         e->registered = 1;
@@ -882,6 +931,9 @@ HID i64 rt_mmap(i64 addr, i64 len, i64 prot, i64 flags, i64 fd, i64 off) {
         if (link_off != ~0UL && (u64)off <= link_off && link_off + PAGE <= (u64)off + (u64)len)
             fill_link(s, base + link, base);
     }
+    /* The segment holding the binCFI header, the last one: the image is mapped. */
+    if (e->kind == K_REWRITTEN && l->vaddr <= e->hdr_vaddr && e->hdr_vaddr < l->vaddr + l->filesz)
+        jit_open(s, base, &e->hdr);
     end_update(&u);
     return r;
 }
@@ -1133,10 +1185,16 @@ static i64 exec_follow(struct state *s, const char *path, char *const *argv, cha
     return sc3(SYS_execve, path, argv, envp);
 }
 
-static int is_anon(u32 kind) { return kind == K_ANON || kind == K_FFI; }
+static int is_anon(u32 kind) { return kind == K_ANON || kind == K_FFI || kind == K_JIT; }
 
-/* Whether [lo, hi) overlaps a module's own pages (not K_ANON or K_FFI): under the update
-   lock, or ... */
+static i32 count_anon(const struct state *s) {
+    i32 n = 0;
+    for (i32 i = 0; i < s->nmods; i++) n += is_anon(s->mods[i].kind);
+    return n;
+}
+
+/* Whether [lo, hi) overlaps a module's own pages (not K_ANON, K_FFI or K_JIT: a zone's
+   protection is checked again whenever it gains PROT_EXEC): under the update lock, or ... */
 static int overlaps_locked(const struct state *s, u64 lo, u64 hi) {
     for (i32 i = 0; i < s->nmods; i++)
         if (!is_anon(s->mods[i].kind) && s->mods[i].lo < hi && lo < s->mods[i].hi) return 1;
@@ -1174,7 +1232,9 @@ static void add_exec_memory(struct state *s, u64 lo, u64 hi) {
 
 /* munmap, with the K_ANON and K_FFI entries in the range removed under the same lock: another
    thread's mmap can return the range as soon as it is unmapped, and its registration must
-   come after the removal, not before. */
+   come after the removal, not before. A zone (K_JIT) loses only the unmapped pages: what is
+   left of it on either side stays (with MAXMODS entries already, a right part is lost, and
+   calls into it are violations). */
 static void ss_unmapped(u64 lo, u64 hi);
 
 static i64 unmap(struct state *s, u64 lo, u64 len) {
@@ -1184,23 +1244,80 @@ static i64 unmap(struct state *s, u64 lo, u64 len) {
     begin_update(&u);
     i64 r = sc2(SYS_munmap, lo, len);
     if (r == 0) {
-        u64 hi = lo + len;
+        u64 hi = lo + ((len + PAGE - 1) & ~(u64)(PAGE - 1));
+        struct mod right = {0};
         i32 k = 0;
-        for (i32 i = 0; i < s->nmods; i++)
-            if (!(is_anon(s->mods[i].kind) && s->mods[i].lo < hi && lo < s->mods[i].hi)) s->mods[k++] = s->mods[i];
-        s->nanon -= s->nmods - k;
+        for (i32 i = 0; i < s->nmods; i++) {
+            struct mod m = s->mods[i];
+            if (!(is_anon(m.kind) && m.lo < hi && lo < m.hi)) {
+                s->mods[k++] = m;
+                continue;
+            }
+            if (m.kind != K_JIT) continue;
+            if (hi < m.hi) {
+                right = m;
+                right.lo = right.base = hi;
+            }
+            if (m.lo < lo) {
+                m.hi = lo;
+                s->mods[k++] = m;
+            }
+        }
         s->nmods = k;
+        if (right.hi) add_mod(s, &right); /* in order: the range between is empty now */
+        s->nanon = count_anon(s);
+    }
+    end_update(&u);
+    return r;
+}
+
+static u32 jit_requester(struct state *s, u64 site, i64 prot);
+
+/* A zone of `engine` over [lo, hi): merged with the zones of the same engine it overlaps or
+   touches; whatever else was registered there is gone (the mapping replaced it). */
+static void add_zone(struct state *s, u64 lo, u64 hi, u32 engine) {
+    for (i32 i = 0; i < s->nmods; i++) {
+        const struct mod *z = &s->mods[i];
+        if (z->kind == K_JIT && z->engine == engine && z->lo <= hi && lo <= z->hi) {
+            if (z->lo < lo) lo = z->lo;
+            if (z->hi > hi) hi = z->hi;
+        }
+    }
+    struct mod m = {lo, hi, lo, K_JIT, 0, 0, 0, 0, 0, 0, engine};
+    add_mod(s, &m);
+    s->nanon = count_anon(s);
+}
+
+/* Executable memory from an engine's allocator: made and registered as a zone under the
+   update lock, as ffi_memory does, so a call into it never finds it half registered. With
+   the GTT full, refused before it is made. */
+static i64 jit_memory(struct state *s, i64 nr, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5, i64 a6, u32 engine) {
+    struct upd u;
+    begin_update(&u);
+    if (s->nmods >= MAXMODS - 1) {
+        end_update(&u);
+        say("denied: JIT memory (too many modules and zones)", "", "");
+        return -ENOMEM;
+    }
+    i64 r = sc6(nr, a1, a2, a3, a4, a5, a6);
+    if ((u64)r <= (u64)-4096) {
+        u64 at = nr == SYS_mmap ? (u64)r : (u64)a1;
+        add_zone(s, at & ~(u64)(PAGE - 1), (at + (u64)a2 + PAGE - 1) & ~(u64)(PAGE - 1), engine);
     }
     end_update(&u);
     return r;
 }
 
 /* Executable memory the program makes itself (mmap, mprotect with PROT_EXEC), outside the
-   modules: refused in deny mode (-EACCES); otherwise made, registered as K_ANON and
-   reported once. A module's own pages (overlapping a GTT entry) are left alone. */
-static i64 exec_memory(struct state *s, i64 nr, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5, i64 a6) {
+   modules: a zone if a JIT engine's verified allocator asks for it in a process that enables
+   the engine (jit_requester); otherwise refused in deny mode (-EACCES), or made, registered
+   as K_ANON and reported once. A module's own pages (overlapping a GTT entry) are left
+   alone. `site`: see jit_requester. */
+static i64 exec_memory(struct state *s, i64 nr, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5, i64 a6, u64 site) {
     int fixed = nr != SYS_mmap || (a4 & 0x10 /* MAP_FIXED */);
     if (fixed && overlaps_module(s, (u64)a1, (u64)a1 + (u64)a2)) return sc6(nr, a1, a2, a3, a4, a5, a6);
+    u32 engine = s->jit_engines ? jit_requester(s, site, a3) : 0;
+    if (engine) return jit_memory(s, nr, a1, a2, a3, a4, a5, a6, engine);
     if (s->mode == MODE_DENY) {
         say("denied: executable memory outside any module (CFI cannot check code there)", "", "");
         return -EACCES;
@@ -1233,7 +1350,7 @@ static i64 sigaction_hook(struct state *s, i64 sig, const u64 *act, u64 *oldact,
     int tracked = sig > 0 && sig <= 64;
     if (act && act[0] > 1 /* not SIG_DFL or SIG_IGN */ && !(act[0] >> 63)) {
         orig = act[0];
-        xlat = rt_dispatch(orig, CLS_CALL, &r10);
+        xlat = rt_dispatch(orig, CLS_CALL, &r10, 0);
         if (!xlat) violation("signal handler", "", orig);
         memcpy(k, act, sizeof k);
         k[0] = tracked ? (u64)__bincfi_sig_tramp : xlat; /* untracked: the kernel refuses it */
@@ -1275,6 +1392,7 @@ static i64 sigaction_hook(struct state *s, i64 sig, const u64 *act, u64 *oldact,
 enum {
     SS_SSP = 0, SS_TWIN = 8, SS_PEND = 16, SS_SAVED = 24, SS_LO = 32, SS_HI = 40,
     SS_OWNER = 48, SS_SELF = 56, SS_SIZE = 64, SS_MASK = 72, SS_MKCTX = 80,
+    SS_ZLO = 88, SS_ZHI = 96, SS_ZENG = 104, /* the zone a JIT gate last found (op 9) */
 };
 /* Bit 63: a signal frame's words (its token, the pending switch it saved); no return address
    has it. A restore token is (its address + 8) | 1, as CET's: where a stack was left. */
@@ -1293,6 +1411,32 @@ static inline u64 gs_get(u64 off) {
     return v;
 }
 static inline void gs_set(u64 off, u64 v) { __asm__ volatile("mov %0, %%gs:(%1)" ::"r"(v), "r"(off) : "memory"); }
+
+/* The engine whose verified allocation site asks for executable memory now, or 0. `site`:
+   the return address of the hooked `syscall`'s call, in the module that makes the system call
+   (libc's mmap or mprotect). The first shadow stack entry outside that module must be the
+   return address of one of the calls rewrite/jit.py verified (the header's jit_req) in a
+   module whose engine the program enables, and PROT_WRITE comes with PROT_EXEC only for an
+   engine whose memory may be both (pcre2). Only the engine's own allocator creates zones:
+   not any mmap in its module, and nothing reached through a module in between. */
+static u32 jit_requester(struct state *s, u64 site, i64 prot) {
+    struct mod sm, m;
+    if (!find_mod(s, site, &sm) || sm.kind != K_REWRITTEN) return 0;
+    u64 ssp = gs_get(SS_SSP), hi = gs_get(SS_HI);
+    for (i32 k = 0; k < 16 && ssp + 8 * (u64)k < hi - 8; k++) {
+        u64 r = *(const u64 *)(ssp + 8 * (u64)k);
+        if (!find_mod(s, r, &m)) return 0; /* a token, or no module */
+        if (m.kind == K_REWRITTEN && m.base == sm.base) continue;
+        if (m.kind != K_REWRITTEN || !m.hdr || !m.engine || !((s->jit_engines >> (m.engine - 1)) & 1)) return 0;
+        const struct hdr *h = (const struct hdr *)(m.base + m.hdr);
+        if ((prot & PROT_WRITE) && !(h->flags & FLAG_JIT_RWX)) return 0;
+        const u32 *req = (const u32 *)(m.base + h->jit_req);
+        for (u32 i = 0; i < h->jit_req_size / 4; i++)
+            if (m.base + req[i] == r) return m.engine;
+        return 0;
+    }
+    return 0;
+}
 static inline u64 rd(u64 a) { return *(volatile u64 *)a; }
 static inline void wr(u64 a, u64 v) { *(volatile u64 *)a = v; }
 
@@ -1675,7 +1819,7 @@ static void ss_eh_return(u64 *sp) {
 static void ss_makecontext(u64 *ucp) {
     u64 sp = ucp[UC_RSP / 8], ret = rd(sp);
     u64 key = ucp[UC_SS_SP / 8], keysize = ucp[UC_SS_SIZE / 8];
-    u64 x = rt_dispatch(ret, CLS_RET, 0);
+    u64 x = rt_dispatch(ret, CLS_RET, 0, 0);
     if (!x) {
         ss_event("makecontext: no translation for the return to ", ret);
         return;
@@ -1748,6 +1892,20 @@ HID void rt_ss_hook(u64 op, u64 a1, u64 a2, u64 *sp) {
     case 6: /* P9 */
         ss_eh_return(sp);
         break;
+    case 9: { /* a JIT gate's slow check (lookup.s __bincfi_jit_gate): the zone of engine a2
+                 holding a1, the caller's return address, goes into the thread's cache; the gate
+                 checks again. A cache can outlive its zone's munmap: only JIT code calls an
+                 allowed target's original address (translated code calls its translation),
+                 so a stale cache accepts a wrong a1 only if another engine's zone now lies
+                 there, with two engines enabled in one process. */
+        struct mod m;
+        if (find_mod(ST(), a1, &m) && m.kind == K_JIT && m.engine == a2) {
+            gs_set(SS_ZLO, m.lo);
+            gs_set(SS_ZHI, m.hi);
+            gs_set(SS_ZENG, a2);
+        }
+        break;
+    }
     case 7: { /* P2: a longjmp to another stack, or to no shadow stack address */
         u64 pend = gs_get(SS_PEND);
         gs_set(SS_PEND, 0);
@@ -1866,7 +2024,7 @@ HID struct sig_entry rt_sig_enter(i64 sig, u64 *uc) {
             if (read_end(s, q)) break;
         }
     if (!e.handler) violation("signal delivery", " without a handler", (u64)sig);
-    u64 restorer = uc[-1], rx = rt_dispatch(restorer, CLS_RET, 0);
+    u64 restorer = uc[-1], rx = rt_dispatch(restorer, CLS_RET, 0, 0);
     if (!rx) violation("signal restorer", "", restorer);
     u64 ssp = gs_get(SS_SSP), tw = gs_get(SS_TWIN);
     gs_set(SS_SSP, ssp - 24); /* first: a signal while the frame is written goes below it */
@@ -1912,6 +2070,7 @@ HID void rt_sigreturn_fix(u64 *uc) {
         return;
     }
     if (found && (m.kind == K_ORIGINAL || m.kind == K_ANON)) return;
+    if (found && m.kind == K_JIT) violation("rt_sigreturn", " into JIT code", *rip); /* no v1 engine does it */
     if (!found || m.kind != K_REWRITTEN) violation("rt_sigreturn", " to an address outside every module's code", *rip);
     if (m.hdr && *rip - m.base >= ((const struct hdr *)(m.base + m.hdr))->segment)
         violation("rt_sigreturn", " to a translated address the kernel did not save", *rip);
@@ -1957,7 +2116,7 @@ HID const u64 rt_followed[6] = {FOLLOWED_WORD(0), FOLLOWED_WORD(1), FOLLOWED_WOR
    (it is no address, length or descriptor, and no error number). */
 #define RT_PASS (-4096L)
 
-HID i64 rt_syscall(i64 nr, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5, i64 a6) {
+HID i64 rt_syscall(i64 nr, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5, i64 a6, u64 site) {
     struct state *s = ST();
     switch (nr) {
     case SYS_rt_sigaction:
@@ -1992,11 +2151,11 @@ HID i64 rt_syscall(i64 nr, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5, i64 a6) {
             if (a3 & PROT_EXEC) return ffi_memory(s, a1, a2, a3, a4, a5, a6);
             return sc6(nr, a1, a2, a3, a4, a5, a6); /* without MAP_FFI */
         }
-        if (a3 & PROT_EXEC) return exec_memory(s, nr, a1, a2, a3, a4, a5, a6);
+        if (a3 & PROT_EXEC) return exec_memory(s, nr, a1, a2, a3, a4, a5, a6, site);
         break;
     case SYS_mprotect:
     case SYS_pkey_mprotect:
-        if (a3 & PROT_EXEC) return exec_memory(s, nr, a1, a2, a3, a4, a5, a6);
+        if (a3 & PROT_EXEC) return exec_memory(s, nr, a1, a2, a3, a4, a5, a6, site);
         break;
     case SYS_munmap: {
         return unmap(s, (u64)a1, (u64)a2);
@@ -2109,7 +2268,7 @@ static void register_mapped(struct state *s, u64 base, const u8 *ph, u64 phnum, 
     m.base = base;
     m.kind = kind;
     if (kind == K_VDSO) s->vdso_lo = m.lo, s->vdso_hi = m.hi;
-    m.mtt_ret = m.ret_log2 = m.mtt_call = m.call_log2 = m.hdr = m.linked = m.pad = 0;
+    m.mtt_ret = m.ret_log2 = m.mtt_call = m.call_log2 = m.hdr = m.linked = m.engine = 0;
     add_mod(s, &m);
 }
 
@@ -2228,6 +2387,7 @@ HID u64 *rt_init(u64 *sp) {
     s->main[0] = 0;
     s->follow = FOLLOW_ON;
     s->main_pending = s->anon_warned = s->nanon = 0;
+    s->jit_engines = 0;
     s->nvdso = 0;
     s->vdso_lo = s->vdso_hi = 0;
     s->argv0_slot = 0;
@@ -2328,6 +2488,11 @@ HID u64 *rt_init(u64 *sp) {
                 reserve_holes(mbase, ph, phnum);
                 register_mapped(s, mbase, ph, phnum, K_ORIGINAL);
                 struct mod mm;
+                if (find_mod(s, phdr, &mm) && mm.kind == K_REWRITTEN && mm.hdr) {
+                    const struct hdr *mh = (const struct hdr *)(mm.base + mm.hdr);
+                    s->jit_engines = mh->jit_engines;
+                    jit_open(s, mm.base, mh); /* the program may be an engine itself (python3.12) */
+                }
                 if (find_mod(s, phdr, &mm) && mm.kind == K_ORIGINAL) {
                     struct fdent fe;
                     cat(fe.path, 0, sizeof fe.path, execfn);

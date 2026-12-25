@@ -23,10 +23,11 @@ binCFI is a new implementation, written from the published paper and this reposi
 ## Project Structure
 
 ```
-src/bincfi/      the tool: cli.py, store.py, deploy.py, elf/ (reader, writer), disasm/, analysis/ (anchors: M5d shadow stack hooks), rewrite/ (emit, mtt, assemble, rewriter, ldso, libffi, ehframe: translated FDEs and LSDAs, rseq: translated rseq descriptors), runtime/ (lookup.s; ldso/rt.c + rt.s: the loader's runtime), daemon/ (later)
+src/bincfi/      the tool: cli.py, store.py, deploy.py, elf/ (reader, writer), disasm/, analysis/ (anchors: M5d shadow stack hooks), rewrite/ (emit, mtt, assemble, rewriter, ldso, libffi, ehframe: translated FDEs and LSDAs, rseq: translated rseq descriptors, jit: JIT engines' identification, allowed sets and entries), runtime/ (lookup.s; ldso/rt.c + rt.s: the loader's runtime), daemon/ (later)
 tests/unit/      unit tests
 tests/e2e/       harness.py (run original vs rewritten, hash originals) and end-to-end tests; test_shadow_stack.py + shadow_stack.cc (M5d: longjmp, signals, contexts and coroutines, threads, vfork, exceptions, cancellation; strict returns, the debug loader reports unfollowed switches)
                  test_kernel_interfaces.py: every way a code address passes between a process and the kernel (docs/syscalls.md §0, cases A1–A12 and B1–B6)
+                 test_jit.py: JIT engines (stand-ins of PCRE2 and CPython's perf trampolines, whole process: zones, gates, opt-in, violations)
 tests/analysis/  ground-truth tests (corpus .gt builds, libc6-dbg, debuginfod symbols); helper in tests/groundtruth.py
 tests/security/  hijack tests: corrupted pointers must end in a CFI violation (within and across modules)
 tests/modcheck/  the instrumented loader: dlopen/dlclose, warn/quiet/deny, store checks, wrong loader, PT_INTERP
@@ -76,7 +77,8 @@ uv run bincfi --help             # the CLI
 uv run bincfi analyze /usr/bin/ls [-o ls.json]   # M1: disassembly, targets by class, jump tables
 uv run bincfi rewrite /usr/bin/ls -o /tmp/ls.cfi [--prewarm] [--keep-asm DIR] [--loader PATH] [--relax SITE]
                                  # executables get PT_INTERP /lib64/ld-bincfi64.so.2: they run as ./ls.cfi. A copy's original code is
-                                 # not executable: it runs only under the binCFI loader, among rewritten modules (format 9)
+                                 # not executable: it runs only under the binCFI loader, among rewritten modules (format 10; a JIT
+                                 # engine's copy has 5-byte entries, opened only in opted-in processes: docs/design.md "JIT engines")
                                  # (--prewarm: also rewrite what it loads into the store; otherwise a note names what is missing)
 uv run bincfi rewrite /lib64/ld-linux-x86-64.so.2 -o /tmp/ld.so.cfi   # the instrumented loader (or: sudo .venv/bin/bincfi install-loader)
 uv run bincfi rewrite /lib64/ld-linux-x86-64.so.2 -o /tmp/ld.dbg --debug-options   # internal: a loader that honours BINCFI_DEBUG_SS=1:
@@ -90,6 +92,8 @@ uv run bincfi audit /usr/bin/ls                  # which modules the store has
 uv run bincfi prewarm /usr/bin/perl --manifest perl [--store DIR] [-j N]   # rewrite everything a program loads (deps, NSS, libgcc_s, manifests) into the store
 uv run bincfi sites FILE [--all] [--site ADDR]   # a rewritten file's indirect-branch sites: label, policy, evidence, relaxed
 uv run bincfi override add|remove|list ORIGINAL [SITE...] [--reason TEXT]   # relax a mislabelled jump to CALL-then-RET (store copy patched by rename)
+uv run bincfi jit enable|disable|status [PROG] [ENGINE...] [--store DIR]   # opt a program in to its JIT engines (pcre2, cpython-perf):
+                                 # a record under <store>/jit/ and a word in its store copy's header; launching is unchanged
 uv run scripts/coreutils_check.py   # coreutils make check, whole-process; builds coreutils 9.4 under ~/.cache/bincfi
 uv run scripts/libstdcxx_check.py [--filter REGEX] [--libs-only] [--launch loader|direct|both]   # libstdc++'s test suite (GCC 13.3.0), each test original vs whole-process deny mode; ~10 min first run, ~3 min after
 uv run scripts/fetch_debuginfo.py $(dpkg -L coreutils | grep /usr/bin/)   # debug symbols for ground-truth tests

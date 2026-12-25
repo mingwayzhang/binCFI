@@ -82,6 +82,7 @@ __bincfi_sig_tramp:
 	mov	%rax, %rdi
 	mov	$\cls, %esi
 	lea	16(%rbp), %rdx			# the saved %r10
+	mov	56(%rbp), %rcx			# the calling routine's return address
 	call	rt_dispatch
 	mov	%rbp, %rsp
 	.cfi_def_cfa_register rsp
@@ -92,6 +93,7 @@ __bincfi_sig_tramp:
 	BINCFI_DISPATCH __bincfi_dispatch_ret, 0
 	BINCFI_DISPATCH __bincfi_dispatch_call, 1
 	BINCFI_DISPATCH __bincfi_dispatch_ijmp, 2
+	BINCFI_DISPATCH __bincfi_dispatch_jcall, 3	# a JIT engine module's icall and tail (lookup.s)
 
 # vDSO trampolines (rt.c vdso_tramp): a call or jump from rewritten code to the vDSO's
 # function i goes to trampoline i instead (16 bytes apart, rt.c NVDSO and VDSO_STRIDE). It
@@ -225,7 +227,7 @@ __bincfi_sys_plain:
 	mov	%rsp, %rbp
 	.cfi_def_cfa_register rbp
 	and	$-16, %rsp
-	sub	$8, %rsp
+	pushq	64(%rbp)			# the site's return address (rt.c jit_requester)
 	push	%r9				# a6, on the stack
 	mov	%r8, %r9
 	mov	%r10, %r8
