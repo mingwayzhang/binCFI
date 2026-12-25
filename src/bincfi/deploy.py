@@ -32,12 +32,160 @@ def interpreter_for(image: ElfImage, loader: str | os.PathLike = LOADER) -> str 
     return None
 
 
-def launch(program: Path, args: list[str], loader: Path, root: Path) -> tuple[Path, list[str]]:
+def launch(
+    program: str | os.PathLike, args: list[str], loader: Path, root: Path, argv0: str | None = None
+) -> tuple[Path, list[str]]:
     """How `bincfi run` starts `program`: (file to execute, argv): the binCFI loader, which
-    swaps in store copies as it opens the program and its libraries. A static program is
-    re-executed by glibc's loader by its path; the binCFI loader's execve runs its store copy
-    instead, or applies the mode (docs/cases.md LDR-4). `root` is kept for callers."""
-    return loader, [str(loader), str(program), *args]
+    swaps in store copies as it opens the program and its libraries. `program` is started as
+    execvp would start it (`exec_plan`): a `#!` script through its interpreter, a file that is
+    neither ELF nor a script through /bin/sh (docs/cases.md DEP-5). The ELF program gets
+    `argv0` (default: `program`) as its argv[0], through the loader's `--argv0` when it is not
+    the path the loader opens. A static program is re-executed by glibc's loader by its path;
+    the binCFI loader's execve runs its store copy instead, or applies the mode (docs/cases.md
+    LDR-4). `root` is kept for callers."""
+    file, argv = exec_plan(os.fspath(program), args, argv0)
+    head = [str(loader)] if argv[0] == file else [str(loader), "--argv0", argv[0]]
+    return loader, [*head, file, *argv[1:]]
+
+
+# -- starting a program as execve and execvp would (docs/cases.md DEP-5) -------------------
+
+SCRIPT_HEAD = 256  # BINPRM_BUF_SIZE: the bytes the kernel reads of a file to find `#!`
+SCRIPT_DEPTH = 4  # interpreters that are scripts themselves, before the kernel's ELOOP
+SHELL = "/bin/sh"  # what execvp runs a file with that is neither ELF nor `#!` (_PATH_BSHELL)
+ELF_MAGIC = b"\x7fELF"
+
+
+def shebang(head: bytes) -> tuple[str, str | None] | None:
+    """The interpreter and its optional argument named by `head`, a file's first bytes, parsed
+    as Linux parses them (fs/binfmt_script.c): None if it does not start with `#!`. The line
+    ends at the first newline within 256 bytes. Spaces and tabs around it are dropped; the
+    interpreter is its first word (up to a space, tab or NUL), and the rest, from the next
+    non-blank character, is ONE argument (nothing is split or unquoted; a NUL ends it). A
+    carriage return is kept, as by the kernel, so a CRLF script names "/bin/sh\\r". Raises
+    ValueError (the kernel's ENOEXEC) for a line with no interpreter, or one whose name runs
+    past the 256 bytes."""
+    if head[:2] != b"#!":
+        return None
+    buf = head[:SCRIPT_HEAD].ljust(SCRIPT_HEAD, b"\0")
+    last = SCRIPT_HEAD - 1  # the kernel's buf_end: an inclusive bound, as in its loops below
+
+    def non_blank(i: int, j: int) -> int | None:
+        return next((k for k in range(i, j + 1) if buf[k] not in b" \t"), None)
+
+    def terminator(i: int, j: int) -> int | None:
+        return next((k for k in range(i, j + 1) if buf[k] in b" \t\0"), None)
+
+    end = buf.find(b"\n", 0, SCRIPT_HEAD)
+    if end < 0:
+        start = non_blank(2, last)
+        if start is None or terminator(start, last) is None:
+            raise ValueError("no interpreter, or its name does not fit in the first 256 bytes")
+        end = last
+    while buf[end - 1] in b" \t":
+        end -= 1
+    name = non_blank(2, end)
+    if name is None or name == end:
+        raise ValueError("no interpreter")
+    sep = terminator(name, end)
+    arg = None
+    if sep is not None and sep < end and buf[sep] != 0:
+        start = non_blank(sep, end)
+        arg = buf[start:end].split(b"\0", 1)[0]
+    interp = buf[name : sep if sep is not None and sep < end else end].split(b"\0", 1)[0]
+    return os.fsdecode(interp), (os.fsdecode(arg) if arg is not None else None)
+
+
+def _openable_path(path: str) -> str:
+    """`path` as the loader must be given it: with a slash, since ld.so looks a bare name up
+    in the library path, and not starting with `-`, which it would take for an option."""
+    return path if "/" in path and not path.startswith("-") else "./" + path
+
+
+def exec_plan(program: str, args: list[str], argv0: str | None = None) -> tuple[str, list[str]]:
+    """(the ELF file, its argv) that execvp(program, [argv0 or program, *args]) ends up
+    running, `program` being a path (a name from PATH is resolved by the caller, as execvp
+    does). A `#!` script runs its interpreter with argv [interpreter, (argument), script,
+    args...], argv[0] dropped, as the kernel does; an interpreter that is a script itself is
+    followed the same way, up to `SCRIPT_DEPTH` levels. A file the kernel cannot execute
+    (ENOEXEC: neither ELF nor `#!`, or an interpreter that is neither) runs as [/bin/sh,
+    program, args...], as execvp does. The scripts and interpreters must be executable, as
+    the kernel requires; an ELF program named directly need not be (the loader opens it).
+    Raises OSError with the kernel's errno: ENOENT for a missing program or interpreter
+    ("bad interpreter"), EACCES, ELOOP. The file returned contains a slash (`_openable_path`)."""
+    import errno
+
+    argv = [program if argv0 is None else argv0, *args]
+    file = program
+    for depth in range(SCRIPT_DEPTH + 1):
+        try:
+            with open(file, "rb") as f:
+                head = f.read(SCRIPT_HEAD)
+        except OSError as exc:
+            if depth == 0:
+                raise
+            raise OSError(exc.errno, f"bad interpreter: {exc.strerror}", file) from None
+        if depth and not os.access(file, os.X_OK):
+            raise OSError(errno.EACCES, "bad interpreter: Permission denied", file)
+        if head[:4] == ELF_MAGIC:
+            return _openable_path(file), argv
+        try:
+            line = shebang(head)
+        except ValueError:
+            line = None
+        if line is None:  # ENOEXEC: execvp runs the program with the shell
+            if file == SHELL:
+                raise OSError(errno.ENOEXEC, "Exec format error", file)
+            return exec_plan(SHELL, [program, *args])
+        if not os.access(file, os.X_OK):
+            raise OSError(errno.EACCES, "Permission denied", file)
+        name, arg = line
+        argv = [name, *([arg] if arg is not None else []), file, *argv[1:]]
+        file = name
+    raise OSError(errno.ELOOP, "too many levels of #! interpreters", program)
+
+
+def _env_command(words: list[str]) -> str | None:
+    """The program `env WORDS` runs (GNU coreutils' env): after its options and NAME=VALUE
+    assignments; `-S` splits its string into words (`#!/usr/bin/env -S python3 -u`)."""
+    words = " ".join(words).split()
+    i = 0
+    while i < len(words):
+        w = words[i]
+        if w == "--":
+            return words[i + 1] if i + 1 < len(words) else None
+        if w in ("-u", "--unset", "-C", "--chdir"):
+            i += 2
+            continue
+        if w.startswith("-") or "=" in w:
+            i += 1
+            continue
+        return w
+    return None
+
+
+def script_programs(program: str | os.PathLike) -> list[Path]:
+    """The ELF programs that running `program` starts if it is a script: the interpreter it
+    ends at (`exec_plan`) and, when that is `env`, the command env runs, looked up in PATH
+    (and its own interpreters if it is a script too). [] for an ELF program, a file that is
+    not there, or one that cannot be run."""
+    import shutil
+
+    path = os.fspath(program)
+    try:
+        with open(path, "rb") as f:
+            if f.read(4) == ELF_MAGIC:
+                return []
+        file, argv = exec_plan(path, [])
+    except OSError:
+        return []
+    out = [Path(file)]
+    if Path(file).name == "env":
+        name = _env_command(argv[1 : argv.index(path)] if path in argv else argv[1:])
+        found = shutil.which(name) if name else None
+        if found:
+            out += script_programs(found) or [Path(found)]
+    return out
 
 
 def install_loader(dest: Path = LOADER, source: Path = SYSTEM_LOADER, **rewrite_options) -> Path:
@@ -328,13 +476,15 @@ class PrewarmEntry:
 
 def prewarm_modules(programs: Iterable[Path], manifest: Iterable[Path] = ()) -> list[tuple[str, Path | None]]:
     """The programs, the modules each needs (`ld.so --list`), the manifest's modules and
-    theirs: (name, path or None if not found), without repeats.
+    theirs: (name, path or None if not found), without repeats. A `#!` script stands for the
+    programs it runs (`script_programs`: its interpreter; for `env`, the command).
 
     A needed name that the search path does not resolve is satisfied by a module of the set
     whose soname it is (DEP-4): the loader takes an already loaded object with that soname, so
     a plugin may need its sibling by soname alone (RHEL 8's python3 hawkey/test/_hawkey_test.so
     needs `_hawkey.so`, which `import hawkey` has loaded)."""
     out: dict[str, tuple[str, Path | None]] = {}
+    programs = [run for p in programs for run in script_programs(p) or [Path(p)]]  # a script: its interpreters (DEP-5)
     for top in [*programs, *manifest]:
         top = Path(top)
         for name, path in [(top.name, top if top.exists() else None), *(dependencies(top) if top.exists() else [])]:

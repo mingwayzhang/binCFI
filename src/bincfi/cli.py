@@ -141,7 +141,16 @@ def cmd_run(args: argparse.Namespace) -> int:
     env = dict(os.environ)
     if args.store is not None:
         env["BINCFI_STORE"] = str(args.store.resolve())
-    file, argv = deploy.launch(Path(prog), args.args, loader, _store_root(args))
+    # Started as execvp would: argv[0] as typed, a script through its interpreter (DEP-5).
+    try:
+        file, argv = deploy.launch(prog, args.args, loader, _store_root(args), argv0=args.program)
+    except OSError as exc:
+        import errno
+
+        name = exc.filename if exc.filename and exc.filename.isprintable() else repr(exc.filename)  # "/bin/sh\r"
+        what = f"{name}: " if exc.filename and exc.filename != prog else ""
+        print(f"bincfi: {args.program}: {what}{exc.strerror}", file=sys.stderr)
+        return 127 if exc.errno == errno.ENOENT else 126
     if not loader.exists():
         print(f"bincfi: {loader} is not installed: run `sudo bincfi install-loader`, or pass --loader", file=sys.stderr)
         return 2
@@ -269,7 +278,10 @@ def cmd_audit(args: argparse.Namespace) -> int:
     from bincfi import deploy
 
     root = _store_root(args)
-    entries = deploy.audit(args.program, root)
+    runs = deploy.script_programs(args.program)
+    if runs:
+        print(f"{args.program}: a script, run by {' and '.join(map(str, runs))}")
+    entries = [e for prog in runs or [args.program] for e in deploy.audit(prog, root)]
     width = max(len(e.name) for e in entries)
     for e in entries:
         print(f"{e.name:<{width}}  {e.status:<12}  {e.path or ''}")
@@ -283,7 +295,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
     engines = store.read_jit(root, args.program)
     if engines:
         print(f"JIT engines enabled: {', '.join(engines)} (bincfi jit status {args.program})")
-    for note in deploy.jit_notes([args.program], root):
+    for note in deploy.jit_notes(runs or [args.program], root):
         print(note)
     return 1 if missing or not loader_ok else 0
 
@@ -305,6 +317,9 @@ def cmd_prewarm(args: argparse.Namespace) -> int:
         detail = f"  ({e.seconds:.1f} s)" if e.status == "rewritten" else (f"  {e.error}" if e.error else "")
         print(f"  {e.status:<11s} {where}{detail}", flush=True)
 
+    for prog in args.programs:
+        if runs := deploy.script_programs(prog):
+            print(f"  script      {prog}: run by {' and '.join(map(str, runs))}")
     entries = deploy.prewarm(
         args.programs,
         root,
@@ -322,7 +337,7 @@ def cmd_prewarm(args: argparse.Namespace) -> int:
     )
     if not deploy.LOADER.exists():
         print(f"note: the binCFI loader {deploy.LOADER} is not installed (sudo bincfi install-loader)")
-    for note in deploy.jit_notes(args.programs, root):
+    for note in deploy.jit_notes([r for p in args.programs for r in deploy.script_programs(p) or [p]], root):
         print(note)
     return 0 if all(e.ok for e in entries) else 1
 

@@ -2073,6 +2073,32 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   root's app suite.
 - **Commit:** 4c74ccc.
 
+### DEP-5 `bincfi run` on a `#!` script, or on `./prog`
+- **Where:** any script (`bincfi run zcat f.gz`, `bincfi run ./deploy.sh`; this system has 238
+  scripts in /usr/bin), and any program named by a relative path (`bincfi run ./a.out`). Found
+  by an independent coverage suite (zcat, zgrep, zdiff, xzgrep).
+- **Symptom:** "error while loading shared libraries: zcat: invalid ELF header" (exit 127):
+  `launch` handed the file to the loader, which is ld.so running a program, and ld.so takes
+  only ELF files (the system's ld.so refuses a script the same way). The kernel's `#!`
+  handling never ran, because nothing called execve on the script. `./a.out` became `a.out`
+  (`Path` normalises it), a name ld.so looks up in the library path: "cannot open shared
+  object file".
+- **Fix:** `deploy.launch` starts the program as execvp would (`exec_plan`): a `#!` line parsed
+  as fs/binfmt_script.c parses it (256 bytes, the interpreter and one optional argument, a
+  carriage return kept), nested interpreters followed up to the kernel's depth, the kernel's
+  errors (ENOENT "bad interpreter", EACCES, ELOOP), and execvp's `/bin/sh` fallback for a file
+  that is neither. The loader opens a path with a slash; argv[0] is what the user typed, through
+  the loader's `--argv0`. `prewarm` and `audit` take a script for the programs it runs: its
+  interpreter, and for `env` the command it runs (`script_programs`).
+- **Why:** a protected parent's exec of a script was already followed this way (syscalls.md
+  §3); the first program of a process now gets the same rules, which are the kernel's own, not
+  a guess about scripts.
+- **Test:** `test_scripts.py`: each first-line shape is run by the kernel through an
+  argv-printing interpreter and compared with `exec_plan`; nested interpreters, the errors and
+  the shell fallback; a script and `./prog` run whole-process in deny mode; prewarm and audit
+  of a script.
+- **Commit:** (this change).
+
 ## Toolchains and distributions (M5e)
 
 ### TC-1 GCC 7 does not know `-fcf-protection`

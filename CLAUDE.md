@@ -87,7 +87,7 @@ uv run bincfi rewrite /lib64/ld-linux-x86-64.so.2 -o /tmp/ld.dbg --debug-options
                                  # reports shadow stack switches it does not follow (not under AT_SECURE; banner on stderr)
 sudo bincfi install-loader [--if-stale] [--apt-hook]   # install /lib64/ld-bincfi64.so.2; --apt-hook: reinstall after libc6 upgrades (needs a root-owned bincfi)
 uv run bincfi store put /lib/x86_64-linux-gnu/libc.so.6 [--store DIR]   # rewritten copy into the store (default ~/.cache/bincfi/store)
-BINCFI_STORE=DIR /tmp/ld.so.cfi /usr/bin/ls      # whole process under binCFI (or: bincfi run --loader /tmp/ld.so.cfi ls)
+BINCFI_STORE=DIR /tmp/ld.so.cfi /usr/bin/ls      # whole process under binCFI (or: bincfi run --loader /tmp/ld.so.cfi ls; scripts too: bincfi run ./x.sh)
                                  # children are followed (BINCFI_FOLLOW_EXEC=follow|warn|off); BINCFI_UNINSTRUMENTED=warn|quiet|deny
                                  # store copies of executables also run directly: "$(bincfi store path PROG | cut -d' ' -f2)" args
 uv run bincfi audit /usr/bin/ls                  # which modules the store has

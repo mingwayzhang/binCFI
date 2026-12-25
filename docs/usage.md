@@ -147,6 +147,13 @@ bincfi run head -1 /etc/hostname
 
 `rewrite --prewarm` stores the libraries but not the program itself, because its copy is the file you named with `-o`. `bincfi run sort` therefore needs `bincfi prewarm /usr/bin/sort` as well.
 
+`bincfi run` starts a program the way a shell does (`execvp`): a name is looked up in `PATH`, and the program sees `argv[0]` as you typed it. **Scripts** work too: a `#!` script runs its interpreter protected, with the arguments the kernel would give it (the interpreter, its one optional argument, the script, your arguments), even when the interpreter is itself a script; a file that is neither a program nor a `#!` script runs under `/bin/sh`. `prewarm` and `audit` take a script for the programs it runs: its interpreter, and for `#!/usr/bin/env NAME` also `NAME` from `PATH`:
+
+```bash
+bincfi prewarm ./deploy.sh          # prewarms /bin/sh (dash) and what it loads
+bincfi run ./deploy.sh --dry-run
+```
+
 **Libraries loaded with `dlopen`** don't appear in a program's dependency list, so `prewarm` also follows manifests:
 
 - By default it includes what glibc loads itself: the NSS modules named in `/etc/nsswitch.conf`, and libgcc_s.
@@ -376,7 +383,7 @@ rm -rf ~/.cache/bincfi                           # your store (and the test cach
 | `sudo bincfi install-loader [--if-stale] [--apt-hook]` | Install or refresh `/lib64/ld-bincfi64.so.2`; optionally the apt hook. |
 | `bincfi rewrite PROG -o OUT [--prewarm]` | Write a protected copy of a program, which runs as `./OUT`. |
 | `bincfi prewarm PROG... [--manifest NAME\|FILE]` | Rewrite programs and everything they load into the store. |
-| `bincfi run PROG [ARGS]` | Run an installed program with store copies. |
+| `bincfi run PROG [ARGS]` | Run an installed program or a `#!` script with store copies. |
 | `bincfi audit PROG` | Show which of a program's modules the store has. |
 | `bincfi store put\|path FILE...` | Add one module to the store, or show where its copy is. |
 | `bincfi sites FILE` | List a rewritten file's indirect-branch sites and their checks. |
