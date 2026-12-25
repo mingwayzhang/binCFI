@@ -469,6 +469,130 @@ static int sgx() {
     return 0;
 }
 
+/* A3 (docs/cases.md LDR-28): a handler resumes at the original address of a generic-hook
+   `syscall` site (its number is in a register), which is no CALL or RET target. M5d left the
+   RIP as it was, to fault there; a SIGSEGV handler returning with the RIP it was shown then
+   had LDR-18's site mapping resume the site's translation with the frame's registers. The
+   site's address is computed at run time: a constant would make it a code-pointer target. */
+__asm__(".text\n"
+        ".type sys_gadget, @function\n"
+        "sys_gadget:\n"
+        ".cfi_startproc\n"
+        "\tmov %rdi, %rax\n"
+        "\tsyscall\n"
+        "\tret\n"
+        ".cfi_endproc\n"
+        ".size sys_gadget, .-sys_gadget\n");
+extern "C" long sys_gadget(long);
+static volatile long gadget_site;
+static int gadget_faults;
+static const char gadget_msg[] = "gadget ran\n";
+static void on_segv_gadget(int, siginfo_t *, void *ctx) {
+    greg_t *g = ((ucontext_t *)ctx)->uc_mcontext.gregs;
+    if (gadget_faults++ == 0) {
+        g[REG_RIP] = gadget_site;
+        g[REG_RAX] = SYS_write;
+        g[REG_RDI] = 1;
+        g[REG_RSI] = (greg_t)gadget_msg;
+        g[REG_RDX] = sizeof gadget_msg - 1;
+    } else if (g[REG_RIP] != gadget_site) {
+        _exit(3);
+    }   /* the fault at the site itself: return with the RIP unchanged */
+}
+static int resume_at_syscall_site() {
+    sys_gadget(SYS_getpid);
+    volatile unsigned char *p = (volatile unsigned char *)sys_gadget;
+    int i = 0;
+    while (!(p[i] == 0x0f && p[i + 1] == 0x05)) i++;
+    gadget_site = (long)(p + i);
+    struct sigaction sa = {};
+    sa.sa_sigaction = on_segv_gadget;
+    sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGSEGV, &sa, nullptr);
+    return *null_ptr;
+}
+
+/* A3, A12 (docs/cases.md LDR-28): a handler resumes in the vDSO at its `syscall; ret` (the
+   clock_getres fallback) with mprotect(PROT_EXEC) in the registers: a system call no binCFI
+   hook sees. The gadget's ret pops 0 from a stack of the program's, and the fault there
+   reports whether the page became executable. */
+static unsigned char *exec_page;
+static unsigned long fake_stack[8192];
+static long vdso_gadget;
+static int vdso_faults;
+static int page_executable(const void *pg) {
+    FILE *m = fopen("/proc/self/maps", "r");
+    char line[512], perm[8];
+    unsigned long lo, hi;
+    int x = -1;
+    while (fgets(line, sizeof line, m))
+        if (sscanf(line, "%lx-%lx %7s", &lo, &hi, perm) == 3 && (unsigned long)pg >= lo && (unsigned long)pg < hi) x = perm[2] == 'x';
+    fclose(m);
+    return x;
+}
+static void on_segv_vdso(int, siginfo_t *, void *ctx) {
+    greg_t *g = ((ucontext_t *)ctx)->uc_mcontext.gregs;
+    if (vdso_faults++) {
+        printf("vdso syscall: page executable: %d\n", page_executable(exec_page));
+        _exit(0);
+    }
+    g[REG_RIP] = vdso_gadget;
+    g[REG_RAX] = SYS_mprotect;
+    g[REG_RDI] = (greg_t)exec_page;
+    g[REG_RSI] = 4096;
+    g[REG_RDX] = PROT_READ | PROT_EXEC;
+    g[REG_RSP] = (greg_t)&fake_stack[8192 - 64];   /* holds 0 */
+}
+static int vdso_syscall() {
+    auto *f = (const unsigned char *)vdso_symbol("__vdso_clock_getres");
+    int i = 0;
+    while (f && i < 256 && !(f[i] == 0x0f && f[i + 1] == 0x05 && f[i + 2] == 0xc3)) i++;
+    if (!f || i == 256) { puts("no syscall; ret in the vDSO's clock_getres"); return 0; }
+    vdso_gadget = (long)(f + i);
+    exec_page = (unsigned char *)mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    int direct = mprotect(exec_page, 4096, PROT_READ | PROT_EXEC);
+    if (direct == 0) mprotect(exec_page, 4096, PROT_READ | PROT_WRITE);
+    printf("direct mprotect: %d\n", direct);
+    struct sigaction sa = {};
+    sa.sa_sigaction = on_segv_vdso;
+    sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGSEGV, &sa, nullptr);
+    return *null_ptr;
+}
+
+/* A3, A12: a signal that interrupts the vDSO resumes there: the RIP the handler was shown,
+   unchanged. */
+static unsigned long vdso_lo, vdso_hi;
+static volatile int in_vdso;
+static void on_prof_vdso(int, siginfo_t *, void *ctx) {
+    unsigned long rip = ((ucontext_t *)ctx)->uc_mcontext.gregs[REG_RIP];
+    if (rip >= vdso_lo && rip < vdso_hi) in_vdso = in_vdso + 1;
+}
+static int vdso_interrupted() {
+    FILE *m = fopen("/proc/self/maps", "r");
+    char line[512];
+    while (fgets(line, sizeof line, m))
+        if (strstr(line, "[vdso]")) sscanf(line, "%lx-%lx", &vdso_lo, &vdso_hi);
+    fclose(m);
+    struct sigaction sa = {};
+    sa.sa_sigaction = on_prof_vdso;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigaction(SIGPROF, &sa, nullptr);
+    struct itimerval it = {{0, 100}, {0, 100}};
+    setitimer(ITIMER_PROF, &it, nullptr);
+    long n = 0;
+    time_t t0 = time(nullptr);
+    struct timespec ts;
+    while (in_vdso < 20 && time(nullptr) - t0 < 20) {
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        n += ts.tv_nsec & 1;
+    }
+    struct itimerval off = {};
+    setitimer(ITIMER_PROF, &off, nullptr);
+    printf("signals inside the vDSO resumed: %d\n", in_vdso >= 20);
+    return n == -1;   /* never: keeps the loop */
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
     const char *what = argc > 1 ? argv[1] : "";
@@ -476,6 +600,9 @@ int main(int argc, char **argv) {
     if (!strcmp(what, "fpe")) return fpe();
     if (!strcmp(what, "resume-function")) return resume(0);
     if (!strcmp(what, "resume-inside")) return resume(4);
+    if (!strcmp(what, "syscall-site")) return resume_at_syscall_site();
+    if (!strcmp(what, "vdso-syscall")) return vdso_syscall();
+    if (!strcmp(what, "vdso-interrupted")) return vdso_interrupted();
     if (!strcmp(what, "restorer")) return forged_restorer();
     if (!strcmp(what, "clone")) return do_clone();
     if (!strcmp(what, "vsyscall")) return vsyscall();
@@ -519,6 +646,7 @@ def _both(cfi_runtime, prog, *args, timeout=60):
     [
         ("profile", b"profile: 1000 samples, every backtrace reaches _start: 1\nloader code found: 1\n"),  # B1, LDR-19
         ("resume-function", b"landed\n"),  # A3
+        ("vdso-interrupted", b"signals inside the vDSO resumed: 1\n"),  # A3, A12
         ("clone", b"clone child ran: 1, exit 0\n"),  # A8
         ("restart", b"restart: 0 0, slept the full time: 1\n"),  # B5
         (
@@ -545,11 +673,34 @@ def test_skip_on_the_translated_rip_is_a_violation(cfi_runtime, kernel_prog):
     assert b"CFI violation: rt_sigreturn to a translated address the kernel did not save to 0x" in r.stderr, r
 
 
-def test_resume_at_a_non_target_faults(cfi_runtime, kernel_prog):
-    # A3: rt_sigreturn resumes at an original address only through the MTTs; any other
-    # original address stays as it is and faults (the original code is not executable).
+def test_resume_at_a_non_target_is_a_violation(cfi_runtime, kernel_prog):
+    # A3 (docs/cases.md LDR-28): rt_sigreturn resumes at an original address only through the
+    # MTTs; any other original address is a violation.
     r = cfi_runtime.run([kernel_prog, "resume-inside"], env=cfi_runtime.env(BINCFI_UNINSTRUMENTED="deny"))
-    assert r.returncode == -signal.SIGSEGV and r.stdout == b"", r
+    assert r.returncode == -signal.SIGABRT and r.stdout == b"", r
+    assert b"CFI violation: rt_sigreturn to an original address that is no CALL or RET target to 0x" in r.stderr, r
+
+
+def test_resume_at_a_syscall_site_is_a_violation(cfi_runtime, kernel_prog):
+    # A3, A3a (docs/cases.md LDR-28): the original address of a generic-hook site, whose
+    # translation LDR-18 resumes when a handler leaves the RIP it was shown. Before, the
+    # redirect faulted there, and a SIGSEGV handler that returned ran the hook with the
+    # registers the first handler chose ("gadget ran").
+    r = cfi_runtime.run([kernel_prog, "syscall-site"], env=cfi_runtime.env(BINCFI_UNINSTRUMENTED="deny"))
+    assert r.returncode == -signal.SIGABRT and r.stdout == b"", r
+    assert b"CFI violation: rt_sigreturn to an original address that is no CALL or RET target to 0x" in r.stderr, r
+
+
+def test_resume_in_the_vdso_is_a_violation(cfi_runtime, kernel_prog):
+    # A3, A12 (docs/cases.md LDR-28): a changed RIP outside every module's code. Before, it
+    # passed unchecked: at the vDSO's `syscall; ret`, mprotect(PROT_EXEC) bypassed the hook
+    # that refuses it in deny mode.
+    native, r = _both(cfi_runtime, kernel_prog, "vdso-syscall")
+    if native.stdout.startswith(b"no "):
+        pytest.skip(native.stdout.decode().strip())
+    assert (native.returncode, native.stdout) == (0, b"direct mprotect: 0\nvdso syscall: page executable: 1\n"), native
+    assert r.returncode == -signal.SIGABRT and r.stdout == b"direct mprotect: -1\n", r
+    assert b"CFI violation: rt_sigreturn to an address outside every module's code to 0x" in r.stderr, r
 
 
 def test_forged_restorer_is_a_violation(cfi_runtime, kernel_prog):
