@@ -491,6 +491,12 @@ def test_program_names_from_path(prog_with_lib, cfi_runtime, tmp_path, monkeypat
     assert main(["audit", "uses-lib", "--store", str(root)]) in (0, 1)  # 1: the loader is not installed
     out = capsys.readouterr().out
     assert out.startswith("uses-lib ") and "lib.so " in out, out
+    # The JIT opt-in record is keyed by the program's real path: a name finds it too.
+    from bincfi import store
+
+    store.write_jit(root, bindir / "uses-lib", ["pcre2"])
+    assert main(["audit", "uses-lib", "--store", str(root)]) in (0, 1)
+    assert "JIT engines enabled: pcre2 (bincfi jit status uses-lib)" in capsys.readouterr().out
     assert main(["audit", "no-such-program", "--store", str(root)]) == 2
     assert "no-such-program: no such file, nor a program in PATH" in capsys.readouterr().err
 

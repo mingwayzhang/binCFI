@@ -296,10 +296,10 @@ def cmd_audit(args: argparse.Namespace) -> int:
         print(f"{len(missing)} of {len(entries)} modules would run uninstrumented (bincfi store put <file>)")
     from bincfi import store
 
-    engines = store.read_jit(root, args.program)
+    engines = store.read_jit(root, program)  # the record is keyed by the program's real path
     if engines:
         print(f"JIT engines enabled: {', '.join(engines)} (bincfi jit status {args.program})")
-    for note in deploy.jit_notes(runs or [args.program], root):
+    for note in deploy.jit_notes(runs or [program], root):
         print(note)
     return 1 if missing or not loader_ok else 0
 
