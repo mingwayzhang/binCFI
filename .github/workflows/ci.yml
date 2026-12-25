@@ -61,7 +61,9 @@ jobs:
         # libc6-dbg must match libc6 exactly and may upgrade it: install before the loader.
         run: |
           sudo apt-get update -q -o Acquire::Retries=3
-          sudo apt-get install -y -q $APT_OPTS gcc g++ clang binutils make libc6-dev libc6-dbg libffi-dev
+          # libpcre2-*, libpython3.12: the JIT engines' tests (tests/e2e/test_jit_system.py)
+          sudo apt-get install -y -q $APT_OPTS gcc g++ clang binutils make libc6-dev libc6-dbg libffi-dev \
+            libpcre2-8-0 libpcre2-16-0 libpcre2-32-0 libpython3.12t64
           dpkg-query -W -f='${Package} ${Version}\n' libc6 libc6-dbg coreutils binutils gcc clang
           uname -r
           grep -m1 'model name' /proc/cpuinfo

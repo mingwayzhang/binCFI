@@ -2207,7 +2207,10 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   mapping of an original code segment would close the pages again; mapped last, nothing comes
   after it.
 - **Test:** `test_jit::test_program_that_is_an_engine` (a non-PIE `python3.12` stand-in, through
-  the loader and started by the kernel; it fails with the old placement).
+  the loader and started by the kernel; it fails with the old placement);
+  `test_jit_system::test_cpython_runs_its_perf_trampolines` (the system's `python3.1x` through
+  the loader; it fails with the old placement) and `test_cpython_started_by_the_kernel` (its
+  store copy run directly: the opt-in and the entries from `rt_init`).
 - **Commit:** b2e65b0.
 
 ### JIT-3 PCRE2 10.34 to 10.39 asks twice: mmap(RWX), then mprotect(RWX)
@@ -2250,10 +2253,12 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   `_Py_trampoline_func_start`, then makes it R|X: the copy names the trampoline's own
   allocator, in every build, where "the only R|X request" no longer does.
 - **Test:** `test_jit::test_fake_cpython_requester_is_the_trampoline_arena` (direct, GOT,
-  cold part, with the other sites present), `test_fake_cpython_without_the_arena_is_strict`;
-  `tests/e2e/test_jit.py` (the stand-in copies from `_Py_trampoline_func_start`); `python3.13
-  -X perf` and `python3.14 -X perf` run inside the Debian 13 and Ubuntu 26.04 roots, only when
-  opted in.
+  cold part, with the other sites present), `test_fake_cpython_program_takes_the_trampoline_as_an_immediate`
+  (a fixed-address program), `test_fake_cpython_without_the_arena_is_strict`;
+  `tests/e2e/test_jit.py` (the stand-in copies from `_Py_trampoline_func_start`);
+  `tests/e2e/test_jit_system.py` (the system's `python3.1x` and `libpython3.1x.so`, whichever
+  form their build takes: the Debian 13, Fedora 39 to 45, Rocky 10 and Ubuntu 24.04 and 26.04
+  roots run 3.12 to 3.15), only when opted in.
 - **Commit:** b2e65b0.
 
 ### JIT-5 A `python3.1x` that loads libpython is not the engine (Fedora, RHEL)

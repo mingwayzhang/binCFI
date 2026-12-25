@@ -28,6 +28,8 @@ tests/unit/      unit tests
 tests/e2e/       harness.py (run original vs rewritten, hash originals) and end-to-end tests; test_shadow_stack.py + shadow_stack.cc (M5d: longjmp, signals, contexts and coroutines, threads, vfork, exceptions, cancellation; strict returns, the debug loader reports unfollowed switches)
                  test_kernel_interfaces.py: every way a code address passes between a process and the kernel (docs/syscalls.md §0, cases A1–A12 and B1–B6)
                  test_jit.py: JIT engines (stand-ins of PCRE2 and CPython's perf trampolines, whole process: zones, gates, opt-in, violations)
+                 test_jit_system.py: the system's JIT engines run their JIT code (PCRE2 8/16/32 through jit_pcre2.c, grep -P;
+                 CPython's perf trampolines in python3.1x and an embedder of libpython3.1x.so, running jit_cpython.py), opted in and not
 tests/analysis/  ground-truth tests (corpus .gt builds, libc6-dbg, debuginfod symbols); helper in tests/groundtruth.py
 tests/security/  hijack tests: corrupted pointers must end in a CFI violation (within and across modules)
 tests/modcheck/  the instrumented loader: dlopen/dlclose, warn/quiet/deny, store checks, wrong loader, PT_INTERP

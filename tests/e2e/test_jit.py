@@ -198,6 +198,12 @@ int main(int argc, char **argv) {
         puts(p == MAP_FAILED ? "refused" : "made");
         return 0;
     }
+    if (!strcmp(mode, "other-module")) { /* the program, a module of no engine (PHP's opcache.so, eval C05) */
+        void *p = mmap(0, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        void *q = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        printf("%s %s\n", p == MAP_FAILED ? "refused" : "made", mprotect(q, 4096, PROT_READ | PROT_EXEC) ? "refused" : "made");
+        return 0;
+    }
     void *code = pcre2_jit_compile_8(0, 3, 0);
     if (!code) return puts("no JIT memory"), 0;
     zone = code;
@@ -402,12 +408,21 @@ def test_program_not_opted_in_gets_no_jit_memory(cfi_runtime, progs, mode):
     assert (r.returncode, r.stdout) == (0, b"no JIT memory\n") and DENIED in r.stderr, r
 
 
+@pytest.mark.parametrize(
+    "mode, made, refused",
+    [
+        ("other-site", b"made\n", b"refused\n"),  # another mmap(RWX) of the engine module
+        ("other-module", b"made made\n", b"refused refused\n"),  # mmap(RWX), mprotect(R|X) from a module of no engine
+    ],
+)
 @needs_gcc
-def test_only_the_verified_site_makes_zones(cfi_runtime, progs):
-    native = subprocess.run([progs["jit"], "other-site"], capture_output=True, timeout=60)
-    assert native.stdout == b"made\n"
-    r = run(cfi_runtime, progs["jit"], "other-site")
-    assert (r.returncode, r.stdout) == (0, b"refused\n") and DENIED in r.stderr, r
+def test_only_the_verified_site_makes_zones(cfi_runtime, progs, mode, made, refused):
+    """In a process opted in to both engines, executable memory from anywhere but the engines'
+    verified sites is denied, as everywhere else."""
+    native = subprocess.run([progs["jit"], mode], capture_output=True, timeout=60)
+    assert native.stdout == made
+    r = run(cfi_runtime, progs["jit"], mode)
+    assert (r.returncode, r.stdout) == (0, refused) and DENIED in r.stderr, r
 
 
 @needs_gcc

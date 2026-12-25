@@ -5,6 +5,7 @@ the 5-byte entries and the copy's original code (only those bytes change)."""
 from __future__ import annotations
 
 import struct
+import subprocess
 from pathlib import Path
 
 import capstone
@@ -297,6 +298,27 @@ def test_fake_cpython_requester_is_the_trampoline_arena(assemble, take, protect,
     arena = [r for r in jit.exec_requests(a) if r.func == "mprotect" and r.prot == 5 and jit._function(a, r.site)[0] != next(
         s.value for s in image.dynamic_symbols if s.name == "mark_executable")] if other else [
         r for r in jit.exec_requests(a) if r.func == "mprotect"]
+    assert jm.entries == (evaluator,) and jm.requesters == (arena[0].ret,) and len(arena) == 1
+
+
+def test_fake_cpython_program_takes_the_trampoline_as_an_immediate(tmp_path):
+    """Debian's and Ubuntu's python3.12, a fixed-address program holding the interpreter, takes
+    the trampoline's address as an immediate (docs/cases.md JIT-4). Linked here as such a
+    program (ld with the system's loader and libc; it is only read)."""
+    src = FAKE_PYTHON.format(take="    mov $.Lstart, %esi", protect=PROTECT, other="") + "    .globl _start\n_start:\n    hlt\n"
+    (tmp_path / "p.s").write_text(src)
+    subprocess.run(["as", "--64", "-o", tmp_path / "p.o", tmp_path / "p.s"], check=True)
+    prog = tmp_path / "python3.12"
+    loader = "/lib64/ld-linux-x86-64.so.2"
+    subprocess.run(["ld", "-dynamic-linker", loader, "--export-dynamic", "-e", "_start", "--eh-frame-hdr", "-z", "noexecstack",
+                    "-o", prog, tmp_path / "p.o", system_lib("libc.so.6"), loader], check=True)
+    image = ElfImage.from_path(prog)
+    assert not image.is_position_independent and image.interp is not None
+    a = analyze(image)
+    jm, report = jit.identify(a)
+    assert jm is not None and jm.engine.name == "cpython-perf", report
+    evaluator = next(s.value for s in image.dynamic_symbols if s.name == "_PyEval_EvalFrameDefault")
+    arena = [r for r in jit.exec_requests(a) if r.func == "mprotect"]
     assert jm.entries == (evaluator,) and jm.requesters == (arena[0].ret,) and len(arena) == 1
 
 
