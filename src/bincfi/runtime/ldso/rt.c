@@ -1884,11 +1884,14 @@ HID struct sig_entry rt_sig_enter(i64 sig, u64 *uc) {
    the kernel resumes at the frame's RIP (docs/syscalls.md §0, A3). The shadow stack's top
    must be the signal frame rt_sig_enter pushed, the handler's return having popped the
    restorer's entry: otherwise it is a violation (CET's sigreturn token check). SSP, the
-   pending switch and SAVED are put back. The RIP the handler was shown resumes (a generic-hook site
-   or the instruction after one at its translation). A RIP the handler changed resumes at the
-   translation of an original address that is a CALL or RET target (a function, a label); any
-   other original address stays, and faults (the original code is not executable); a
-   translated address is a violation: the kernel saved another (SROP, M5d D3). */
+   pending switch and SAVED are put back.
+   - The RIP the handler was shown resumes; a generic-hook site or the instruction after one
+     at its translation (LDR-18).
+   - A RIP the handler changed resumes at the translation of an original address that is a
+     CALL or RET target (a function, a label). Any other original address is a violation, as
+     is a translated address (the kernel saved another: SROP, M5d D3) and an address outside
+     every module's code (the vDSO's `syscall`s, libffi's trampolines, no module): LDR-28.
+     Code binCFI does not instrument (warn and quiet modes) is left as it is. */
 HID void rt_sigreturn_fix(u64 *uc) {
     struct state *s = ST();
     u64 *rip = uc + 21; /* uc_mcontext (offset 40), gregs[REG_RIP = 16] */
@@ -1900,20 +1903,22 @@ HID void rt_sigreturn_fix(u64 *uc) {
     gs_set(SS_SAVED, rd(ssp + tw));
     gs_set(SS_SSP, ssp + 16);
     struct mod m;
-    if (!find_mod(s, *rip, &m) || m.kind != K_REWRITTEN) return;
-    u64 base;
-    int after;
-    const struct syssite *e = site_by_orig(s, *rip, &base, &after);
-    if (e && *rip == shown) {
-        *rip = base + (after ? e->next : e->xlat);
+    int found = find_mod(s, *rip, &m);
+    if (*rip == shown) {
+        u64 base;
+        int after;
+        const struct syssite *e = found && m.kind == K_REWRITTEN ? site_by_orig(s, *rip, &base, &after) : 0;
+        if (e) *rip = base + (after ? e->next : e->xlat);
         return;
     }
-    if (*rip == shown) return;
+    if (found && (m.kind == K_ORIGINAL || m.kind == K_ANON)) return;
+    if (!found || m.kind != K_REWRITTEN) violation("rt_sigreturn", " to an address outside every module's code", *rip);
     if (m.hdr && *rip - m.base >= ((const struct hdr *)(m.base + m.hdr))->segment)
         violation("rt_sigreturn", " to a translated address the kernel did not save", *rip);
     u64 r = mtt_lookup(&m, *rip, m.mtt_call, m.call_log2);
     if (!r) r = mtt_lookup(&m, *rip, m.mtt_ret, m.ret_log2);
-    if (r) *rip = r;
+    if (!r) violation("rt_sigreturn", " to an original address that is no CALL or RET target", *rip);
+    *rip = r;
 }
 
 /* libffi's request for its closures' memory (MAP_FFI and PROT_EXEC): mapped without

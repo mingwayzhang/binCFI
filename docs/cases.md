@@ -1368,6 +1368,8 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
     (LDR-17).
   - **Back at `rt_sigreturn`:** the site resumes at its translation, so a restarted call goes
     through the hook again; the instruction after it at its translation.
+    This mapping is deliberate. It applies only to the RIP the handler was shown, unchanged;
+    a handler that sets RIP to a site's original address is a violation (LDR-28).
   - **The number as the kernel reads it:** the slow path now takes the number from `%eax`,
     as the kernel does. Before, a number with high bits set passed the C dispatch unhandled
     and the kernel still ran it.
@@ -1640,6 +1642,59 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   the copy); `test_rseq::test_descriptor_contents_used_by_absolute_address_are_refused`; the
   ubuntu20.04 root's `test_rseq_critical_sections[no-pie]`.
 - **Commit:** 49a6947.
+
+### LDR-28 `rt_sigreturn` to an original non-target, or outside every module's code
+- **Transfer:** the RIP a signal handler changed, at `rt_sigreturn` (docs/syscalls.md §0,
+  A3).
+- **Where:** every rewritten process; found by review (2026-12-24), not by a program. No
+  legitimate program resumes at such an address: legitimate resume points are functions,
+  labels, return addresses and landing pads, all in the MTTs; a handler that skips an
+  instruction works on the translated RIP, which M5d already refuses.
+- **Shape:**
+  - M5d checked a changed RIP only inside a rewritten module: a translated address was a
+    violation, a CALL or RET target became its translation, and any other original address
+    was left as it was, to fault (original code is not executable).
+  - An address outside every rewritten module (the vDSO, libffi's trampolines, no module)
+    passed unchecked.
+  - LDR-18 deliberately maps "the RIP the handler was shown" at a generic-hook `syscall`
+    site (or the instruction after it) to the site's translation, so a cancelled or restarted
+    call goes through the hook. That mapping stays. But the shown RIP is an original site
+    address in two cases: `rt_sig_enter` showed it in place of `__bincfi_sys_plain` (the
+    intended one), or the kernel reported it because the process faulted there.
+- **Symptom (reproduced before the fix):**
+  - **Two steps to the hook with chosen registers:** a handler set RIP to a generic-hook
+    site's original address and `%rax`, `%rdi`, … to a system call of its choosing. The
+    resume faulted there; the program's SIGSEGV handler returned with the RIP it was shown;
+    LDR-18's mapping then resumed the site's translation with those registers. The test's
+    `write` ran ("gadget ran"), and only the `ret` after it was caught.
+  - **A raw system call in the vDSO:** a handler set RIP to the vDSO's `syscall; ret` (the
+    `clock_getres` fallback; this kernel's vDSO has five `syscall`s) with
+    `mprotect(PROT_EXEC)` in the registers. In deny mode the direct `mprotect` was refused,
+    and the one made there succeeded: no binCFI hook sees a system call made in the vDSO.
+- **Fix (`rt.c` `rt_sigreturn_fix`):** a changed RIP is now checked wherever it is:
+  - in a rewritten module: a CALL or RET target becomes its translation (as before); a
+    translated address is a violation (as before); **any other original address is a
+    violation** ("rt_sigreturn to an original address that is no CALL or RET target");
+  - in code binCFI does not instrument (`K_ORIGINAL`, `K_ANON`: warn and quiet modes only):
+    left as it is, as before;
+  - **anywhere else** (the vDSO, `K_FFI`, no module): **a violation** ("rt_sigreturn to an
+    address outside every module's code").
+
+  The RIP the handler was shown resumes as before, wherever it is, with LDR-18's mapping.
+  Nothing changes at delivery.
+- **Why:**
+  - binCFI sees the resume address before the kernel does, so an address it cannot vouch
+    for is reported, as every other kernel-facing case is (docs/syscalls.md §0, rule 4),
+    instead of left to a fault that the program's own SIGSEGV handler may "recover" from.
+  - With the first step refused, the two-step case cannot be built from instrumented code:
+    no checked transfer reaches an original address that is no target, so a fault there
+    needs native code (warn mode's uninstrumented modules, which binCFI does not protect).
+  - An unchanged RIP inside the vDSO is a signal that interrupted it: it still resumes.
+- **Test:** `test_kernel_interfaces::test_resume_at_a_syscall_site_is_a_violation`,
+  `::test_resume_in_the_vdso_is_a_violation` (both reproduced the symptoms on main first),
+  `::test_resume_at_a_non_target_is_a_violation` (was `…_faults`), and
+  `::test_same_as_native[vdso-interrupted]` (signals that interrupt the vDSO resume there).
+- **Commit:** `57a4aa8`.
 
 ## Shadow stack
 
@@ -1962,7 +2017,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   under `ulimit -s unlimited` and a 7 GiB address-space limit run as the original (glibc
   2.34 and later; before, the first thread exceeds the limit, as it would under CET); fails
   without the fix (the main thread alone needed 8 GiB).
-- **Commit:** the SS-13 commit (PR #9).
+- **Commit:** 3f2b8a2.
 
 ## Deployment: what deny mode caught
 
