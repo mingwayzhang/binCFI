@@ -11,7 +11,7 @@ import capstone
 import pytest
 from tests.system import system_lib
 
-from bincfi.analysis.module import analyze
+from bincfi.analysis.module import analyze, entry_points
 from bincfi.analysis.targets import TargetClass
 from bincfi.elf import ElfImage
 from bincfi.rewrite import jit
@@ -81,10 +81,14 @@ GOOD_HELPER = """
     ret
 """
 SONAME = ("-soname", "libpcre2-8.so.0")
+ELF_HEADER_SIZE = 64
 
 
 def fake(assemble, helper=GOOD_HELPER, extra="", data="", soname=SONAME) -> Path:
-    return assemble(FAKE_PCRE2.format(helper=helper, extra=extra, data=data), ldflags=soname)
+    # e_entry at the start of .text, as ld 2.38 and older set it in a library: no member of A
+    # (docs/cases.md JIT-6)
+    entry = ("-e", "pcre2_jit_compile_8")
+    return assemble(FAKE_PCRE2.format(helper=helper, extra=extra, data=data), ldflags=(*soname, *entry))
 
 
 def helper_of(path: Path) -> int:
@@ -97,9 +101,12 @@ def text_ranges(image: ElfImage) -> list[tuple[int, int]]:
 
 
 def changed_bytes(original: Path, copy: Path) -> list[int]:
-    """File offsets inside the original's executable segments whose bytes differ in the copy."""
+    """File offsets inside the original's executable segments whose bytes differ in the copy,
+    but for the ELF header, which every copy rewrites: the ld of Fedora 41 and later and of
+    openSUSE Leap 15.6 maps it in the first executable segment."""
     o, c = original.read_bytes(), copy.read_bytes()
-    return [i for lo, hi in text_ranges(ElfImage.from_path(original)) for i in range(lo, hi) if o[i] != c[i]]
+    ranges = text_ranges(ElfImage.from_path(original))
+    return [i for lo, hi in ranges for i in range(max(lo, ELF_HEADER_SIZE), hi) if o[i] != c[i]]
 
 
 # -- identification -------------------------------------------------------------------------
@@ -185,13 +192,15 @@ other:
 
 # A stand-in for libpython3.12 (perf_trampoline.c): new_code_arena maps memory, copies the
 # trampoline from _Py_trampoline_func_start ({take}), and makes it R|X ({protect}); the
-# evaluator passes _PyEval_EvalFrameDefault to the trampoline. {other}: more functions.
+# evaluator passes _PyEval_EvalFrameDefault to the trampoline, through a local alias, as GCC's
+# -fno-semantic-interposition makes (ld 2.38 and older refuse a PC32 relocation against a
+# protected symbol in a shared object). {other}: more functions.
 FAKE_PYTHON = r"""
     .text
     .globl _PyEval_EvalFrameDefault
-    .protected _PyEval_EvalFrameDefault
     .type _PyEval_EvalFrameDefault, @function
 _PyEval_EvalFrameDefault:
+.Leval:
     .cfi_startproc
     endbr64
     push %rbp
@@ -210,7 +219,7 @@ py_trampoline_evaluator:
     .cfi_startproc
     sub $8, %rsp
     .cfi_adjust_cfa_offset 8
-    lea _PyEval_EvalFrameDefault(%rip), %rcx
+    lea .Leval(%rip), %rcx
     call *%rax
     add $8, %rsp
     .cfi_adjust_cfa_offset -8
@@ -324,9 +333,12 @@ def test_system_pcre2(width):
     jm, report = jit.identify(a)
     assert jm is not None, report
     starts = a.eh.function_starts
-    # A: the address-taken functions (sljit embeds only function addresses)
-    assert jm.entries == tuple(sorted(t for t, c in a.targets.classes.items() if c & TargetClass.CK and t in starts))
-    assert len(jm.requesters) == 1 and len(jm.pages) <= len(jm.entries)
+    # A: the address-taken functions (sljit embeds only function addresses); of the CK targets
+    # that start an FDE, only the loader's entry points are not in it (JIT-6)
+    ck = {t for t, c in a.targets.classes.items() if c & TargetClass.CK and t in starts}
+    assert set(jm.entries) <= ck and ck - set(jm.entries) <= entry_points(a.image)
+    # PCRE2 10.34 to 10.39 also mprotects its chunk (JIT-3)
+    assert len(jm.requesters) in (1, 2) and len(jm.pages) <= len(jm.entries)
 
 
 @pytest.mark.parametrize("path", [PYTHON, LIBPYTHON], ids=["python3.12", "libpython3.12"])

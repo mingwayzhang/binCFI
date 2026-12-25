@@ -111,10 +111,14 @@ __asm__(".text\n.globl _Py_trampoline_func_start\n_Py_trampoline_func_start:\n"
         "sub $8, %rsp\ncall *%rcx\nadd $8, %rsp\nret\n.globl _Py_trampoline_func_end\n_Py_trampoline_func_end:\n");
 static long calls;
 
-__attribute__((visibility("protected"), noinline)) long _PyEval_EvalFrameDefault(long ts, long frame, long thr) {
+static long eval_frame(long ts, long frame, long thr) {
     calls++;
     return ts * 2 + 1 + frame + thr;
 }
+/* Exported under CPython's name; its address is taken by the local name, as GCC's
+   -fno-semantic-interposition makes (ld 2.38 and older refuse a PC32 relocation against a
+   protected symbol in a shared object). */
+extern __typeof(eval_frame) _PyEval_EvalFrameDefault __attribute__((alias("eval_frame")));
 
 /* A trampoline in memory made writable, then executable (perf_trampoline.c new_code_arena). */
 void *py_trampoline_new(void) {
@@ -126,7 +130,7 @@ void *py_trampoline_new(void) {
 }
 
 long py_trampoline_call(void *t, long x) {
-    long r = ((long (*)(long, long, long, void *))t)(x, 0, 0, _PyEval_EvalFrameDefault);
+    long r = ((long (*)(long, long, long, void *))t)(x, 0, 0, eval_frame);
     calls++;
     return r;
 }

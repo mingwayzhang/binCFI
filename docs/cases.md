@@ -2189,7 +2189,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   code jumps there; a branch from inside the function into the middle of the `jmp` would run
   a different instruction than the original's.
 - **Test:** `test_jit::test_no_entry_where_its_bytes_are_used` (the loop head).
-- **Commit:** this commit.
+- **Commit:** b2e65b0.
 
 ### JIT-2 A fixed-address engine's entries opened before its header was mapped (python3.12)
 - **Transfer:** none; the loader's page opening (rt.c `jit_open`).
@@ -2208,7 +2208,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   after it.
 - **Test:** `test_jit::test_program_that_is_an_engine` (a non-PIE `python3.12` stand-in, through
   the loader and started by the kernel; it fails with the old placement).
-- **Commit:** this commit.
+- **Commit:** b2e65b0.
 
 ### JIT-3 PCRE2 10.34 to 10.39 asks twice: mmap(RWX), then mprotect(RWX)
 - **Transfer:** none; the engine's facts (rewrite/jit.py `_pcre2`).
@@ -2228,7 +2228,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
 - **Test:** `test_jit::test_older_sljit_mprotects_its_chunk_again` (both sites; an mprotect in
   another function is refused); `tests/e2e/test_jit.py` (the stand-in allocates as these
   versions do); run inside the Ubuntu 22.04 root: JIT code made only when opted in.
-- **Commit:** this commit.
+- **Commit:** b2e65b0.
 
 ### JIT-4 CPython's allocation site: where the trampoline is copied
 - **Transfer:** none; the engine's facts (rewrite/jit.py `_cpython`).
@@ -2254,7 +2254,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   `tests/e2e/test_jit.py` (the stand-in copies from `_Py_trampoline_func_start`); `python3.13
   -X perf` and `python3.14 -X perf` run inside the Debian 13 and Ubuntu 26.04 roots, only when
   opted in.
-- **Commit:** this commit.
+- **Commit:** b2e65b0.
 
 ### JIT-5 A `python3.1x` that loads libpython is not the engine (Fedora, RHEL)
 - **Transfer:** none; the name list (rewrite/jit.py `listed`).
@@ -2269,6 +2269,27 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
 - **Why:** the engine is the module that holds the interpreter; Debian and Ubuntu link it into
   the program, Fedora and RHEL into libpython.
 - **Test:** `test_jit::test_python_launcher_is_no_engine`.
+- **Commit:** b2e65b0.
+
+### JIT-6 A library's e_entry is no address its JIT takes (ld 2.38 and older)
+- **Transfer:** JIT code → static code (rewrite/jit.py `_pcre2`, the allowed set A).
+- **Where:** libpcre2-8 of Debian 11, Ubuntu 20.04, Fedora 30–35 and Rocky 9: 9 of the 29
+  roots' PCRE2 libraries.
+- **Shape:** ld 2.38 and older set a shared object's `e_entry` to the start of `.text` when
+  there is no `_start`. There, `.text` starts with a GCC cold part (`pcre2_config_8.cold`:
+  `mov $-34,%eax; jmp …`), which has an FDE of its own. `entry_points` makes `e_entry` a
+  code-pointer constant (CK), so A took it in as if the module took its address.
+- **Symptom:** one entry too many (25 instead of 24; 11 instead of 10 on Ubuntu 20.04): five
+  bytes of original code written, and in opted-in processes, possibly a page opened, for a
+  target no JIT code calls. Found when the test stand-in, linked by such an ld, got its first
+  function in A.
+- **Fix:** A is the CK targets that start an FDE and that the module itself materializes: a
+  relocation, an instruction (`lea`), or in position-dependent code a scanned word. The
+  loader's entry points and personality routines are CK, but no JIT compiler embeds them.
+- **Why:** sljit embeds the addresses PCRE2's own code takes. On the 32 PCRE2 libraries of the
+  roots and the host, the only member this removes is `e_entry`, in 9 of them; none gains one.
+- **Test:** `test_jit::test_fake_pcre2_is_an_engine`, linked with `-e` at the stand-in's first
+  function, as old ld does.
 - **Commit:** this commit.
 
 ## Open cases and explained residue

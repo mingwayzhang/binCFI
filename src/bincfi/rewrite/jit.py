@@ -34,7 +34,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from bincfi.analysis.module import Analysis
-from bincfi.analysis.targets import TargetClass, relocation_code_pointers, scanned_code_pointers
+from bincfi.analysis.targets import TargetClass, instruction_code_pointers, relocation_code_pointers, scanned_code_pointers
 from bincfi.disasm import Flow
 from bincfi.elf import constants as C
 
@@ -250,8 +250,15 @@ def _pcre2(a: Analysis, requests: list[ExecRequest]) -> tuple[tuple[int, ...], t
         raise JitError(f"expected one call to mmap with constant prot 7, and at most one to mprotect after it; found {_found(requests)}")
     if mprotects and _function(a, mprotects[0].site) != _function(a, mmaps[0].site):
         raise JitError(f"its mprotect(prot=7) at {mprotects[0].site:#x} is not in the function of its mmap")
+    # A: the functions whose address the module itself takes, by a relocation or an instruction.
+    # Not every CK target: the loader's entry points are CK too, and ld 2.38 and older set a
+    # library's e_entry to the start of .text, a cold part in Debian 11's and Rocky 9's builds
+    # (docs/cases.md JIT-6).
+    taken = relocation_code_pointers(a.image) | instruction_code_pointers(a.image, a.dis, a.reachable)[0]
+    if not a.image.is_position_independent:
+        taken |= scanned_code_pointers(a.image, a.dis)
     starts = a.eh.function_starts
-    allowed = tuple(sorted(t for t, c in a.targets.classes.items() if c & TargetClass.CK and t in starts))
+    allowed = tuple(sorted(t for t, c in a.targets.classes.items() if c & TargetClass.CK and t in starts and t in taken))
     return tuple(r.ret for r in mmaps + mprotects), allowed
 
 
