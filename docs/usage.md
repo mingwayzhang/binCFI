@@ -238,7 +238,15 @@ BINCFI_UNINSTRUMENTED=deny ./sort.cfi data.txt
 
 Use `deny`: it says which module is missing and stops cleanly. `warn` only names the module before the crash. (A rewritten module's original code isn't executable, so an original library can't call into it or return to it; see section 9.)
 
-Loader messages go to stderr. To send them to a file instead, set `BINCFI_LOG=/path/to/file`; each line is tagged with the process id.
+**Where messages go.** A program's stderr isn't always a terminal. It may be a pipe that another program reads as data: Wireshark's capture child reports to its parent through stderr, and a test suite compares a program's stderr with what it expects. A warning written there would change what the program does. So the loader writes a warning to stderr only when stderr is a terminal. Otherwise it sends the warning to the system log (`journalctl -t binCFI`, or `/var/log/syslog`). A message that stops the program (`denied: ...`) goes to stderr as well, so that whoever started it can see why. A CFI violation is reported on stderr only.
+
+`BINCFI_LOG` sends every message to one place:
+
+- `BINCFI_LOG=stderr`: stderr, terminal or not.
+- `BINCFI_LOG=syslog`: the system log.
+- `BINCFI_LOG=/path/to/file`: a file, each line tagged with the process id.
+
+Without a system log (a minimal container), warnings on a non-terminal are dropped. Set `BINCFI_LOG` there.
 
 ### Programs it starts, and code it generates
 
@@ -435,5 +443,6 @@ rm -rf ~/.cache/bincfi                           # your store (and the test cach
 |---|---|
 | `BINCFI_UNINSTRUMENTED=warn\|quiet\|deny\|wait` | What the loader does with an unprotected module, generated code, or a stale loader; `quiet` also silences the warning for a child that runs unprotected. |
 | `BINCFI_FOLLOW_EXEC=follow\|warn\|off` | Whether children of a protected program run protected (default `follow`). |
-| `BINCFI_LOG=FILE` | Write the loader's messages to a file instead of stderr. |
+| `BINCFI_LOG=stderr\|syslog\|FILE` | Where the loader's messages go. By default a warning goes to stderr on a terminal, else to the system log; a message that stops the program goes to stderr in any case. |
+| `BINCFI_SYSLOG=SOCKET` | The system log's socket (default `/dev/log`). |
 | `BINCFI_STORE=DIR` | Use another store. |

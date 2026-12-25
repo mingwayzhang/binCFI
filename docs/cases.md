@@ -1697,6 +1697,54 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   `::test_same_as_native[vdso-interrupted]` (signals that interrupt the vDSO resume there).
 - **Commit:** `57a4aa8`.
 
+### LDR-29 A warning written into a pipe the program's parent reads (Wireshark's dumpcap)
+- **Transfer:** none: a message of the loader's runtime (rt.c `say`).
+- **Where:**
+  - tshark, found by an independent coverage suite. tshark forks, the child `dup2`s its
+    sync pipe onto fd 2 and execs dumpcap, which is set-capability (`cap_net_raw`) on Ubuntu.
+    So the exec is not followed, and the runtime warned "exec not followed, CFI not enforced:
+    /usr/bin/dumpcap (set-id or capabilities)" on the child's fd 2, into the pipe. It warned
+    even when the exec then failed: dumpcap is mode 0750, group wireshark, and the user was
+    not in the group (EACCES).
+  - The same shape: any program whose stderr is a pipe or file someone parses (`2>&1 |
+    parser`, a test suite comparing stderr, a CGI's error stream). Warnings come from a
+    module missing from the store, an exec binCFI cannot follow, executable memory, or a
+    refused system call.
+- **Symptom:** tshark read the warning as a sync-pipe message and reported "Unknown message
+  from dumpcap". In the shell shape, the parser got a `binCFI: WARNING: ...` line it doesn't
+  expect.
+- **Fix:** messages are routed by kind (rt.c `message`):
+  - A warning or refusal the process goes on after goes to fd 2 only if fd 2 is a terminal
+    (`TCGETS` succeeds). Otherwise it goes to syslog, as one datagram `<12>binCFI[pid]: text`
+    on an `AF_UNIX` socket made for the message and closed again (stream sockets
+    NUL-terminated; no syslog: dropped).
+  - A message the process exits after (`say_fatal`) also goes to fd 2.
+  - `BINCFI_LOG=stderr|syslog|FILE` picks one channel; `BINCFI_SYSLOG` names the socket.
+  - Debug reports and CFI violations stay on fd 2.
+  - An exec the process may not make (`faccessat(X_OK)` on the file and a script's
+    interpreter) gets no warning: it fails, and no child runs.
+- **Why:**
+  - A message must not change what the program does: fd 2 belongs to the program, and only
+    a terminal is surely a human reading. A file of the program's is never written.
+  - Syslog is where a system's other out-of-band warnings go (a kernel's segfault lines,
+    sudo, PAM), and journald or rsyslog keep it with the pid.
+  - A dropped warning (no syslog, no terminal) loses information but changes nothing; the
+    user can still pick a channel. A message the process dies after goes to fd 2 as well,
+    since nothing is left to protect and the parent must see why.
+  - The tests keep `BINCFI_LOG=stderr`, where they read every message.
+- **Test:**
+  - `test_syscalls::test_unprotected_child_warning_stays_off_its_pipe`: the shape through a
+    shell, `stranger 2>&1 | while read`. With `BINCFI_LOG=stderr` the warning is in the
+    pipe; by default it is in syslog and the pipe holds only the child's output.
+  - `test_modcheck::test_messages_stay_off_a_pipe`: warning and denial, `BINCFI_LOG=syslog`,
+    no syslog.
+  - `test_modcheck::test_messages_on_a_terminal` (a pty).
+  - `test_modcheck::test_messages_to_a_stream_syslog`.
+  - `test_syscalls::test_no_warning_for_an_exec_that_fails` (a mode 0644 child).
+  - Each test uses a fake syslog socket (`FakeSyslog`). Checked once against this system's
+    journald (`journalctl -t binCFI`).
+- **Commit:** (this change).
+
 ## Shadow stack
 
 ### SS-1 A stack switch whose `ret` is under the next FDE (glibc `setcontext`)

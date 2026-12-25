@@ -189,7 +189,9 @@ class AppRuntime:
 
     def env(self, base: dict[str, str]) -> dict[str, str]:
         env = {k: v for k, v in base.items() if not k.startswith("BINCFI_")}
-        env.update(BINCFI_STORE=str(self.store), BINCFI_UNINSTRUMENTED="deny")
+        # Every message on stderr, where the scenarios compare output (by default a warning
+        # goes there only on a terminal: docs/cases.md LDR-29).
+        env.update(BINCFI_STORE=str(self.store), BINCFI_UNINSTRUMENTED="deny", BINCFI_LOG="stderr")
         return env
 
     def through_loader(self, program: str, args: list[str]) -> tuple[list[str], None]:

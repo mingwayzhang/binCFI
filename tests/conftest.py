@@ -142,6 +142,9 @@ class CfiRuntime:
 
         env = {k: v for k, v in os.environ.items() if not k.startswith("BINCFI_")}
         env["BINCFI_STORE"] = str(self.store)
+        # Every message on stderr, where the tests read them (by default the loader writes a
+        # note to stderr only when it is a terminal: docs/cases.md LDR-29); "" for the default.
+        env["BINCFI_LOG"] = "stderr"
         env.update(extra)
         return env
 
@@ -151,6 +154,54 @@ class CfiRuntime:
         return subprocess.run(
             [str(self.loader), *map(str, argv)], env=env or self.env(), capture_output=True, timeout=timeout, check=False, **kw
         )
+
+
+class FakeSyslog:
+    """A syslog socket (the loader's BINCFI_SYSLOG) that keeps what it receives: datagrams, or
+    with stream=True, NUL-terminated messages on connections."""
+
+    def __init__(self, stream: bool = False):
+        import socket
+        import tempfile
+
+        self.dir = Path(tempfile.mkdtemp(prefix="bcl", dir="/tmp"))  # sun_path holds 107 bytes
+        self.path = self.dir / "log"
+        self.stream = stream
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM if stream else socket.SOCK_DGRAM)
+        self.sock.bind(str(self.path))
+        if stream:
+            self.sock.listen(16)
+        self.sock.setblocking(False)
+
+    def messages(self) -> list[bytes]:
+        out = []
+        while True:
+            try:
+                if not self.stream:
+                    out.append(self.sock.recv(65536))
+                    continue
+                conn, _ = self.sock.accept()
+            except BlockingIOError:
+                return out
+            with conn:
+                conn.settimeout(5)
+                data = b""
+                while chunk := conn.recv(65536):
+                    data += chunk
+                out += [m for m in data.split(b"\0") if m]
+
+    def close(self) -> None:
+        import shutil
+
+        self.sock.close()
+        shutil.rmtree(self.dir)
+
+
+@pytest.fixture
+def fake_syslog():
+    log = FakeSyslog()
+    yield log
+    log.close()
 
 
 @pytest.fixture(scope="session")

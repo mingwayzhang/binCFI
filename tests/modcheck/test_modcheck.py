@@ -185,6 +185,64 @@ def test_log_file(progs, cfi_runtime, tmp_path):
     assert re.findall(rb"^binCFI: WARNING: not instrumented, CFI not enforced: (.*) \(pid \d+\)$", log.read_bytes(), re.M) == [str(progs.c).encode()]
 
 
+WARN_C = "WARNING: not instrumented, CFI not enforced: {}"
+
+
+def test_messages_stay_off_a_pipe(progs, cfi_runtime, fake_syslog):
+    """By default (BINCFI_LOG unset) a warning goes to stderr only when it is a terminal: a
+    pipe there may be a protocol the program's parent reads (docs/cases.md LDR-29). It goes
+    to syslog instead, as `<12>binCFI[pid]: ...` (user.warning). A message that ends the
+    process goes to stderr as well (user.err)."""
+    env = cfi_runtime.env(BINCFI_LOG="", BINCFI_SYSLOG=str(fake_syslog.path))
+    after = cfi_runtime.run([progs.host, "reload", progs.c], env=env)
+    assert faulted(after) and after.stderr == b"", after
+    [msg] = fake_syslog.messages()
+    assert re.fullmatch(rb"<12>binCFI\[\d+\]: " + re.escape(WARN_C.format(progs.c).encode()), msg), msg
+    after = cfi_runtime.run([progs.host, "reload", progs.c], env={**env, "BINCFI_UNINSTRUMENTED": "deny"})
+    denied = f"denied: not instrumented: {progs.c}"
+    assert (after.returncode, after.stderr) == (127, f"binCFI: {denied}\n".encode()), after
+    assert [re.sub(rb"\[\d+\]", b"[]", m) for m in fake_syslog.messages()] == [f"<11>binCFI[]: {denied}".encode()]
+    # BINCFI_LOG=syslog: syslog, whatever fd 2 is. No syslog: dropped, the pipe still clean.
+    after = cfi_runtime.run([progs.host, "reload", progs.c], env={**env, "BINCFI_LOG": "syslog"})
+    assert after.stderr == b"" and len(fake_syslog.messages()) == 1, after
+    after = cfi_runtime.run([progs.host, "reload", progs.c], env={**env, "BINCFI_SYSLOG": str(fake_syslog.dir / "none")})
+    assert faulted(after) and after.stderr == b"", after
+
+
+def test_messages_on_a_terminal(progs, cfi_runtime, fake_syslog):
+    """On a terminal the warning is for the user, and syslog gets nothing."""
+    import pty
+
+    leader, follower = pty.openpty()
+    try:
+        env = cfi_runtime.env(BINCFI_LOG="", BINCFI_SYSLOG=str(fake_syslog.path))
+        argv = [cfi_runtime.loader, progs.host, "reload", progs.c]
+        after = subprocess.run(argv, env=env, stdout=subprocess.PIPE, stderr=follower, timeout=60, check=False)
+        os.set_blocking(leader, False)
+        seen = os.read(leader, 65536)
+    finally:
+        os.close(follower)
+        os.close(leader)
+    assert faulted(after), after
+    assert f"binCFI: {WARN_C.format(progs.c)}".encode() in seen, seen
+    assert fake_syslog.messages() == []
+
+
+def test_messages_to_a_stream_syslog(progs, cfi_runtime):
+    """Some syslog daemons listen on a stream socket: one NUL-terminated message per
+    connection, as syslog(3) sends."""
+    from tests.conftest import FakeSyslog
+
+    log = FakeSyslog(stream=True)
+    try:
+        after = cfi_runtime.run([progs.host, "reload", progs.c], env=cfi_runtime.env(BINCFI_LOG="syslog", BINCFI_SYSLOG=str(log.path)))
+        assert faulted(after) and after.stderr == b"", after
+        [msg] = log.messages()
+    finally:
+        log.close()
+    assert msg.startswith(b"<12>binCFI[") and msg.endswith(WARN_C.format(progs.c).encode()), msg
+
+
 def test_call_into_a_plugin_body_is_stopped(progs, cfi_runtime):
     """The target is in a module that was dlopen'ed: the loader registered it in the GTT."""
     before = original(progs.host, "body", progs.a)
