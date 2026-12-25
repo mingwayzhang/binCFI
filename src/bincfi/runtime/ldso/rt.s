@@ -227,7 +227,7 @@ __bincfi_sys_plain:
 	mov	%rsp, %rbp
 	.cfi_def_cfa_register rbp
 	and	$-16, %rsp
-	pushq	64(%rbp)			# the site's return address (rt.c jit_requester)
+	pushq	64(%rbp)			# the site's return address (jit.c jit_requester)
 	push	%r9				# a6, on the stack
 	mov	%r8, %r9
 	mov	%r10, %r8

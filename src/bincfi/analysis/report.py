@@ -6,6 +6,7 @@ from __future__ import annotations
 from collections import Counter
 from typing import Any
 
+from bincfi import jit
 from bincfi.analysis.module import Analysis
 from bincfi.analysis.targets import BranchKind, TargetClass
 
@@ -46,6 +47,7 @@ def to_json(a: Analysis) -> dict[str, Any]:
             }
             for jt in a.jump_tables
         ],
+        **jit.report_json(a),  # JIT engines' own findings (jit/__init__.py)
     }
 
 
@@ -66,4 +68,5 @@ def summary(a: Analysis) -> str:
         lines.append(f"  kCFI          {len(a.kcfi_checks)} type-check sites: built with -fsanitize=kcfi, not supported")
     if t.misaligned:
         lines.append(f"  misaligned    {len(t.misaligned)} candidate targets are not instruction boundaries")
+    lines += [f"  {line}" for line in jit.report_lines(a)]
     return "\n".join(lines)

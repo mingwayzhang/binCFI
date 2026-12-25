@@ -2,7 +2,7 @@
 """The system's JIT engines, whole process in deny mode (docs/design.md, "JIT engines").
 
 test_jit.py checks binCFI's side with stand-ins. Here the real modules of the engine catalog
-(rewrite/jit.py ENGINES) run their JIT code:
+(jit/catalog.py ENGINES) run their JIT code:
   - PCRE2's 8-, 16- and 32-bit libraries, through jit_pcre2.c (every case matched by the JIT
     and by the interpreter) and through grep -P;
   - CPython's perf trampolines, in python3.1x and in libpython3.1x.so (an embedder), running
@@ -30,6 +30,7 @@ from tests.system import system_lib, system_prog
 
 from bincfi import deploy, store
 from bincfi.elf import ElfImage
+from bincfi.jit import optin
 
 HERE = Path(__file__).parent
 DRIVER = HERE / "jit_pcre2.c"
@@ -41,8 +42,8 @@ SYSTEM_PATH = "/usr/local/bin:/usr/bin:/bin"
 
 def opt_in(rt, program, engines: list[str]) -> None:
     """As `bincfi jit enable` (or `disable`, with no engines): the record and the store copy's header."""
-    store.write_jit(rt.store, program, engines)
-    store.apply_jit(rt.store, ElfImage.from_path(program).build_id)
+    optin.write(rt.store, program, engines)
+    optin.apply(rt.store, ElfImage.from_path(program).build_id)
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -89,7 +90,7 @@ def pcre2(cfi_runtime, tmp_path_factory):
 
     yield build
     for progs in built.values():
-        store.write_jit(cfi_runtime.store, progs["jit"], [])
+        optin.write(cfi_runtime.store, progs["jit"], [])
 
 
 def native_pcre2(prog: Path, mode: str) -> bytes:
@@ -238,7 +239,7 @@ def embedder(cfi_runtime, python, tmp_path_factory):
     cfi_runtime.put_dependencies(prog)
     cfi_runtime.put(prog)
     yield prog
-    store.write_jit(cfi_runtime.store, prog, [])
+    optin.write(cfi_runtime.store, prog, [])
 
 
 # how trampolines are turned on: (interpreter options, environment, workload options)

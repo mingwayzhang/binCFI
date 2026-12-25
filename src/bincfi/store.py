@@ -3,11 +3,11 @@
 
 Layout, shared with the instrumented ld.so (runtime/ldso/rt.c, swap_in):
 
-    <root>/f10/<first two hex digits of the build-id>/<remaining hex digits>
+    <root>/f11/<first two hex digits of the build-id>/<remaining hex digits>
     <root>/overrides/<build-id>
-    <root>/jit/<the program's absolute path, symbolic links resolved>
+    <root>/jit/<the program's absolute path, symbolic links resolved>   (jit/optin.py)
 
-`f10` is the binCFI header format the loader understands. The loader looks a module up by
+`f11` is the binCFI header format the loader understands. The loader looks a module up by
 the build-id of the file it opened and uses the store copy only if it is a regular file
 owned by the user (or root), not writable by group or others, and carries the same build-id
 in its binCFI header.
@@ -18,11 +18,8 @@ that must check both tables whatever the analysis labelled them, one per line:
 rewrites the module, and `relax` patches the store copy that exists. The loader never reads
 it.
 
-A jit file opts one program in to JIT engines (`bincfi jit enable`, rewrite/jit.py): the
-engines' names, one per line. It is keyed by path rather than build-id, so it outlives a
-package upgrade. `put` sets the program copy's header word `jit_engines` from it, and
-`apply_jit` patches the store copy that exists; the loader reads only that word, from the
-main program's header.
+A jit record opts one program in to JIT engines (`bincfi jit enable`): jit/optin.py, which
+`put` asks for the program copy's opt-in word.
 """
 
 from __future__ import annotations
@@ -33,9 +30,8 @@ from pathlib import Path
 
 from bincfi.elf import ElfImage
 
-FORMAT_DIR = "f10"
+FORMAT_DIR = "f11"
 OVERRIDES_DIR = "overrides"
-JIT_DIR = "jit"
 
 
 def default_root() -> Path:
@@ -70,7 +66,7 @@ def build_id_of(original: str | os.PathLike) -> str:
     return bid
 
 
-def _atomic(dst: Path, produce, mode: int = 0o755) -> None:
+def atomic(dst: Path, produce, mode: int = 0o755) -> None:
     """Write `dst` through a temporary file in its directory: `produce(tmp_path)` fills it,
     then it is renamed over `dst`. Readers see the old file or the new one, never a partial
     one, and a process that has the old file mapped keeps it."""
@@ -97,6 +93,7 @@ def put(
     on its own. Under `bincfi run` the loader is already running: ld.so only records the
     name as its own."""
     from bincfi.deploy import LOADER, interpreter_for
+    from bincfi.jit import optin
     from bincfi.rewrite.rewriter import rewrite
 
     image = ElfImage.from_path(original)
@@ -106,17 +103,17 @@ def put(
     dst = path_for(root, bid)
     relaxed = set(rewrite_options.pop("relax", ())) | set(read_overrides(root, bid))
     interp = interpreter_for(image, loader if loader is not None else LOADER)
-    word = jit_word(root, bid)
+    word = optin.word(root, bid)
 
     def produce(tmp):
         rewrite(original, tmp, relax=relaxed, interp=interp, **rewrite_options)
-        if word:
+        if word:  # the program's JIT opt-in (jit/optin.py)
             with open(tmp, "r+b") as f:
                 data = bytearray(f.read())
                 f.seek(0)
-                f.write(with_jit_word(data, word, str(original)))
+                f.write(optin.with_word(data, word, str(original)))
 
-    _atomic(dst, produce)
+    atomic(dst, produce)
     return dst
 
 
@@ -152,7 +149,7 @@ def write_overrides(root: str | os.PathLike, build_id: str, entries: dict[int, s
         p.unlink(missing_ok=True)
         return p
     text = "".join(f"{site:#x} {reason}".rstrip() + "\n" for site, reason in sorted(entries.items()))
-    _atomic(p, lambda tmp: Path(tmp).write_text(text), mode=0o644)
+    atomic(p, lambda tmp: Path(tmp).write_text(text), mode=0o644)
     return p
 
 
@@ -167,85 +164,5 @@ def relax(root: str | os.PathLike, build_id: str) -> Path | None:
         return None
     module = RewrittenModule.from_path(dst)
     data = module.with_relaxed(set(read_overrides(root, build_id)))
-    _atomic(dst, lambda tmp: Path(tmp).write_bytes(data))
+    atomic(dst, lambda tmp: Path(tmp).write_bytes(data))
     return dst
-
-
-# -- JIT opt-in ------------------------------------------------------------------------------
-
-
-def jit_path(root: str | os.PathLike, program: str | os.PathLike) -> Path:
-    return Path(root) / JIT_DIR / os.path.realpath(program).lstrip("/")
-
-
-def read_jit(root: str | os.PathLike, program: str | os.PathLike) -> list[str]:
-    """The engines `program` is opted in to."""
-    p = jit_path(root, program)
-    if not p.is_file():
-        return []
-    return [w for line in p.read_text().splitlines() if (w := line.strip()) and not w.startswith("#")]
-
-
-def write_jit(root: str | os.PathLike, program: str | os.PathLike, engines: list[str]) -> Path:
-    from bincfi.rewrite.jit import ENGINE_BY_NAME
-
-    for e in engines:
-        if e not in ENGINE_BY_NAME:
-            raise ValueError(f"no JIT engine {e!r} (known: {', '.join(ENGINE_BY_NAME)})")
-    p = jit_path(root, program)
-    if not engines:
-        p.unlink(missing_ok=True)
-        return p
-    text = "".join(f"{e}\n" for e in sorted(set(engines)))
-    _atomic(p, lambda tmp: Path(tmp).write_text(text), mode=0o644)
-    return p
-
-
-def jit_records(root: str | os.PathLike) -> dict[str, list[str]]:
-    """Every opted-in program: its path -> its engines."""
-    top = Path(root) / JIT_DIR
-    out = {}
-    for p in sorted(top.rglob("*")) if top.is_dir() else ():
-        if p.is_file() and not p.name.startswith("."):
-            program = "/" + str(p.relative_to(top))
-            out[program] = read_jit(root, program)
-    return out
-
-
-def jit_word(root: str | os.PathLike, build_id: str) -> int:
-    """The header word for the copy of `build_id`: the engines of every opted-in program that
-    is this file now (two paths with one build-id share a store copy)."""
-    from bincfi.rewrite.jit import ENGINE_BY_NAME
-
-    word = 0
-    for program, engines in jit_records(root).items():
-        try:
-            same = ElfImage.from_path(program).build_id == build_id
-        except (OSError, ValueError):
-            continue
-        if same:
-            for e in engines:
-                if e in ENGINE_BY_NAME:
-                    word |= 1 << (ENGINE_BY_NAME[e].id - 1)
-    return word
-
-
-def with_jit_word(data: bytearray, word: int, label: str) -> bytes:
-    from bincfi.rewrite.emit import HEADER_JIT_ENGINES
-    from bincfi.rewrite.sites import RewrittenModule
-
-    off = RewrittenModule(bytes(data), label).header_offset + HEADER_JIT_ENGINES
-    data[off : off + 4] = word.to_bytes(4, "little")
-    return bytes(data)
-
-
-def apply_jit(root: str | os.PathLike, build_id: str) -> Path | None:
-    """Make the store copy of `build_id` (if there is one) carry its programs' opt-in, in a
-    new file renamed over the old one. Returns the store path, or None without a copy."""
-    dst = path_for(root, build_id)
-    if not dst.is_file():
-        return None
-    data = with_jit_word(bytearray(dst.read_bytes()), jit_word(root, build_id), str(dst))
-    _atomic(dst, lambda tmp: Path(tmp).write_bytes(data))
-    return dst
-

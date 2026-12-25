@@ -334,40 +334,6 @@ def audit(program: Path, root: Path) -> list[AuditEntry]:
     return entries
 
 
-# -- JIT engines (rewrite/jit.py) ---------------------------------------------------------------
-
-
-def jit_engines_loaded(program: Path) -> list[str]:
-    """The JIT engines among the program and the libraries it loads, by name only (the
-    rewrite verifies the rest)."""
-    from bincfi.elf import UnsupportedBinary
-    from bincfi.rewrite import jit
-
-    found: list[str] = []
-    for _, path in [(program.name, program), *dependencies(program)]:
-        if path is None:
-            continue
-        try:
-            e = jit.listed(ElfImage.from_path(path))
-        except (OSError, UnsupportedBinary, ValueError):
-            continue
-        if e is not None and e.name not in found:
-            found.append(e.name)
-    return found
-
-
-def jit_notes(programs: Iterable[Path], root: Path) -> list[str]:
-    """A note for each program known to need a JIT engine it is not opted in to."""
-    from bincfi.rewrite import jit
-
-    out = []
-    for prog in programs:
-        note = jit.note_for(prog)
-        if note is not None and note[0] not in store.read_jit(root, prog):
-            out.append(f"note: {prog} uses the {note[0]} JIT engine; unless `bincfi jit enable {prog}`, {note[1]}")
-    return out
-
-
 # -- prewarm -------------------------------------------------------------------------------
 
 # Where this system keeps libraries that are loaded by name (Ubuntu x86-64, multiarch).
