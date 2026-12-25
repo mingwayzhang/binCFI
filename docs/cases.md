@@ -2465,6 +2465,44 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   function, as old ld does.
 - **Commit:** fc32dd8.
 
+### JIT-7 V8's embedded blob: static code with no entry point binCFI can find (libnode)
+- **Transfer:** C++ → V8's embedded blob: an indirect call (`jit/engines/v8.py`).
+- **Where:** libnode.so.109 (Node.js 18.19.1, V8 10.2, Ubuntu 24.04); eval C07,
+  `node --jitless`.
+- **Shape:** V8 compiles its builtins (JSEntry, the bytecode handlers, ...) when V8 itself is
+  built and links them into `.text` as one blob, the embedded blob's code: 0xc747c0 to
+  0xdcf0c0, 1.42 MB. Each builtin starts at a 32-byte boundary, padded with `int3`, and none
+  starts with `endbr64` (the rest of libnode has 51,074). V8 reaches a builtin at the blob's
+  start plus an offset from its own tables (the isolate's builtin entry table). So the blob has
+  no FDE (it is the only FDE gap in libnode's `.text`) and no symbol (libnode has no
+  `.symtab`), and the module takes one code pointer to it, its start (a RELATIVE relocation at
+  0x2d80310). Its two other CK targets are builtins' own `lea 0(%rip),%r10` (0xc74896,
+  0xc7499d): before a fast call into C, a builtin stores its PC and frame pointer in the
+  isolate (`0x88(%r13)`, `0x80(%r13)`) for V8's stack walker.
+- **Symptom:** `node --jitless` is a violation at its first call into JavaScript: the indirect
+  call at libnode+0xf3a89f to JSEntry (0xc7e500), which is no CALL target. This is not JIT:
+  `--jitless` asks for no executable memory, yet the code it runs is static code where binCFI
+  found no entry points. With the JIT on, the same call fails first.
+- **Fix:** found and reported; the rewrite is unchanged. `jit/engines/v8.py` finds the blob through
+  the accessors V8 exports and itself uses to find its blob:
+  `v8::internal::DefaultEmbeddedBlobCode()` (0xf4ecd0: `endbr64; lea 0x2d80310(%rip),%rax;
+  mov (%rax),%rax; ret`, a relocated pointer to 0xc747c0) and `DefaultEmbeddedBlobCodeSize()`
+  (0xf4ece0: the same with `mov (%rax),%eax`, a constant 0x15a900). It then checks the range
+  against the binary: it lies in the file-backed part of an executable segment, no FDE covers
+  any of it, all of it is decoded, and no instruction outside it branches into it directly. A
+  module that fails a check has no blob found, and the summary names the check. `bincfi analyze`
+  (text and JSON `v8_blob`) and the rewrite summary report the blob, the code pointers to it
+  and its direct branches out of it (none in libnode). A call into the blob stays a violation
+  until V8's JIT support runs it natively in opted-in processes.
+- **Why:** these are V8's own facts, not a heuristic. Splitting the text at `int3` padding gives
+  2,194 candidate builtin starts and cannot be exact. On libnode the accessors give exactly the
+  FDE gap: the gap starts at 0xc7475c, and the blob at 0xc747c0, the next 64-byte boundary.
+  The accessors exist where V8's symbols are exported (libnode). A V8 linked into a program
+  without them (Chromium) has no blob found.
+- **Test:** `test_v8` (stand-ins of libnode: both accessor forms, a direct branch out of the
+  blob, and each check failing); libnode itself by hand (above).
+- **Commit:** the commit "JIT: find V8's embedded blob in libnode" (PR against main, 2026-12-25).
+
 ## Open cases and explained residue
 
 - **A function placed right after a call to a noreturn function is a return target.** In

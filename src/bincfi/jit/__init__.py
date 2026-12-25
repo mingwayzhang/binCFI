@@ -37,6 +37,7 @@ from dataclasses import dataclass
 from bincfi.jit import emit
 from bincfi.jit.catalog import ENGINE_BY_NAME, ENGINES, engine_word, listed, note_for
 from bincfi.jit.core import ENTRY_SIZE, ExecRequest, JitError, JitModule, exec_requests, request_summary, with_entries
+from bincfi.jit.engines import v8
 
 __all__ = [
     "ENGINES", "ENGINE_BY_NAME", "ENTRY_SIZE", "ExecRequest", "JitError", "JitModule", "Plan",
@@ -82,6 +83,9 @@ def plan(a, runtime: bool = False) -> Plan:
         requests = request_summary(exec_requests(a))
         if requests:
             lines.append(f"{requests}; no JIT engine binCFI supports: denied at run time")
+    blob = v8.rewrite_line(a)
+    if blob:
+        lines.append(blob)
     return Plan(jm, tuple(lines))
 
 
@@ -95,9 +99,10 @@ def patch(image, data: bytes, jm: JitModule | None, symbols: dict[str, int], cod
 
 def report_json(a) -> dict:
     """`bincfi analyze -o`'s JIT fields."""
-    return {}
+    return {"v8_blob": v8.report_json(a)}
 
 
 def report_lines(a) -> list[str]:
     """`bincfi analyze`'s JIT lines."""
-    return []
+    line = v8.analyze_line(a)
+    return [line] if line else []

@@ -25,7 +25,7 @@ binCFI is a new implementation, written from the published paper and this reposi
 ```
 src/bincfi/      the tool: cli.py, store.py, deploy.py, discover.py (prewarm's predictions), elf/ (reader, writer), disasm/, analysis/ (anchors: M5d shadow stack hooks), rewrite/ (emit, mtt, assemble, rewriter, ldso, libffi, ehframe: translated FDEs and LSDAs, rseq: translated rseq descriptors), runtime/ (lookup.s; ldso/rt.c + rt.s: the loader's runtime), daemon/ (later)
                  jit/: everything about JIT engines, kept apart from the general code (docs/design.md "JIT engines" item 9; tests/unit/test_jit_separation.py):
-                 core (requests of executable memory, allowed sets, entries), catalog (the name list), engines/ (pcre2, cpython: each engine's facts and
+                 core (requests of executable memory, allowed sets, entries), catalog (the name list), engines/ (pcre2, cpython, v8: each engine's facts and
                  special cases), emit (header fields, gate stubs, the JIT record), optin (`bincfi jit enable` records, notes), cli; runtime/jit.s and runtime/ldso/jit.c
                  (included by rt.c) are its runtime
 tests/unit/      unit tests
