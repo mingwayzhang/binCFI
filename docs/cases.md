@@ -507,6 +507,38 @@ Open cases, and residue that was explained but not changed, are listed at the en
 - **Test:** `test_targets::test_table_base_held_for_the_whole_function`.
 - **Commit:** the commit "Analysis: a table base held in a callee-saved register for the whole function (JT-18)".
 
+### JT-19 A string instruction between a table's base and its dispatch (Oniguruma)
+- **Transfer:** a switch's jump table (`movslq (%rax,%rcx,4),%rcx; add %rax,%rcx; notrack jmp
+  *%rcx`), analysis/jumptables.py `_implicit_writes` and `_dest`.
+- **Where:** Oniguruma 6.9.9 (`libonig.so.5.4.0`, Ubuntu 24.04; the dispatch at 0x1dd2f in the
+  static function at 0x1dc60), the regular expression library of PHP's mbstring (and of jq):
+  `mb_ereg*` and `mb_split` paths stop under binCFI ("CFI violation: ijmp at … to …"): 63 of
+  the 386 tests of php-src's `ext/mbstring/tests` and `Zend/tests/arginfo_zpp_mismatch*.phpt`
+  (PHP 8.3, Ubuntu 24.04), and `arginfo_zpp_mismatch.phpt` on six of the eight roots with PHP
+  8 (RHEL 9, Ubuntu 22.04 and 24.04, Debian 12 and 13, Amazon Linux 2023; Leap 15.6 has no
+  libonig, and Ubuntu 26.04's build has no such shape).
+- **Shape:** GCC loads the table's base with `lea …(%rip),%rax`, then copies a structure with
+  `rep movsq`, and dispatches through %rax a few instructions later.
+- **Symptom:** the backward walk took every string instruction without a register operand
+  (`movs`, `cmps`) to write %rax as well as %rcx, %rsi and %rdi, so `rep movsq` "clobbered" the
+  base: the table was not resolved and its 11 cases were in no target class. The model was also
+  wrong in the other direction: `stos`, `lods` and `scas` (which name %rax as an operand) wrote
+  nothing, and `scas`, a comparison, wrote %rax.
+- **Fix:** each string instruction writes its own pointers: `movs` and `cmps` %rsi and %rdi;
+  `stos` and `scas` %rdi; `lods` %rsi and %rax; with a `rep` prefix also %rcx. `scas` has no
+  destination register. SSE's `movsd`/`cmpsd` (register operands) are not string instructions.
+- **Why:** the Intel SDM's definitions of these instructions. `compare_analysis.py`: libonig
+  gains this table (11 targets) in RHEL 9, Ubuntu 22.04 and 24.04, Debian 12 and 13 and Amazon
+  Linux 2023 (where stores between the bound check and the index load could alias the checked
+  slot, the bound is dropped and the table ends at its 11 entries, as before for such tables);
+  nothing else changes in libc, libstdc++, python3.12 and libpython3.12, perl and libperl,
+  Ubuntu's php8.3 and opcache.so, Ubuntu 26.04's libonig, ld.so, libcrypto, libssl, ICU,
+  sqlite, glib, gnutls, libbfd, bash, vim, git, gdb and ssh. Then `ext/mbstring/tests` pass
+  under binCFI (with the JIT off and in both JIT modes).
+- **Test:** `test_targets::test_string_instruction_between_base_and_dispatch` (`rep movsq`,
+  `movsq`, `rep cmpsb`, `repne scasb` failed before; `rep stosq` guards the other direction).
+- **Commit:** the commit "Analysis: string instructions write only their own registers (JT-19)".
+
 ## Targets
 
 ### TGT-1 Pointer to data inside code (corpus `datatext`)

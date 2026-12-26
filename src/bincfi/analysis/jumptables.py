@@ -151,6 +151,15 @@ _GPR = frozenset(
     ["rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp"] + [f"r{i}" for i in range(8, 16)]
 )
 
+# The registers a string instruction writes besides memory (and %rcx under a rep prefix).
+_STRING_WRITES = {
+    "movs": {"rsi", "rdi"},
+    "cmps": {"rsi", "rdi"},
+    "stos": {"rdi"},
+    "scas": {"rdi"},
+    "lods": {"rsi", "rax"},
+}
+
 
 def _implicit_writes(insn: Insn) -> set[str]:
     m = insn.mnemonic
@@ -162,15 +171,19 @@ def _implicit_writes(insn: Insn) -> set[str]:
         return {"rax", "rdx"} | ({"rcx"} if m == "rdtscp" else set())
     if m == "cpuid":
         return {"rax", "rbx", "rcx", "rdx"}
-    if m.startswith(("movs", "stos", "lods", "scas", "cmps")) and not insn.reg_ops:
-        return {"rcx", "rsi", "rdi", "rax"}
+    if m[:4] in _STRING_WRITES and m[4:] in ("b", "w", "d", "q") and not (m[:4] in ("movs", "cmps") and insn.reg_ops):
+        # A string instruction (SSE's movsd/cmpsd have register operands) steps only its own
+        # pointers, and %rcx under a rep prefix: `rep movsq` between a table's base and its
+        # dispatch leaves the base in %rax (docs/cases.md JT-19).
+        rep = any(p.startswith("rep") for p in insn.prefixes.split())
+        return _STRING_WRITES[m[:4]] | ({"rcx"} if rep else set())
     if m in ("xchg", "xadd", "cmpxchg"):
         return {reg64(r) for r in insn.reg_ops} | {"rax"}
     return set()
 
 
 def _dest(insn: Insn) -> str | None:
-    if insn.mnemonic in ("cmp", "test", "push", ".byte", "bt") or insn.flow is not Flow.NONE:
+    if insn.mnemonic in ("cmp", "test", "push", ".byte", "bt") or insn.mnemonic.startswith("scas") or insn.flow is not Flow.NONE:
         return None
     if insn.mnemonic in ("cdqe", "cltq"):
         return "rax"

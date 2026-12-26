@@ -219,6 +219,44 @@ case3: mov $13, %eax
     (jt,) = [jt for jt in a.jump_tables if jt.site == site]
     assert set(jt.targets) == cases(img) and a.branches[site] is BranchKind.JTAB
 
+
+@pytest.mark.parametrize("copy", ["rep movsq", "movsq", "rep stosq", "rep cmpsb", "repne scasb"])
+def test_string_instruction_between_base_and_dispatch(assemble, copy):
+    """docs/cases.md JT-19: Oniguruma's matcher (libonig.so.5.4.0, Ubuntu 24.04) loads a
+    switch table's base into %rax, copies its state with `rep movsq`, and dispatches through
+    %rax. A string instruction writes its own pointers (and %rcx under rep), never %rax: the
+    base is still there. (`stos` and `scas` read %rax; `lods` writes it.)"""
+    src = (
+        "    .text\n"
+        + labels("switch_dispatch", "case0", "case1", "case2", "case3")
+        + FUNC.format("f_match")
+        + f"""
+    lea .Lsw(%rip), %rax
+    mov %rdx, %rsi
+    mov $4, %ecx
+    {copy}
+    cmpl $3, (%r12)
+    ja .Lout
+    mov (%r12), %ecx
+    movslq (%rax,%rcx,4), %rcx
+    add %rax, %rcx
+switch_dispatch:
+    notrack jmp *%rcx
+.Lout:
+    xor %eax, %eax
+    ret
+"""
+        + CASES
+        + END
+        + REL_TABLE.format(".Lsw")
+    )
+    a = analyze(ElfImage.from_path(assemble(src)))
+    img = a.image
+    site = sym(img, "switch_dispatch")
+    (jt,) = [jt for jt in a.jump_tables if jt.site == site]
+    assert set(jt.targets) == cases(img) and a.branches[site] is BranchKind.JTAB
+
+
 def test_jump_through_the_register_a_table_set(assemble):
     """docs/cases.md JT-16: glibc 2.28 to 2.35's __memmove_ssse3 enters each shl_N block
     through a table with %r9 = the block's own address, adds the offset of the block's loop
