@@ -6,11 +6,13 @@ test_jit.py checks binCFI's side with stand-ins. Here the real modules of the en
   - PCRE2's 8-, 16- and 32-bit libraries, through jit_pcre2.c (every case matched by the JIT
     and by the interpreter) and through grep -P;
   - CPython's perf trampolines, in python3.1x and in libpython3.1x.so (an embedder), running
-    jit_cpython.py: turned on by -X perf, by PYTHONPERFSUPPORT=1 and at run time.
+    jit_cpython.py: turned on by -X perf, by PYTHONPERFSUPPORT=1 and at run time;
+  - PHP's opcache JIT (PHP 8.0 to 8.6; opcache.so, or built into the program from 8.5), running
+    jit_php.php with the function JIT and the tracing JIT.
 Opted in (`bincfi jit enable`), a program prints what it prints natively, with nothing on
 stderr. Not opted in, its engine's requests are denied: PCRE2 falls back to its interpreter
-(the same matches), CPython fails as documented (docs/usage.md). Each test skips where the
-system lacks the module.
+(the same matches), CPython fails as documented (docs/usage.md), PHP stops (8.0 to 8.5: at its first
+JIT code; 8.6: at start-up). Each test skips where the system lacks the module.
 
 jit_pcre2.c's cases reach every member of the allowed set A of PCRE2 10.42's three libraries
 (Ubuntu 24.04) but PCRE2's default allocator callbacks, which JIT code never calls: checked
@@ -35,6 +37,8 @@ from bincfi.jit import optin
 HERE = Path(__file__).parent
 DRIVER = HERE / "jit_pcre2.c"
 WORKLOAD = HERE / "jit_cpython.py"
+PHP_WORKLOAD = HERE / "jit_php.php"
+NOT_OPTED_IN = b"a JIT engine asks for executable memory in a program not opted in to it"
 DENY = {"BINCFI_UNINSTRUMENTED": "deny"}
 DENIED = b"denied: executable memory outside any module"
 SYSTEM_PATH = "/usr/local/bin:/usr/bin:/bin"
@@ -53,6 +57,9 @@ def originals():
     paths = [system_lib(f"libpcre2-{w}.so.0") for w in (8, 16, 32)] + [system_prog("grep")]
     if python is not None:
         paths += [python, system_lib(f"lib{python.name}.so.1.0")]
+    php = system_php()
+    if php is not None:
+        paths += [p for p in php[:2] if p is not None]
     return hash_files([p for p in paths if p.exists()])
 
 
@@ -313,6 +320,78 @@ def test_embedded_cpython_not_opted_in(cfi_runtime, embedder):
 def check_refused(r):
     assert r.returncode == 0 and DENIED in r.stderr, r
     assert r.stdout.startswith(b"activate refused\n") and r.stdout.endswith(b"perf map False False\n"), r
+
+
+# -- PHP's opcache JIT ---------------------------------------------------------------------
+
+
+def system_php() -> tuple[Path, Path | None, list[str]] | None:
+    """(the program, opcache.so or None when it is built in (PHP 8.5+), the options that load
+    it with nothing else), or None without a PHP that has opcache's JIT (PHP 8; 7.4 has
+    opcache but no JIT)."""
+    import shutil
+
+    found = shutil.which("php", path=SYSTEM_PATH)
+    if found is None:
+        return None
+    php = Path(os.path.realpath(found))
+    probe = "echo PHP_EXTENSION_DIR, ' ', (PHP_VERSION_ID >= 80000 && function_exists('opcache_get_status')) ? 1 : 0;"
+    for load in ([], ["-d", "zend_extension=opcache"]):
+        r = subprocess.run([php, "-n", *load, "-r", probe], capture_output=True, timeout=60)
+        out = r.stdout.decode().split()
+        if r.returncode == 0 and len(out) == 2 and out[1] == "1":
+            module = Path(out[0]) / "opcache.so"
+            return php, (module if load and module.exists() else None), ["-n", *load]
+    return None
+
+
+JIT_MODES = {
+    "function": ["-d", "opcache.jit=1205"],  # every function compiled when its file is loaded
+    "tracing": ["-d", "opcache.jit=1254", "-d", "opcache.jit_hot_loop=1", "-d", "opcache.jit_hot_func=1",
+                "-d", "opcache.jit_hot_return=1", "-d", "opcache.jit_hot_side_exit=1"],
+}
+
+
+def php_argv(php, mode: str) -> list:
+    program, _, load = php
+    return [program, *load, "-d", "opcache.enable_cli=1", "-d", "opcache.jit_buffer_size=32M", *JIT_MODES[mode], PHP_WORKLOAD]
+
+
+@pytest.fixture(scope="module")
+def php(cfi_runtime):
+    found = system_php()
+    if found is None:
+        pytest.skip("no PHP with opcache's JIT")
+    program, module, _ = found
+    # PHP loads libgcc_s to unwind (opcache's frame probe; the default manifest has it), and
+    # Fedora's opcache.so links libcapstone (its JIT disassembler)
+    cfi_runtime.put_dependencies(program, deploy.default_manifest())
+    cfi_runtime.put(program)
+    if module is not None:
+        cfi_runtime.put_dependencies(module)
+        cfi_runtime.put(module)
+    opt_in(cfi_runtime, program, ["opcache"])
+    yield found
+    opt_in(cfi_runtime, program, [])
+
+
+@pytest.mark.parametrize("mode", list(JIT_MODES))
+def test_php_runs_its_jit_code(cfi_runtime, php, mode):
+    native = subprocess.run(php_argv(php, mode), capture_output=True, timeout=120)
+    assert native.returncode == 0 and native.stdout.endswith(b"jit on\n"), native
+    r = cfi_runtime.run(php_argv(php, mode), env=cfi_runtime.env(**DENY), timeout=300)
+    assert (r.returncode, r.stdout, r.stderr) == (0, native.stdout, b""), r
+
+
+def test_php_not_opted_in(cfi_runtime, php):
+    """Its JIT memory is refused, and the loader says once what to do; PHP 8.0 to 8.5 ignore the
+    refusal and stop at their first JIT code, 8.6 stops at start-up."""
+    opt_in(cfi_runtime, php[0], [])
+    try:
+        r = cfi_runtime.run(php_argv(php, "function"), env=cfi_runtime.env(**DENY), timeout=300)
+    finally:
+        opt_in(cfi_runtime, php[0], ["opcache"])
+    assert r.returncode != 0 and r.stderr.count(NOT_OPTED_IN) == 1 and DENIED in r.stderr, r
 
 
 def test_originals_unchanged(originals):

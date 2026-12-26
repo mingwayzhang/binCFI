@@ -410,8 +410,9 @@ __bincfi_ss_commit:
 # the target up in the CALL table and, with `both` = 1, then in the RET table; targets
 # outside the module go to the dispatcher in `slot`. `kind` names the policy in a violation
 # report. With `jit` (a JIT engine's module, for tail calls): runtime/jit.s BINCFI_JIT_OTHER,
-# the tail-calling function's return slot at F = 144(%rsp).
-.macro BINCFI_JUMP name, kind, slot, both, jit=0
+# the tail-calling function's return slot at F = 144(%rsp); with `jjump` (an engine module,
+# for unlabelled jumps): runtime/jit.s BINCFI_JIT_JUMP.
+.macro BINCFI_JUMP name, kind, slot, both, jit=0, jjump=0
 	.type	\name, @function
 \name:
 	.cfi_startproc
@@ -450,6 +451,8 @@ __bincfi_ss_commit:
 .Ljother\@:					# another module: the dispatcher's translation
 .if \jit
 	BINCFI_JIT_OTHER .Ljfound\@, .Ljgo\@, .Ljbad\@, 144
+.elseif \jjump
+	BINCFI_JIT_JUMP .Ljfound\@, .Ljgo\@, .Ljbad\@
 .else
 	BINCFI_OTHER \slot, .Ljbad\@
 .endif
@@ -465,7 +468,7 @@ __bincfi_ss_commit:
 
 	BINCFI_JUMP __bincfi_tail, .Lbincfi_kind_tail, __bincfi_link_call, 0, __bincfi_jit_engine
 	BINCFI_JUMP __bincfi_jtab, .Lbincfi_kind_jtab, __bincfi_link_call, 0
-	BINCFI_JUMP __bincfi_ij, .Lbincfi_kind_ij, __bincfi_link_ijmp, 1
+	BINCFI_JUMP __bincfi_ij, .Lbincfi_kind_ij, __bincfi_link_ijmp, 1, 0, __bincfi_jit_engine
 
 # CFI violation: print "binCFI: CFI violation: <kind> at <site> to <target>" with raw
 # system calls and abort (SIGABRT with the default action, as abort(3) does). %rdi = kind

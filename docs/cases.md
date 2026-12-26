@@ -2385,6 +2385,9 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   a different instruction than the original's.
 - **Test:** `test_jit::test_no_entry_where_its_bytes_are_used` (the loop head).
 - **Commit:** b2e65b0.
+- **Relaxed by JIT-9** (2026-12-25): a direct branch in original code runs only after JIT code
+  has jumped to a non-entry address of an opened page, which is the residual JIT-1 already
+  accepts (design.md, "JIT engines" item 5); only another entry in T+1..T+4 is a conflict.
 
 ### JIT-2 A fixed-address engine's entries opened before its header was mapped (python3.12)
 - **Transfer:** none; the loader's page opening (rt.c `jit_open`).
@@ -2529,6 +2532,154 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
 - **Test:** `test_v8` (stand-ins of libnode: both accessor forms, a direct branch out of the
   blob, and each check failing); libnode itself by hand (above).
 - **Commit:** the commit "JIT: find V8's embedded blob in libnode" (PR against main, 2026-12-25).
+
+### JIT-8 A function shorter than its entry, with padding after it (builds without endbr64)
+- **Transfer:** JIT code → static code: the entry over a member of A (jit/core.py `_Rules.known_bytes`, rule 1).
+- **Where:** PHP 8.2 on Debian 12 (`php8.2`: 17 functions, and its extension modules) and on
+  openSUSE Leap 15.6: builds without `-fcf-protection`, so no `endbr64` at function starts.
+- **Shape:** an address-taken function of 1 to 4 bytes (`ret`; `xor %eax,%eax; ret`), its FDE
+  ending there, followed by the alignment padding GCC puts before the next function (nops or
+  int3, in no FDE, never reached).
+- **Symptom:** v1's rule needed the entry's 5 bytes inside the function's FDE: no entry, and the
+  module was no engine module ("its first 5 bytes leave its FDE").
+- **Fix:** the bytes past the FDE's end may be overwritten when they are alignment padding:
+  decoded as nop or int3, in no FDE, not reached, and not read (rule 3 applies to all 5 bytes).
+- **Why:** padding is no code and no data: nothing reaches or reads it. A function followed
+  directly by another FDE still gets no entry (or is forwarded, JIT-11).
+- **Test:** `test_jit_entries::test_tiny_function_takes_the_padding_after_it`,
+  `test_function_without_room_makes_the_module_unsupported`.
+- **Commit:** the commit "JIT v2 Phase 2: PHP 8's opcache JIT (8.0 to 8.6)".
+
+### JIT-9 A direct branch target inside an entry's bytes does not matter (PHP's VM, GCC's tail merging)
+- **Transfer:** JIT code → static code: the entry over a member of A (jit/core.py, rule 2).
+- **Where:** PHP 8.x's `execute_ex` on most roots (Ubuntu 24.04's php8.3: the handler labels at
+  0x397214 and 0x39896c); 29 targets over the 16 roots measured.
+- **Shape:** GCC merges the tails of two VM handlers, so a neighbouring handler's `je L+4`
+  lands 4 bytes into handler label L; small loops in functions do the same 2 bytes in.
+- **Symptom:** v1 refused an entry where any target (of any class, or of a direct branch) lay in
+  T+1..T+4.
+- **Fix:** only another entry starting in T+1..T+4 is a conflict.
+- **Why:** original code runs natively only through entries: a direct branch in original code
+  never executes, and translated code branches to translations. A return address or a
+  landing pad there is reached through binCFI's checks, which translate it. What would break is
+  two entries overlapping.
+- **Test:** `test_jit_entries::test_direct_branch_target_inside_the_entry_does_not_matter`.
+- **Commit:** the commit "JIT v2 Phase 2: PHP 8's opcache JIT (8.0 to 8.6)".
+
+### JIT-10 A number in a position-independent module's data is no pointer into an entry
+- **Transfer:** JIT code → static code: the entry over a member of A (jit/core.py, rule 3).
+- **Where:** PHP 8.0 on Rocky 9 (`php`: the words 0x224800 and 0x440000 in its data, equal to
+  addresses 4 bytes into an address-taken function and a VM handler); 28 targets over the 16
+  roots.
+- **Shape:** an aligned word in the data equals an instruction boundary inside T's first 5
+  bytes. binCFI's word scan counts such words as code pointers.
+- **Symptom:** v1 counted scanned words as data pointers into the entry and refused it.
+- **Fix:** in a position-independent module only a relocated word is a pointer; scanned words
+  count in position-dependent modules, as for the allowed set itself (JIT-6).
+- **Why:** a PIE or shared object cannot hold an absolute address without a relocation: the
+  word is a number that happens to match.
+- **Test:** `test_jit_entries::test_number_in_the_data_of_a_pic_module_is_no_pointer` (the word
+  is in binCFI's word scan, which v1 used).
+- **Commit:** the commit "JIT v2 Phase 2: PHP 8's opcache JIT (8.0 to 8.6)".
+
+### JIT-11 A 2-byte jump at a member of A: forwarded to its target's entry
+- **Transfer:** JIT code → static code (jit/core.py, rule 4).
+- **Where:** PHP 8.2 on Debian 12 (`php8.2`: 0xf32c9, a 2-byte FDE `jmp 0xf32b1`, the next FDE
+  right after it; and 2 in its `ffi.so`).
+- **Shape:** GCC's cold stubs: a part of a function with an FDE of its own made of one short
+  jump, with another FDE right after it, and its address taken.
+- **Symptom:** no room for 5 bytes (JIT-8 does not apply: the next bytes are code), so v1 made
+  the module no engine module.
+- **Fix:** T gets no bytes; its jump's target X gets the entry (with T's kind) and must pass the
+  rule itself. JIT code reaching T runs T's own `jmp X` natively and lands on X's entry; T's
+  page is opened with the entries' (the record lists T with no destination).
+- **Why:** the short jump is the original's own transfer to X: running it natively does what the
+  original does, and X's entry takes over. A target whose X fails is refused as before.
+- **Test:** `test_jit_entries::test_two_byte_jump_forwards_to_its_target`.
+- **Commit:** the commit "JIT v2 Phase 2: PHP 8's opcache JIT (8.0 to 8.6)".
+
+### JIT-12 Labels closer than 5 bytes: the later one gets the entry, the other is reported (openSUSE's timelib)
+- **Transfer:** JIT code → static code: label entries (jit/core.py `plan_entries`).
+- **Where:** PHP 8.2 on openSUSE Leap 15.6 (`php`: 6 labels of timelib's date scanner, a
+  re2c computed-goto table, e.g. 0x47ef70 and 0x47ef74).
+- **Shape:** two code-pointer labels 4 bytes apart: the first label's instruction is 4 bytes
+  (`add $1,%rbx`), then the second label.
+- **Symptom:** two 5-byte entries cannot both be written.
+- **Fix:** the later label gets its entry; the earlier one gets none and the rewrite summary
+  reports it ("N labels without an entry"). JIT code reaching it would fault on its closed
+  page: fail closed. A *function* that can get no entry still makes the module no engine
+  module.
+- **Why:** labels in A are every code-pointer label inside an engine module's functions (user,
+  2026-12-25), which includes computed-goto tables of code no JIT enters (a date scanner).
+  Refusing the engine for them would leave openSUSE's PHP without its JIT for nothing; none of
+  the 5.2 million JIT units scanned in Phase 0 refers to such a label.
+- **Test:** `test_jit_entries::test_labels_too_close_for_two_entries`,
+  `test_relocated_pointer_into_the_entry`.
+- **Commit:** the commit "JIT v2 Phase 2: PHP 8's opcache JIT (8.0 to 8.6)".
+
+### JIT-13 opcache's allocation sites: every request of executable memory in its modules
+- **Transfer:** none; the engine's facts (jit/engines/opcache.py `facts`).
+- **Where:** PHP 8.0 to 8.6 (16 roots): opcache.so up to 8.4, the program from 8.5.
+- **Shape:** 8.0 to 8.3 export `zend_jit_startup` and `zend_jit_protect`, whose `mprotect`
+  calls make the JIT buffer R|X. 8.4 makes them static, and its start-up request has a computed
+  protection. 8.6 inlines `zend_jit_protect` into 15 functions, behind
+  `zend_accel_error_noreturn` cold paths, so even its error string is not in them.
+- **Symptom:** a rule naming sites by exported function, or by the error string, finds none or
+  some of them on newer versions.
+- **Fix:** the allocation sites are every call in the engine's modules that asks for executable
+  memory (constant PROT_EXEC or computed protection; jit/core.py `exec_requests`), and the
+  engine may map RWX (ZTS builds unprotect to RWX; `opcache.jit_debug`'s perf and gdb modes).
+- **Why:** every such site in opcache's code is opcache's own (the JIT, IR's allocator,
+  `huge_code_pages`, the perf marker, the shared-memory protector); the program adds one
+  computed site, its file-stream `mmap`, which never asks for PROT_EXEC. Checked at run time on
+  the 16 roots (a seccomp trap logging every PROT_EXEC request and its caller): every request
+  comes from one of these sites. The runtime still requires the request to come from such a
+  site, in a program opted in.
+- **Test:** `test_jit_php::test_modules_of_the_engine`; the php-src suites in the roots
+  (PROGRESS.md).
+- **Commit:** the commit "JIT v2 Phase 2: PHP 8's opcache JIT (8.0 to 8.6)".
+
+### JIT-14 PHP's extension modules belong to the opcache engine by the extension ABI
+- **Transfer:** JIT code → static code in an extension module (jit/engines/opcache.py `member`).
+- **Where:** every PHP: mbstring, intl, ctype, ... and third-party extensions (redis, imagick,
+  xdebug), in each distribution's directory (/usr/lib/php/<api>/, /usr/lib64/php/modules/,
+  /usr/lib64/php8/extensions/, /usr/lib64/php8.6/modules/).
+- **Shape:** JIT code calls a builtin function's handler (`zif_*`) through the pointer the
+  extension's function table holds: a function of another module than the program or
+  opcache.so.
+- **Symptom:** with the engine limited to the program and opcache.so, such a call reaches a
+  closed page: SIGSEGV.
+- **Fix:** a module that exports `get_module` and uses the Zend API (an undefined `zend_*`
+  symbol) is a module of the engine: entries at its A, no allocation site. The program and
+  opcache.so are still named (the program's file name with `execute_ex`; `opcache.so` with
+  `zend_extension_entry`). In a multi-module engine, A also holds every exported function:
+  another module of the engine (an extension installed later included) can read its address
+  from a GOT slot and pass it to the JIT.
+- **Why:** no name list covers third-party extensions or each distribution's directory; the
+  extension ABI is what PHP itself loads them by.
+- **Test:** `test_jit_php::test_modules_of_the_engine`, `test_vm_jumps_into_jit_code_and_back`
+  (the JIT code calls the extension through its table and the program's export through
+  opcache.so's GOT).
+- **Commit:** the commit "JIT v2 Phase 2: PHP 8's opcache JIT (8.0 to 8.6)".
+
+### JIT-15 A one-byte `ret` function with the next FDE right after it: runs natively
+- **Transfer:** JIT code → static code (jit/core.py, rule 5).
+- **Where:** PHP 8.2 on Debian 12 (`php8.2`) and on openSUSE Leap 15.6: the exported stub
+  `zend_output_debug_string` (a `ret`; it does something only on Windows), with the next
+  function, `_zend_bailout`, starting at the next byte: no alignment in those builds.
+- **Shape:** a member of A (here by the export rule, JIT-14) whose first instruction is `ret`,
+  with no padding after it.
+- **Symptom:** no room for an entry, and it is no 2-byte jump (JIT-11): the module was no
+  engine module ("its first 5 bytes leave its FDE"), so PHP on those two distributions had no
+  JIT (the VM's dispatch into JIT code was then a violation).
+- **Fix:** no bytes written; T's page is opened with the entries' (the record lists T with no
+  destination), and JIT code calling T runs its `ret` natively.
+- **Why:** a native `ret` returns to whoever called T, as the original does, and touches no
+  shadow stack entry: called from JIT code, it goes back to the JIT code (the gate would have
+  pushed {R, R} and the translation popped it again); tail-jumped to from JIT code entered by
+  binCFI's conversion, it returns to R′, which the conversion wrote. Nothing else runs.
+- **Test:** `test_jit_entries::test_lone_return_runs_natively`.
+- **Commit:** the commit "JIT v2 Phase 2: PHP 8's opcache JIT (8.0 to 8.6)".
 
 ## Open cases and explained residue
 

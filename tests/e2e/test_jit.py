@@ -297,6 +297,7 @@ int main(void) {
 needs_gcc = pytest.mark.skipif(shutil.which("gcc") is None, reason="needs gcc")
 DENY = {"BINCFI_UNINSTRUMENTED": "deny"}
 DENIED = b"denied: executable memory outside any module"
+NOT_OPTED_IN = b"a JIT engine asks for executable memory in a program not opted in to it: `bincfi jit enable PROGRAM`"
 
 
 @pytest.fixture(scope="module")
@@ -406,6 +407,8 @@ def test_program_that_is_an_engine(cfi_runtime, tmp_path):
 def test_program_not_opted_in_gets_no_jit_memory(cfi_runtime, progs, mode):
     r = run(cfi_runtime, progs["plain"], mode)
     assert (r.returncode, r.stdout) == (0, b"no JIT memory\n") and DENIED in r.stderr, r
+    # the engine's own allocator asked: the loader says once what to do (jit.c, C7)
+    assert r.stderr.count(NOT_OPTED_IN) == 1, r
 
 
 @pytest.mark.parametrize(
@@ -422,7 +425,7 @@ def test_only_the_verified_site_makes_zones(cfi_runtime, progs, mode, made, refu
     native = subprocess.run([progs["jit"], mode], capture_output=True, timeout=60)
     assert native.stdout == made
     r = run(cfi_runtime, progs["jit"], mode)
-    assert (r.returncode, r.stdout) == (0, refused) and DENIED in r.stderr, r
+    assert (r.returncode, r.stdout) == (0, refused) and DENIED in r.stderr and NOT_OPTED_IN not in r.stderr, r
 
 
 @needs_gcc

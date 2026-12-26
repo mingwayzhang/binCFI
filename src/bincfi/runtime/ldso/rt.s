@@ -94,6 +94,7 @@ __bincfi_sig_tramp:
 	BINCFI_DISPATCH __bincfi_dispatch_call, 1
 	BINCFI_DISPATCH __bincfi_dispatch_ijmp, 2
 	BINCFI_DISPATCH __bincfi_dispatch_jcall, 3	# a JIT engine module's icall and tail (lookup.s)
+	BINCFI_DISPATCH __bincfi_dispatch_jijmp, 4	# a JIT engine module's ijmp (runtime/jit.s)
 
 # vDSO trampolines (rt.c vdso_tramp): a call or jump from rewritten code to the vDSO's
 # function i goes to trampoline i instead (16 bytes apart, rt.c NVDSO and VDSO_STRIDE). It

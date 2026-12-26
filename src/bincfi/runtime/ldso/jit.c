@@ -37,30 +37,46 @@ static void jit_open(const struct state *s, u64 base, const struct hdr *h) {
     if (!h->jit_engine || !((s->jit_engines >> (h->jit_engine - 1)) & 1)) return;
     const struct jitrec *rec = jit_record(base, h);
     if (!rec) return;
+    /* The table is sorted: one mprotect per run of consecutive pages (an interpreter's
+       thousands of entries lie on a few hundred pages). */
     const u32 *ent = (const u32 *)(base + rec->ent);
-    for (u32 i = 0; i < rec->ent_size / 8; i++) {
-        u64 t = base + ent[2 * i], lo = t & ~(u64)(PAGE - 1), hi = (t + 4) & ~(u64)(PAGE - 1);
-        sc3(SYS_mprotect, lo, hi + PAGE - lo, PROT_READ | PROT_EXEC);
+    u64 run_lo = 0, run_hi = 0; /* [run_lo, run_hi): pages waiting to be opened */
+    for (u32 i = 0; i <= rec->ent_size / 8; i++) {
+        u64 lo = 0, hi = 0;
+        if (i < rec->ent_size / 8) {
+            u64 t = base + ent[2 * i];
+            lo = t & ~(u64)(PAGE - 1);
+            hi = ((t + 4) & ~(u64)(PAGE - 1)) + PAGE;
+            if (run_hi && lo <= run_hi) {
+                if (hi > run_hi) run_hi = hi;
+                continue;
+            }
+        }
+        if (run_hi) sc3(SYS_mprotect, run_lo, run_hi - run_lo, PROT_READ | PROT_EXEC);
+        run_lo = lo;
+        run_hi = hi;
     }
 }
 
 /* rt_dispatch's answer for a target in a zone (m): entered only by an engine module's indirect
-   call or tail call (CLS_JCALL) whose module belongs to the zone's engine. The result is the
-   zone address with bit 63 set, which tells the routine to go there natively (runtime/jit.s
-   BINCFI_JIT); 0 is a violation. */
+   call or tail call (CLS_JCALL) or indirect jump (CLS_JIJMP) whose module belongs to the
+   zone's engine. The result is the zone address with bit 63 set, which tells the routine to
+   go there natively (runtime/jit.s); 0 is a violation. */
 static u64 jit_dispatch(const struct mod *m, u64 target, i64 cls, u64 caller) {
     struct mod c;
-    if (cls != CLS_JCALL || !find_mod(ST(), caller, &c) || c.kind != K_REWRITTEN || c.engine != m->engine) return 0;
+    if (cls != CLS_JCALL && cls != CLS_JIJMP) return 0;
+    if (!find_mod(ST(), caller, &c) || c.kind != K_REWRITTEN || c.engine != m->engine) return 0;
     return target | JIT_MARK;
 }
 
 /* The engine whose verified allocation site asks for executable memory now, or 0. `site`:
    the return address of the hooked `syscall`'s call, in the module that makes the system call
    (libc's mmap or mprotect). The first shadow stack entry outside that module must be the
-   return address of one of the calls the rewriter verified (the record's req) in a module
-   whose engine the program enables, and PROT_WRITE comes with PROT_EXEC only for an engine
-   whose memory may be both (JIT_RWX). Only the engine's own allocator creates zones: not any
-   mmap in its module, and nothing reached through a module in between. */
+   return address of one of the calls the rewriter verified (the record's req) in an engine
+   module, and PROT_WRITE comes with PROT_EXEC only for an engine whose memory may be both
+   (JIT_RWX). Only the engine's own allocator creates zones: not any mmap in its module, and
+   nothing reached through a module in between. Whether the program enables the engine is the
+   caller's check. */
 static u32 jit_requester(struct state *s, u64 site, i64 prot) {
     struct mod sm, m;
     if (!find_mod(s, site, &sm) || sm.kind != K_REWRITTEN) return 0;
@@ -69,7 +85,7 @@ static u32 jit_requester(struct state *s, u64 site, i64 prot) {
         u64 r = *(const u64 *)(ssp + 8 * (u64)k);
         if (!find_mod(s, r, &m)) return 0; /* a token, or no module */
         if (m.kind == K_REWRITTEN && m.base == sm.base) continue;
-        if (m.kind != K_REWRITTEN || !m.hdr || !m.engine || !((s->jit_engines >> (m.engine - 1)) & 1)) return 0;
+        if (m.kind != K_REWRITTEN || !m.hdr || !m.engine) return 0;
         const struct jitrec *rec = jit_record(m.base, (const struct hdr *)(m.base + m.hdr));
         if (!rec || ((prot & PROT_WRITE) && !(rec->flags & JIT_RWX))) return 0;
         const u32 *req = (const u32 *)(m.base + rec->req);
@@ -101,8 +117,21 @@ static void add_zone(struct state *s, u64 lo, u64 hi, u32 engine) {
    zone under the update lock, as ffi_memory does, so a call into it never finds it half
    registered. With the GTT full, refused before it is made. */
 static int jit_exec_request(struct state *s, i64 nr, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5, i64 a6, u64 site, i64 *r) {
-    u32 engine = s->jit_engines ? jit_requester(s, site, a3) : 0;
+    u32 engine = jit_requester(s, site, a3);
     if (!engine) return 0;
+    if (!((s->jit_engines >> (engine - 1)) & 1)) {
+        /* An engine's own allocator, in a program not opted in: refused or reported as any
+           other request (rt.c), and said once, with what to do (C7). */
+        if (!s->jit_noted) {
+            say("note: a JIT engine asks for executable memory in a program not opted in to it: ",
+                "`bincfi jit enable PROGRAM` (docs/usage.md)", "");
+            struct upd u;
+            begin_update(&u);
+            s->jit_noted = 1;
+            end_update(&u);
+        }
+        return 0;
+    }
     struct upd u;
     begin_update(&u);
     if (s->nmods >= MAXMODS - 1) {
@@ -134,18 +163,27 @@ static int zone_cut(struct mod *m, u64 lo, u64 hi, struct mod *right) {
     return 0;
 }
 
-/* A gate's slow check (runtime/jit.s __bincfi_jit_gate, op 9): the zone of `engine` holding
-   r, the caller's return address, goes into the thread's cache; the gate checks again. A
-   cache can outlive its zone's munmap: only JIT code calls an allowed target's original
-   address (translated code calls its translation), so a stale cache accepts a wrong r only if
-   another engine's zone now lies there, with two engines enabled in one process. */
+/* A gate's slow check (runtime/jit.s __bincfi_jit_gate, op 9): the range holding r, the
+   caller's return address, goes into the thread's cache if it is a zone of `engine` or the
+   translated code of one of the engine's modules (JIT code tail-jumping to an allowed target
+   from a frame whose return slot holds R', written when another module of the engine called
+   the JIT code); the gate checks again. A cache can outlive its zone's munmap: only JIT code
+   calls an allowed target's original address (translated code calls its translation), so a
+   stale cache accepts a wrong r only if another engine's zone now lies there, with two
+   engines enabled in one process. */
 static void jit_gate_miss(u64 r, u64 engine) {
     struct mod m;
-    if (find_mod(ST(), r, &m) && m.kind == K_JIT && m.engine == engine) {
-        gs_set(SS_ZLO, m.lo);
-        gs_set(SS_ZHI, m.hi);
-        gs_set(SS_ZENG, engine);
+    if (!find_mod(ST(), r, &m) || m.engine != engine) return;
+    u64 lo = m.lo;
+    if (m.kind == K_REWRITTEN && m.hdr) {
+        lo = m.base + ((const struct hdr *)(m.base + m.hdr))->segment;
+        if (r < lo) return; /* the module's original code */
+    } else if (m.kind != K_JIT) {
+        return;
     }
+    gs_set(SS_ZLO, lo);
+    gs_set(SS_ZHI, m.hi);
+    gs_set(SS_ZENG, engine);
 }
 
 /* A signal handler changed the resume RIP to an address in a zone: no supported engine does

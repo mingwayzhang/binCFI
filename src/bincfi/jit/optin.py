@@ -19,7 +19,7 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from bincfi.elf import ElfImage
-from bincfi.jit.catalog import ENGINE_BY_NAME, listed, note_for
+from bincfi.jit.catalog import ENGINE_BY_NAME, listed, notes_for
 from bincfi.jit.emit import HEADER_JIT_ENGINES
 
 JIT_DIR = "jit"
@@ -131,7 +131,8 @@ def notes(programs: Iterable[Path], root: Path) -> list[str]:
     """A note for each program known to need a JIT engine it is not opted in to."""
     out = []
     for prog in programs:
-        note = note_for(prog)
-        if note is not None and note[0] not in read(root, prog):
-            out.append(f"note: {prog} uses the {note[0]} JIT engine; unless `bincfi jit enable {prog}`, {note[1]}")
+        enabled = read(root, prog)
+        for engine, what in notes_for(prog):
+            if engine not in enabled:
+                out.append(f"note: {prog} uses the {engine} JIT engine; unless `bincfi jit enable {prog}`, {what}")
     return out
