@@ -39,7 +39,8 @@ jobs:
           status=0
           while IFS= read -r f; do
             case "$f" in
-              src/bincfi/runtime/lookup.s | src/bincfi/runtime/ldso/rt.c | src/bincfi/runtime/ldso/rt.s) want=0BSD ;;
+              src/bincfi/runtime/lookup.s | src/bincfi/runtime/jit.s | \
+              src/bincfi/runtime/ldso/rt.c | src/bincfi/runtime/ldso/rt.s | src/bincfi/runtime/ldso/jit.c) want=0BSD ;;
               *) want=BSD-2-Clause ;;
             esac
             if ! head -n 3 "$f" | grep -Eq "SPDX-License-Identifier: ${want}( |\*|$)"; then

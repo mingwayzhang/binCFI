@@ -23,7 +23,11 @@ binCFI is a new implementation, written from the published paper and this reposi
 ## Project Structure
 
 ```
-src/bincfi/      the tool: cli.py, store.py, deploy.py, discover.py (prewarm's predictions), elf/ (reader, writer), disasm/, analysis/ (anchors: M5d shadow stack hooks), rewrite/ (emit, mtt, assemble, rewriter, ldso, libffi, ehframe: translated FDEs and LSDAs, rseq: translated rseq descriptors, jit: JIT engines' identification, allowed sets and entries), runtime/ (lookup.s; ldso/rt.c + rt.s: the loader's runtime), daemon/ (later)
+src/bincfi/      the tool: cli.py, store.py, deploy.py, discover.py (prewarm's predictions), elf/ (reader, writer), disasm/, analysis/ (anchors: M5d shadow stack hooks), rewrite/ (emit, mtt, assemble, rewriter, ldso, libffi, ehframe: translated FDEs and LSDAs, rseq: translated rseq descriptors), runtime/ (lookup.s; ldso/rt.c + rt.s: the loader's runtime), daemon/ (later)
+                 jit/: everything about JIT engines, kept apart from the general code (docs/design.md "JIT engines" item 9; tests/unit/test_jit_separation.py):
+                 core (requests of executable memory, allowed sets, entries), catalog (the name list), engines/ (pcre2, cpython, v8: each engine's facts and
+                 special cases), emit (header fields, gate stubs, the JIT record), optin (`bincfi jit enable` records, notes), cli; runtime/jit.s and runtime/ldso/jit.c
+                 (included by rt.c) are its runtime
 tests/unit/      unit tests
 tests/e2e/       harness.py (run original vs rewritten, hash originals) and end-to-end tests; test_shadow_stack.py + shadow_stack.cc (M5d: longjmp, signals, contexts and coroutines, threads, vfork, exceptions, cancellation; strict returns, the debug loader reports unfollowed switches)
                  test_kernel_interfaces.py: every way a code address passes between a process and the kernel (docs/syscalls.md §0, cases A1–A12 and B1–B6)
@@ -52,7 +56,7 @@ docs/compat.md   supported systems (glibc 2.28 and later), what binCFI itself ne
 ## Conventions
 
 - binCFI is a clean implementation (see Provenance): never consult, copy or port the 2013 BinCFI code.
-- Every source file starts with an SPDX line (after any shebang): `BSD-2-Clause`, except the runtime embedded into rewritten binaries (`src/bincfi/runtime/`: lookup.s, ldso/rt.c, ldso/rt.s), which is `0BSD`. See LICENSE.
+- Every source file starts with an SPDX line (after any shebang): `BSD-2-Clause`, except the runtime embedded into rewritten binaries (`src/bincfi/runtime/`: lookup.s, jit.s, ldso/rt.c, ldso/rt.s, ldso/jit.c), which is `0BSD`. See LICENSE.
 - Every e2e test checks that original files are unchanged (`compare_programs(..., watched_files=...)`).
 - Corpus programs must be deterministic and exit 0; `tests/e2e/test_corpus_baseline.py` enforces this.
 - Unit tests that need specific code shapes assemble them with the `assemble` fixture (`as` + `ld`, no compiler) rather than depending on the corpus. Runnable freestanding programs use kinds `exec` and `static-pie` (see tests/unit/test_rewrite_shapes.py).
@@ -79,7 +83,7 @@ uv run bincfi --help             # the CLI
 uv run bincfi analyze /usr/bin/ls [-o ls.json]   # M1: disassembly, targets by class, jump tables
 uv run bincfi rewrite /usr/bin/ls -o /tmp/ls.cfi [--prewarm] [--keep-asm DIR] [--loader PATH] [--relax SITE]
                                  # executables get PT_INTERP /lib64/ld-bincfi64.so.2: they run as ./ls.cfi. A copy's original code is
-                                 # not executable: it runs only under the binCFI loader, among rewritten modules (format 10; a JIT
+                                 # not executable: it runs only under the binCFI loader, among rewritten modules (format 11; a JIT
                                  # engine's copy has 5-byte entries, opened only in opted-in processes: docs/design.md "JIT engines")
                                  # (--prewarm: also rewrite what it loads into the store; otherwise a note names what is missing)
 uv run bincfi rewrite /lib64/ld-linux-x86-64.so.2 -o /tmp/ld.so.cfi   # the instrumented loader (or: sudo .venv/bin/bincfi install-loader)

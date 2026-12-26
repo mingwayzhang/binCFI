@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: BSD-2-Clause
-"""JIT engines, whole process in deny mode (rewrite/jit.py; docs/design.md, "JIT engines").
+"""JIT engines, whole process in deny mode (jit/; docs/design.md, "JIT engines").
 
 Two stand-ins pass the real engines' fact checks: a fake libpcre2-8.so.0 (RWX memory from
 an mmap and an mprotect, as PCRE2 10.34 to 10.39; its JIT code calls the library's
@@ -19,9 +19,9 @@ import subprocess
 import pytest
 from tests.system import DL_LIBS
 
-from bincfi import store
+from bincfi import jit
 from bincfi.elf import ElfImage
-from bincfi.rewrite import jit
+from bincfi.jit import optin
 
 FAKE_PCRE2 = r"""
 #define _GNU_SOURCE
@@ -321,11 +321,11 @@ def progs(cfi_runtime, tmp_path_factory):
         cfi_runtime.put_dependencies(out[name])
         cfi_runtime.put(out[name])
     assert ElfImage.from_path(out["jit"]).build_id != ElfImage.from_path(out["plain"]).build_id
-    store.write_jit(cfi_runtime.store, out["jit"], ["pcre2", "cpython-perf"])
-    store.apply_jit(cfi_runtime.store, ElfImage.from_path(out["jit"]).build_id)
+    optin.write(cfi_runtime.store, out["jit"], ["pcre2", "cpython-perf"])
+    optin.apply(cfi_runtime.store, ElfImage.from_path(out["jit"]).build_id)
     out["dir"] = d
     yield out
-    store.write_jit(cfi_runtime.store, out["jit"], [])
+    optin.write(cfi_runtime.store, out["jit"], [])
 
 
 def run(cfi_runtime, prog, *args):
@@ -371,7 +371,7 @@ def test_started_by_the_kernel(cfi_runtime, progs, tmp_path):
 
     copy = tmp_path / "jit.cfi"
     rewrite(progs["jit"], copy, interp=str(cfi_runtime.short_loader))
-    copy.write_bytes(store.with_jit_word(bytearray(copy.read_bytes()), jit.engine_word(["pcre2", "cpython-perf"]), str(copy)))
+    copy.write_bytes(optin.with_word(bytearray(copy.read_bytes()), jit.engine_word(["pcre2", "cpython-perf"]), str(copy)))
     for mode, expected in (("basic", b"16 22\n"), ("python", b"41\n")):
         r = subprocess.run([copy, mode], env=cfi_runtime.env(**DENY), capture_output=True, timeout=60)
         assert (r.returncode, r.stdout, r.stderr) == (0, expected, b""), r
@@ -387,16 +387,16 @@ def test_program_that_is_an_engine(cfi_runtime, tmp_path):
     cfi_runtime.put(prog)
     r = run(cfi_runtime, prog)
     assert (r.returncode, r.stdout) == (0, b"no JIT memory\n") and DENIED in r.stderr, r
-    store.write_jit(cfi_runtime.store, prog, ["cpython-perf"])
+    optin.write(cfi_runtime.store, prog, ["cpython-perf"])
     try:
-        store.apply_jit(cfi_runtime.store, ElfImage.from_path(prog).build_id)
+        optin.apply(cfi_runtime.store, ElfImage.from_path(prog).build_id)
         r = run(cfi_runtime, prog)  # mapped by ld.so (rt_mmap)
         assert (r.returncode, r.stdout, r.stderr) == (0, b"41\n", b""), r
     finally:
-        store.write_jit(cfi_runtime.store, prog, [])
+        optin.write(cfi_runtime.store, prog, [])
     copy = tmp_path / "python3.12.cfi"  # mapped by the kernel (rt_init)
     rewrite(prog, copy, interp=str(cfi_runtime.short_loader))
-    copy.write_bytes(store.with_jit_word(bytearray(copy.read_bytes()), jit.engine_word(["cpython-perf"]), str(copy)))
+    copy.write_bytes(optin.with_word(bytearray(copy.read_bytes()), jit.engine_word(["cpython-perf"]), str(copy)))
     r = subprocess.run([copy], env=cfi_runtime.env(**DENY), capture_output=True, timeout=60)
     assert (r.returncode, r.stdout, r.stderr) == (0, b"41\n", b""), r
 

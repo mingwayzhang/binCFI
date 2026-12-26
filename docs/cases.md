@@ -2340,7 +2340,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
 
 ### JIT-1 A branch into an entry's first 5 bytes
 - **Transfer:** a direct branch to one of the 4 bytes after an allowed target T, whose first 5
-  bytes the copy replaces with `jmp G_T` (rewrite/jit.py).
+  bytes the copy replaces with `jmp G_T` (jit/core.py; rewrite/jit.py until 2026-12-25).
 - **Where:** a stand-in shape (`test_jit.py`, a helper whose loop head is 2 bytes in), found
   while the entry check was written. None of the real engines' targets has one: every PCRE2
   and CPython target in the 29 roots starts with `endbr64; push` or the like.
@@ -2382,7 +2382,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
 - **Commit:** b2e65b0.
 
 ### JIT-3 PCRE2 10.34 to 10.39 asks twice: mmap(RWX), then mprotect(RWX)
-- **Transfer:** none; the engine's facts (rewrite/jit.py `_pcre2`).
+- **Transfer:** none; the engine's facts (jit/engines/pcre2.py `facts`; rewrite/jit.py `_pcre2` until 2026-12-25).
 - **Where:** libpcre2-8 (and -16, -32) 10.34 to 10.39: Ubuntu 20.04 (10.34) and 22.04
   (10.39), Debian 11 (10.36), Fedora 30–34. Found by the static sweep of the 29 roots.
   10.32 (RHEL 8, Fedora 29) and 10.40 and later make only the mmap.
@@ -2402,7 +2402,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
 - **Commit:** b2e65b0.
 
 ### JIT-4 CPython's allocation site: where the trampoline is copied
-- **Transfer:** none; the engine's facts (rewrite/jit.py `_cpython`).
+- **Transfer:** none; the engine's facts (jit/engines/cpython.py `facts`; rewrite/jit.py `_cpython` until 2026-12-25).
 - **Where:** libpython3.13 to 3.15 and Debian's and Ubuntu's python3.13 and 3.14 (Debian
   13, Fedora 41–45, Ubuntu 26.04). Found by the static sweep of the 29 roots.
 - **Shape:** besides the perf trampoline's `mprotect(R|X)`, these builds ask for R|X memory
@@ -2430,7 +2430,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
 - **Commit:** b2e65b0.
 
 ### JIT-5 A `python3.1x` that loads libpython is not the engine (Fedora, RHEL)
-- **Transfer:** none; the name list (rewrite/jit.py `listed`).
+- **Transfer:** none; the name list (jit/catalog.py `listed`; rewrite/jit.py until 2026-12-25).
 - **Where:** `/usr/bin/python3.12` to `python3.15` on Fedora 39–45 and RHEL 10: a launcher
   linked to `libpython3.1x.so.1.0`, which holds the interpreter.
 - **Shape:** the program matches the list's file name `python3\.1[2-9]` but has no perf
@@ -2445,7 +2445,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
 - **Commit:** b2e65b0.
 
 ### JIT-6 A library's e_entry is no address its JIT takes (ld 2.38 and older)
-- **Transfer:** JIT code → static code (rewrite/jit.py `_pcre2`, the allowed set A).
+- **Transfer:** JIT code → static code (jit/core.py `taken_functions`, the allowed set A; rewrite/jit.py `_pcre2` until 2026-12-25).
 - **Where:** libpcre2-8 of Debian 11, Ubuntu 20.04, Fedora 30–35 and Rocky 9: 9 of the 29
   roots' PCRE2 libraries.
 - **Shape:** ld 2.38 and older set a shared object's `e_entry` to the start of `.text` when
@@ -2464,6 +2464,44 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
 - **Test:** `test_jit::test_fake_pcre2_is_an_engine`, linked with `-e` at the stand-in's first
   function, as old ld does.
 - **Commit:** fc32dd8.
+
+### JIT-7 V8's embedded blob: static code with no entry point binCFI can find (libnode)
+- **Transfer:** C++ → V8's embedded blob: an indirect call (`jit/engines/v8.py`).
+- **Where:** libnode.so.109 (Node.js 18.19.1, V8 10.2, Ubuntu 24.04); eval C07,
+  `node --jitless`.
+- **Shape:** V8 compiles its builtins (JSEntry, the bytecode handlers, ...) when V8 itself is
+  built and links them into `.text` as one blob, the embedded blob's code: 0xc747c0 to
+  0xdcf0c0, 1.42 MB. Each builtin starts at a 32-byte boundary, padded with `int3`, and none
+  starts with `endbr64` (the rest of libnode has 51,074). V8 reaches a builtin at the blob's
+  start plus an offset from its own tables (the isolate's builtin entry table). So the blob has
+  no FDE (it is the only FDE gap in libnode's `.text`) and no symbol (libnode has no
+  `.symtab`), and the module takes one code pointer to it, its start (a RELATIVE relocation at
+  0x2d80310). Its two other CK targets are builtins' own `lea 0(%rip),%r10` (0xc74896,
+  0xc7499d): before a fast call into C, a builtin stores its PC and frame pointer in the
+  isolate (`0x88(%r13)`, `0x80(%r13)`) for V8's stack walker.
+- **Symptom:** `node --jitless` is a violation at its first call into JavaScript: the indirect
+  call at libnode+0xf3a89f to JSEntry (0xc7e500), which is no CALL target. This is not JIT:
+  `--jitless` asks for no executable memory, yet the code it runs is static code where binCFI
+  found no entry points. With the JIT on, the same call fails first.
+- **Fix:** found and reported; the rewrite is unchanged. `jit/engines/v8.py` finds the blob through
+  the accessors V8 exports and itself uses to find its blob:
+  `v8::internal::DefaultEmbeddedBlobCode()` (0xf4ecd0: `endbr64; lea 0x2d80310(%rip),%rax;
+  mov (%rax),%rax; ret`, a relocated pointer to 0xc747c0) and `DefaultEmbeddedBlobCodeSize()`
+  (0xf4ece0: the same with `mov (%rax),%eax`, a constant 0x15a900). It then checks the range
+  against the binary: it lies in the file-backed part of an executable segment, no FDE covers
+  any of it, all of it is decoded, and no instruction outside it branches into it directly. A
+  module that fails a check has no blob found, and the summary names the check. `bincfi analyze`
+  (text and JSON `v8_blob`) and the rewrite summary report the blob, the code pointers to it
+  and its direct branches out of it (none in libnode). A call into the blob stays a violation
+  until V8's JIT support runs it natively in opted-in processes.
+- **Why:** these are V8's own facts, not a heuristic. Splitting the text at `int3` padding gives
+  2,194 candidate builtin starts and cannot be exact. On libnode the accessors give exactly the
+  FDE gap: the gap starts at 0xc7475c, and the blob at 0xc747c0, the next 64-byte boundary.
+  The accessors exist where V8's symbols are exported (libnode). A V8 linked into a program
+  without them (Chromium) has no blob found.
+- **Test:** `test_v8` (stand-ins of libnode: both accessor forms, a direct branch out of the
+  blob, and each check failing); libnode itself by hand (above).
+- **Commit:** the commit "JIT: find V8's embedded blob in libnode" (PR against main, 2026-12-25).
 
 ## Open cases and explained residue
 

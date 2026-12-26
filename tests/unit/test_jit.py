@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: BSD-2-Clause
-"""JIT engines (rewrite/jit.py): which modules are engines, their facts, the allowed set A,
+"""JIT engines (jit/): which modules are engines, their facts, the allowed set A,
 the 5-byte entries and the copy's original code (only those bytes change)."""
 
 from __future__ import annotations
@@ -15,11 +15,12 @@ from tests.system import system_lib
 from bincfi.analysis.module import analyze, entry_points
 from bincfi.analysis.targets import TargetClass
 from bincfi.elf import ElfImage
-from bincfi.rewrite import jit
+from bincfi import jit
 from bincfi.rewrite.rewriter import rewrite
 from bincfi.rewrite.sites import RewrittenModule
 
 PYTHON = Path("/usr/bin/python3.12")
+GATE_MESSAGE = b"JIT call (return address outside its engine's JIT code)"
 LIBPYTHON = system_lib("libpython3.12.so.1.0")
 
 # A stand-in for libpcre2: the JIT compiler maps RWX memory and embeds the address of its
@@ -295,7 +296,7 @@ def test_fake_cpython_requester_is_the_trampoline_arena(assemble, take, protect,
     assert jm is not None, report
     image = ElfImage.from_path(path)
     evaluator = next(s.value for s in image.dynamic_symbols if s.name == "_PyEval_EvalFrameDefault")
-    arena = [r for r in jit.exec_requests(a) if r.func == "mprotect" and r.prot == 5 and jit._function(a, r.site)[0] != next(
+    arena = [r for r in jit.exec_requests(a) if r.func == "mprotect" and r.prot == 5 and jit.core.function_of(a, r.site)[0] != next(
         s.value for s in image.dynamic_symbols if s.name == "mark_executable")] if other else [
         r for r in jit.exec_requests(a) if r.func == "mprotect"]
     assert jm.entries == (evaluator,) and jm.requesters == (arena[0].ret,) and len(arena) == 1
@@ -409,11 +410,15 @@ def test_copy_changes_only_the_entries(assemble, tmp_path):
     assert call.mnemonic == "call" and nopl.mnemonic == "nop" and f"{t:#x}" in nopl.op_str and jmp.mnemonic == "jmp"
     assert int(jmp.op_str, 16) == r.translation[t]
 
-    # the header names the engine and its tables
+    assert GATE_MESSAGE in data  # the gate (runtime/jit.s)
+
+    # the header names the engine and its JIT record (jit/emit.py), which names the tables
     m = RewrittenModule.from_path(out)
-    assert m.format == 10 and m.header_u32(144) == 1 and m.header_u32(148) == 0
-    req, req_size, ent, ent_size = (m.header_u32(o) for o in (152, 156, 160, 164))
-    assert req_size == 4 and ent_size == 8
+    assert m.format == 11 and m.header_u32(144) == 1 and m.header_u32(148) == 0
+    rec, rec_size = m.header_u32(152), m.header_u32(156)
+    assert rec_size == jit.emit.RECORD_SIZE
+    flags, req, req_size, ent, ent_size = struct.unpack_from("<5I", data, image.vaddr_to_offset(rec))
+    assert flags == jit.emit.RECORD_RWX and req_size == 4 and ent_size == 8
     ro, eo = image.vaddr_to_offset(req), image.vaddr_to_offset(ent)
     assert struct.unpack_from("<I", data, ro)[0] == r.jit.requesters[0]
     assert struct.unpack_from("<II", data, eo) == (t, stub)
@@ -425,5 +430,7 @@ def test_strict_copy_changes_nothing(assemble, tmp_path):
     r = rewrite(path, out)
     assert r.jit is None and changed_bytes(path, out) == []
     m = RewrittenModule.from_path(out)
-    assert [m.header_u32(o) for o in (144, 148, 156, 164)] == [0, 0, 0, 0]
+    assert [m.header_u32(o) for o in (144, 148, 152, 156)] == [0, 0, 0, 0]
+    # runtime/jit.s is assembled into engine modules only: no gate here (its report's text marks it)
+    assert GATE_MESSAGE not in out.read_bytes()
     assert "asks for executable memory: 1 site(s)" in r.summary()

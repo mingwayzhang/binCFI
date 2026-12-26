@@ -53,7 +53,7 @@ def built(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
 
 
 def test_store_path_layout(tmp_path):
-    assert store.path_for(tmp_path, "44900829b3") == tmp_path / "f10" / "44" / "900829b3"
+    assert store.path_for(tmp_path, "44900829b3") == tmp_path / "f11" / "44" / "900829b3"
     with pytest.raises(ValueError):
         store.path_for(tmp_path, "../x")
     with pytest.raises(ValueError):
@@ -492,9 +492,9 @@ def test_program_names_from_path(prog_with_lib, cfi_runtime, tmp_path, monkeypat
     out = capsys.readouterr().out
     assert out.startswith("uses-lib ") and "lib.so " in out, out
     # The JIT opt-in record is keyed by the program's real path: a name finds it too.
-    from bincfi import store
+    from bincfi.jit import optin
 
-    store.write_jit(root, bindir / "uses-lib", ["pcre2"])
+    optin.write(root, bindir / "uses-lib", ["pcre2"])
     assert main(["audit", "uses-lib", "--store", str(root)]) in (0, 1)
     assert "JIT engines enabled: pcre2 (bincfi jit status uses-lib)" in capsys.readouterr().out
     assert main(["audit", "no-such-program", "--store", str(root)]) == 2
@@ -858,15 +858,14 @@ def test_apt_hook_needs_a_root_owned_install(tmp_path):
 
 def test_jit_commands(built, tmp_path, capsys):
     """`bincfi jit enable/disable/status`: a record keyed by the program's path, and the
-    word in its store copy's header (rewrite/jit.py, store.py)."""
-    from bincfi.rewrite.emit import HEADER_JIT_ENGINES
-    from bincfi.rewrite.sites import RewrittenModule
+    word in its store copy's header (jit/optin.py, jit/cli.py)."""
+    from bincfi.jit import optin
 
     root, prog = tmp_path / "store", built["prog"]
     bid = ElfImage.from_path(prog).build_id
 
     def word() -> int:
-        return RewrittenModule.from_path(store.path_for(root, bid)).header_u32(HEADER_JIT_ENGINES)
+        return optin.copy_word(store.path_for(root, bid))
 
     # It loads no engine: one must be named.
     assert main(["jit", "enable", str(prog), "--store", str(root)]) == 2
@@ -875,12 +874,12 @@ def test_jit_commands(built, tmp_path, capsys):
     assert "no JIT engine 'bogus'" in capsys.readouterr().err
     assert main(["jit", "enable", str(built["lib"]), "pcre2", "--store", str(root)]) == 2
     assert "not a dynamically linked program" in capsys.readouterr().err
-    assert store.jit_records(root) == {}
+    assert optin.records(root) == {}
 
     # Recorded before the copy exists; `put` applies it.
     assert main(["jit", "enable", str(prog), "pcre2", "--store", str(root)]) == 0
     assert "none yet" in capsys.readouterr().out
-    assert store.read_jit(root, prog) == ["pcre2"]
+    assert optin.read(root, prog) == ["pcre2"]
     assert main(["store", "put", str(prog), "--store", str(root)]) == 0
     assert word() == 1
 
@@ -901,25 +900,27 @@ def test_jit_commands(built, tmp_path, capsys):
     out = tmp_path / "prog.cfi"
     assert main(["rewrite", str(prog), "-o", str(out), "--loader", "/tmp/ld", "--store", str(root)]) in (0, 1)
     assert "JIT engines enabled" in capsys.readouterr().out
-    assert RewrittenModule.from_path(out).header_u32(HEADER_JIT_ENGINES) == 3
+    assert optin.copy_word(out) == 3
     other = tmp_path / "other.c"
     other.write_text("int main(void) { return 0; }\n")
     subprocess.run(["gcc", "-o", tmp_path / "other", other], check=True)
     assert main(["rewrite", str(tmp_path / "other"), "-o", str(out), "--loader", "/tmp/ld", "--store", str(root)]) in (0, 1)
-    assert RewrittenModule.from_path(out).header_u32(HEADER_JIT_ENGINES) == 0
+    assert optin.copy_word(out) == 0
 
     assert main(["jit", "disable", str(prog), "pcre2", "--store", str(root)]) == 0
     assert word() == 2
     assert main(["jit", "disable", str(prog), "--store", str(root)]) == 0
-    assert word() == 0 and store.jit_records(root) == {}
+    assert word() == 0 and optin.records(root) == {}
 
 
 def test_jit_notes(built, tmp_path):
     """Programs known to need an engine get a note until they are opted in."""
+    from bincfi.jit import optin
+
     root = tmp_path / "store"
     haproxy = tmp_path / "haproxy"
     shutil.copy(built["prog"], haproxy)
-    (note,) = deploy.jit_notes([haproxy, built["prog"]], root)
+    (note,) = optin.notes([haproxy, built["prog"]], root)
     assert note.startswith(f"note: {haproxy} uses the pcre2 JIT engine; unless `bincfi jit enable {haproxy}`")
-    store.write_jit(root, haproxy, ["pcre2"])
-    assert deploy.jit_notes([haproxy], root) == []
+    optin.write(root, haproxy, ["pcre2"])
+    assert optin.notes([haproxy], root) == []

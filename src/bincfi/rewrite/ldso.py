@@ -103,8 +103,8 @@ def is_static_program(image: ElfImage) -> bool:
 
 @functools.lru_cache(maxsize=4)
 def runtime_source(state_size: int = STATE_PAGES * PAGE) -> str:
-    """rt.c compiled to assembly that can be pasted into a module's code section, followed
-    by rt.s."""
+    """rt.c (with jit.c, which it includes) compiled to assembly that can be pasted into a
+    module's code section, followed by rt.s."""
     gcc = shutil.which("gcc")
     if gcc is None:
         raise RuntimeBuildError("gcc is needed to build the ld.so runtime")
@@ -113,6 +113,7 @@ def runtime_source(state_size: int = STATE_PAGES * PAGE) -> str:
         src = Path(tmp) / "rt.c"
         out = Path(tmp) / "rt.s"
         src.write_text(pkg.joinpath("rt.c").read_text())
+        (Path(tmp) / "jit.c").write_text(pkg.joinpath("jit.c").read_text())  # rt.c includes it (JIT engines)
         r = subprocess.run([gcc, *_cflags(gcc), f"-DSTATE_SIZE={state_size}", "-S", "-o", out, src], capture_output=True, text=True)
         if r.returncode != 0:
             raise RuntimeBuildError(f"compiling rt.c failed:\n{r.stderr}")

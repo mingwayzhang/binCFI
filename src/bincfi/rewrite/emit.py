@@ -47,7 +47,7 @@ Non-allocated sections, never loaded: `.bincfi.map` lists (original, translated)
 every instruction, for tools (gdb, M7); the runtime never reads it. `.bincfi.sites` describes
 every indirect branch site but returns (rewrite/sites.py).
 
-Header (format 10; 9 before JIT engines, 8 before M5d's shadow stack, 7 before the system-call site table, 6 before the shadow stack, 5 before
+Header (format 11; 10 before the JIT record, 9 before JIT engines, 8 before M5d's shadow stack, 7 before the system-call site table, 6 before the shadow stack, 5 before
 the original code became non-executable, 4 before calls and returns were paired, 3 before the
 system-call hooks), all offsets relative to the module's load base:
     0  "BINCFI\\0\\0"          8  u32 format, u32 flags (bit 0: position independent;
@@ -58,7 +58,9 @@ system-call hooks), all offsets relative to the module's load base:
                                               bit 5: debug options (the runtime honours
                                                      BINCFI_DEBUG_SS);
                                               bit 6: libffi before 3.3: ffi[1] and ffi[2]
-                                                     are stubs setting and clearing CF)
+                                                     are stubs setting and clearing CF;
+                                              bit 7: unused (was: JIT memory may be RWX;
+                                                     in the JIT record since format 11))
    16  u32 mtt_ret, log2      24  u32 mtt_call, log2
    32  u32 code_lo, code_hi   (original executable range)
    40  u32 segment, span      (start of the binCFI area, i.e. the data segment; end of the image)
@@ -71,13 +73,11 @@ system-call hooks), all offsets relative to the module's load base:
   128  u32 sys, sys_size      (the system-call site table, see above)
   136  u32 lp, lp_size        ({u32 start, end, pad}: call sites with a landing pad, module
                               offsets, sorted; the shadow stack's eh_return hook, M5d P9)
-  144  u32 jit_engine         (the JIT engine this module belongs to, 0 for none; rewrite/jit.py)
+  144  u32 jit_engine         (the JIT engine this module belongs to, 0 for none)
   148  u32 jit_engines        (a program's opt-in: bit id-1 for each engine it enables; set by
                               `bincfi jit enable`, 0 when rewritten)
-  152  u32 jit_req, size      ({u32 return address}: the engine's verified allocation calls)
-  160  u32 jit_ent, size      ({u32 target, u32 its gate stub}: the entries at the allowed
-                              targets, sorted; the copy has `jmp` to the stub over the
-                              target's first 5 bytes)
+  152  u32 jit, jit_size      (the JIT record, 0 for none)
+       Everything about JIT engines, these fields included, is the JIT package's: jit/emit.py.
 
 The link page (first page of the data segment) holds three pointers that ld.so's runtime
 fills when it maps the module, then makes read-only: the cross-module dispatchers for RET
@@ -107,6 +107,7 @@ from bincfi.analysis.anchors import RET_CTX, RET_JUMP, find_anchors
 from bincfi.analysis.targets import CALL_CLASS, RET_CLASS, BranchKind
 from bincfi.disasm import Flow, Insn
 from bincfi.disasm.insn import LEGACY_PREFIXES
+from bincfi.jit import emit as jit_emit
 from bincfi.rewrite import rseq, sites
 from bincfi.rewrite.ehframe import FramePlan
 from bincfi.rewrite.ldso import GENERIC as GENERIC_HOOK
@@ -114,15 +115,13 @@ from bincfi.rewrite.libffi import MAP_FFI
 from bincfi.rewrite.libffi import MAX_ENTRIES as MAX_FFI_ENTRIES
 from bincfi.rewrite.mtt import HashTable, build_table
 
-FORMAT = 10
-HEADER_SIZE = 168
-HEADER_JIT_ENGINES = 148  # the program opt-in word (rewrite/jit.py apply_opt_in)
+FORMAT = 11
+HEADER_SIZE = 160
 FLAG_PIC = 1
 FLAG_STATIC = 4  # a static program carrying the loader's runtime (rewrite/ldso.py)
 FLAG_FFI = 8  # libffi: closure entries listed at offset 84 (rewrite/libffi.py)
 FLAG_DEBUG = 32  # the runtime in this module honours the debug variables (bincfi rewrite --debug-options)
 FLAG_FFI_CARRY = 64  # libffi before 3.3: ffi[0] takes CF, ffi[1]/ffi[2] are stc/clc stubs to it
-FLAG_JIT_RWX = 128  # a JIT engine whose memory may be writable and executable at once (rewrite/jit.py)
 CLONE_FAMILY = frozenset({56, 58, 435})  # clone, vfork, clone3: inline at their sites (lookup.s BINCFI_CLONE)
 # A call stub pushes on the shadow stack by calling the shared __bincfi_ss_push (an inline
 # push was dropped for its code size: docs/design.md, M5c performance).
@@ -266,7 +265,7 @@ class Emitter:
         self.relax = relax
         self.debug_options = debug_options
         self.ffi = ffi  # rewrite.libffi.Libffi when rewriting libffi
-        self.jit = jit  # rewrite.jit.JitModule when rewriting a JIT engine's module
+        self.jit = jit  # jit.JitModule when rewriting a JIT engine's module (jit/emit.py)
         self.stubs: list[str] = []  # call stubs waiting for a place where flow ends
         self.site_records: list[tuple[int, BranchKind, str]] = []  # (site, kind, routine)
         self.a = analysis
@@ -680,8 +679,6 @@ class Emitter:
             flags |= FLAG_FFI | (FLAG_FFI_CARRY if self.ffi.carry else 0)
         if self.debug_options:
             flags |= FLAG_DEBUG
-        if self.jit is not None and self.jit.engine.rwx:
-            flags |= FLAG_JIT_RWX
         return flags
 
     def _header(self, ret_table: HashTable, call_table: HashTable) -> None:
@@ -708,9 +705,8 @@ class Emitter:
             "\t.org __bincfi_header+128",
             "\t.long __bincfi_systab-__bincfi_base, __bincfi_systab_end-__bincfi_systab",
             "\t.long __bincfi_lptab-__bincfi_base, __bincfi_lptab_end-__bincfi_lptab",
-            f"\t.long {self.jit.engine.id if self.jit is not None else 0}, 0",
-            "\t.long __bincfi_jitreq-__bincfi_base, __bincfi_jitreq_end-__bincfi_jitreq",
-            "\t.long __bincfi_jitent-__bincfi_base, __bincfi_jitent_end-__bincfi_jitent",
+            f"\t.org __bincfi_header+{jit_emit.HEADER_JIT}",
+            *jit_emit.header(self.jit),
             f"\t.org __bincfi_header+{HEADER_SIZE}",
         ]
 
@@ -739,9 +735,10 @@ class Emitter:
             f"\t.set __bincfi_ret_mask, {ret_table.mask}",
             f"\t.set __bincfi_call_shift, {call_table.shift}",
             f"\t.set __bincfi_call_mask, {call_table.mask}",
-            f"\t.set __bincfi_jit_engine, {self.jit.engine.id if self.jit is not None else 0}",
+            *jit_emit.defs(self.jit),
         ]
         self._header(ret_table, call_table)
+        out += jit_emit.runtime(self.jit)  # runtime/jit.s, before lookup.s, which uses its macros
         out.append(importlib.resources.files("bincfi.runtime").joinpath("lookup.s").read_text())
         if self.ldso is not None:
             out += [
@@ -756,15 +753,7 @@ class Emitter:
             # (rewrite/libffi.py; rt.c ffi_target)
             entry = _label(self.ffi.entries[0])
             out += ["\t.cfi_startproc", f".Lbincfi_ffi_stc:\n\tstc\n\tjmp {entry}", f".Lbincfi_ffi_clc:\n\tclc\n\tjmp {entry}", "\t.cfi_endproc"]
-        if self.jit is not None:
-            # JIT code's calls to the allowed targets: the entry over a target's first bytes
-            # jumps here; the gate checks and pushes, then the target's translation runs
-            # (rewrite/jit.py; lookup.s __bincfi_jit_gate). Every boundary has the callee-entry
-            # state, so one FDE covers them all.
-            out.append("\t.cfi_startproc")
-            for t in self.jit.entries:
-                out += [f"__bincfi_jit_g_{t:x}:", "\tcall __bincfi_jit_gate", NOPL_SITE, f"\t.long {t:#x}", f"\tjmp {_label(t)}"]
-            out.append("\t.cfi_endproc")
+        out += jit_emit.gates(self.jit, _label, NOPL_SITE)  # a JIT engine module's gate stubs
         self._translation()
         self._table("__bincfi_mtt_ret", ret_table)
         self._table("__bincfi_mtt_call", call_table)
@@ -775,12 +764,9 @@ class Emitter:
         ]
         out += ["__bincfi_systab_end:", "\t.balign 4", "__bincfi_lptab:"]
         out += [f"\t.long {s:#x}, {e:#x}, {p:#x}" for s, e, p in self._landing_pads()]
-        out += ["__bincfi_lptab_end:", "__bincfi_jitreq:"]
-        out += [f"\t.long {r:#x}" for r in (self.jit.requesters if self.jit is not None else ())]
-        out += ["__bincfi_jitreq_end:", "__bincfi_jitent:"]
-        out += [f"\t.long {t:#x}, __bincfi_jit_g_{t:x}-__bincfi_base" for t in (self.jit.entries if self.jit is not None else ())]
+        out.append("__bincfi_lptab_end:")
+        out += jit_emit.tables(self.jit)  # a JIT engine module's JIT record
         out += [
-            "__bincfi_jitent_end:",
             "\t.balign 16",
             "__bincfi_end:",
             "\t.set __bincfi_span, __bincfi_end-__bincfi_base",

@@ -19,7 +19,8 @@ from bincfi.analysis.module import Analysis, analyze
 from bincfi.elf import ElfImage, UnsupportedBinary
 from bincfi.elf import writer
 from bincfi.rewrite.assemble import assemble
-from bincfi.rewrite import ehframe, jit, ldso, libffi, rseq, sites
+from bincfi import jit
+from bincfi.rewrite import ehframe, ldso, libffi, rseq, sites
 from bincfi.rewrite.emit import HEADER_SIZE, EmitStats, emit_module, plan_layout
 
 
@@ -40,9 +41,8 @@ class RewriteResult:
     rseq_sections: int = 0  # rseq critical sections given translated descriptors (rewrite/rseq.py)
     stray_signatures: list[int] = field(default_factory=list)  # RSEQ_SIG elsewhere than before an abort handler
     anchors: object = None  # M5d: analysis/anchors.py Anchors (hooks found, missing, unfollowed switches)
-    jit: object = None  # rewrite/jit.py JitModule: a JIT engine's module, with entries at its allowed targets
-    jit_report: str | None = None  # the engine line of the summary (also why a listed module is not one)
-    exec_report: str | None = None  # requests of executable memory found (rewrite/jit.py exec_requests)
+    jit: object = None  # jit.JitModule: a JIT engine's module, with entries at its allowed targets
+    jit_lines: tuple[str, ...] = ()  # the JIT package's lines for the summary (jit.plan)
     seconds: dict[str, float] = field(default_factory=dict)
 
     def summary(self) -> str:
@@ -59,10 +59,7 @@ class RewriteResult:
             f"  new segment {self.segment:#x}, translated code + tables {self.code_size} bytes",
             f"  original code: {self.original_code_bytes} bytes, {original}; {len(a.targets.classes)} targets",
         ]
-        if self.jit_report:
-            lines.append(f"  JIT: {self.jit_report}")
-        elif self.exec_report:
-            lines.append(f"  {self.exec_report}; no JIT engine binCFI supports: denied at run time")
+        lines += [f"  {line}" for line in self.jit_lines]
         skipped = sum(self.fdes_skipped.values())
         lines.append(
             f"  unwind tables: {self.fdes_translated} translated FDEs, {self.unwind_bytes} bytes"
@@ -133,8 +130,7 @@ def rewrite(
         rt = ldso.prepare_static(a, state=layout.data + ldso.PAGE)
     else:
         layout = plan_layout(a)
-    jm, jit_report = jit.identify(a) if rt is None else (None, None)
-    exec_report = jit.request_summary(jit.exec_requests(a))
+    jp = jit.plan(a, runtime=rt is not None)
 
     t = time.monotonic()
     em = emit_module(
@@ -145,7 +141,7 @@ def rewrite(
         relax=frozenset(relax),
         ffi=libffi.find(a),
         debug_options=debug_options and rt is not None,
-        jit=jm,
+        jit=jp.module,
     )
     seconds["emit"] = time.monotonic() - t
 
@@ -182,8 +178,7 @@ def rewrite(
     stray = rseq.stray_signatures(content, em.layout.code, aborts)
     rw = writer.DataSegment(vaddr=em.layout.data, content=bytes(link))
     entry = em.layout.code + asm.symbols["__bincfi_rt_start"] if rt is not None else None
-    if jm is not None:
-        original = jit.with_entries(image, original, {t: em.layout.code + asm.symbols[f"__bincfi_jit_g_{t:x}"] for t in jm.entries})
+    original = jit.patch(image, original, jp.module, asm.symbols, em.layout.code)
     data = writer.build(original, seg, rw, interp=interp, entry=entry)
     # Never setuid/setgid: granting privileges to the rewritten copy is the administrator's
     # decision (chmod), not a side effect of rewriting (docs/design.md, "Known gaps").
@@ -206,9 +201,8 @@ def rewrite(
         rseq_sections=len(em.rseq.sections) if em.rseq is not None else 0,
         stray_signatures=stray,
         anchors=em.anchors,
-        jit=jm,
-        jit_report=jit_report,
-        exec_report=exec_report,
+        jit=jp.module,
+        jit_lines=jp.lines,
         seconds=seconds,
     )
 

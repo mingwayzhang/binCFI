@@ -1,6 +1,7 @@
-The binCFI runtime (lookup.s, ldso/rt.c, ldso/rt.s), which binCFI embeds into
-every binary it rewrites, is distributed under the Zero-Clause BSD license
-(the rest of binCFI is under the BSD 2-Clause License, in the top-level LICENSE).
+The binCFI runtime (lookup.s, jit.s, ldso/rt.c, ldso/rt.s, ldso/jit.c), which
+binCFI embeds into the binaries it rewrites, is distributed under the
+Zero-Clause BSD license (the rest of binCFI is under the BSD 2-Clause License,
+in the top-level LICENSE).
 Files that binCFI produces are derived from their inputs and keep their inputs'
 licenses; binCFI's license adds nothing to them:
 
