@@ -56,7 +56,7 @@ docs/compat.md   supported systems (glibc 2.28 and later), what binCFI itself ne
 ## Conventions
 
 - binCFI is a clean implementation (see Provenance): never consult, copy or port the 2013 BinCFI code.
-- Every source file starts with an SPDX line (after any shebang): `BSD-2-Clause`, except the runtime embedded into rewritten binaries (`src/bincfi/runtime/`: lookup.s, ldso/rt.c, ldso/rt.s), which is `0BSD`. See LICENSE.
+- Every source file starts with an SPDX line (after any shebang): `BSD-2-Clause`, except the runtime embedded into rewritten binaries (`src/bincfi/runtime/`: lookup.s, jit.s, ldso/rt.c, ldso/rt.s, ldso/jit.c), which is `0BSD`. See LICENSE.
 - Every e2e test checks that original files are unchanged (`compare_programs(..., watched_files=...)`).
 - Corpus programs must be deterministic and exit 0; `tests/e2e/test_corpus_baseline.py` enforces this.
 - Unit tests that need specific code shapes assemble them with the `assemble` fixture (`as` + `ld`, no compiler) rather than depending on the corpus. Runnable freestanding programs use kinds `exec` and `static-pie` (see tests/unit/test_rewrite_shapes.py).
