@@ -2134,6 +2134,87 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   main thread alone needed 8 GiB).
 - **Commit:** 3f2b8a2.
 
+### SS-14 Coroutine switches binCFI did not follow (PHP's fibers: boost.context's `jump_fcontext`)
+- **Transfer:** a `%rsp` load that leaves the stack (M5d D7): analysis/anchors.py `_switches`,
+  `_coroutine_switch`, `_uncovered`; rewrite/emit.py `_stack_switch`; rt.c `ss_stack`; lookup.s
+  `__bincfi_ss_stack` and `BINCFI_TOP` in `__bincfi_ij`.
+- **Where:** PHP 8.1 and later (`Fiber`; Zend/zend_fibers.c switches with boost.context's
+  x86-64 assembly, `Zend/asm/jump_x86_64_sysv_elf_gas.S`): 49 to 109 of php-src's tests per
+  version stopped with "CFI violation: ret (return address changed; shadow stack)" (eval C22),
+  and every application that uses fibers (Revolt, AMPHP, ReactPHP's async). The same switch is
+  in every boost.context user (Boost.Coroutine2, Boost.Fiber, folly's fibers) and in most
+  hand-written coroutine libraries (Ruby's `coroutine_transfer`). After the fix, on all seven
+  versions in their roots (8.1 to 8.6), `Zend/tests/fibers` (59 to 119 tests) gives the native
+  results with the function JIT, the tracing JIT and the JIT off, and php-src's whole run
+  (Zend, tests, ext/opcache, ext/standard) fails only what fails natively, with no violation.
+- **Shape:** `jump_fcontext(to, data)` saves the callee-saved registers on the current stack,
+  `mov %rsp,%rax` (the handle of the context it leaves), `mov %rdi,%rsp` (the handle of the one
+  it resumes, saved when that side left), restores, and `jmp *%r8` to the return address saved
+  there: the resumed side returns from its own call to `jump_fcontext` with a jump. A new
+  context's first resume enters its function through boost's trampoline. Amazon Linux 2023's
+  PHP has the function hidden, in a stripped module, and like all of boost's assembly without
+  an FDE.
+- **Symptom:** M5d followed glibc's and libgcc's switches only: the fiber's calls pushed onto
+  the main stack's shadow stack, and the first return of the side resumed next found the other
+  side's entry on top. The rewrite reported the load ("1 stack switches binCFI does not
+  follow") where it had a symbol, and not at all on Amazon Linux.
+- **Fix:** as boost's CET code does with its shadow stacks (`rdssp`, `rstorssp`, `saveprevssp`,
+  `incssp`). Each stack gets a shadow stack region. A switch leaves the current region with a
+  restore token, recording the stack pointer it leaves and SSP. A switch to a stack pointer a
+  region recorded resumes that region through its token (consumed, the record cleared). Any
+  other stack pointer gets an empty region (a context's first run), sized as a thread's,
+  keyed by that stack pointer so that a munmap of the stack removes it, and reused when the
+  same stack pointer is switched to again (pools reuse stacks). A jump to the return address
+  on top of the shadow stack pops it: the resume's `jmp *%r8`, checked against the entry
+  where CET's `incssp` pops without a check. Which loads are hooked is decided by shape, not
+  by the restore analysis (SS-7), which misses restores whose slot is read through another
+  base (OpenSSL's SHA-512 AVX2 code and gnutls's copy, `mov %rax, 0x98(%rsp)` ... `lea (%rsp),
+  %rbp; mov 0x98(%rbp), %rsi; lea (%rsi), %rsp`) or that sit behind a jump table (libffi's
+  `ffi_call_unix64` loads its caller's argument area, calls, and comes back by `leave`), where
+  a hook would break every return. So:
+  - a load from which the function reaches a restore (a call made on another stack and back,
+    Rust's psm) needs nothing: calls and returns nest on the shadow stack, as on CET's;
+  - a coroutine switch is hooked: a load of a stack pointer the caller passed (an argument
+    register, or memory through one, reached from the function's entry straight-line without
+    writing it), after which the function leaves straight-line, without a call or another
+    `%rsp` load, by `ret` or an indirect jump. The hook is called before the load, below the
+    red zone, with every register and the flags kept;
+  - any other load is reported and not followed, as before: a return after it is a violation;
+  - code outside every FDE and symbol range is searched too, a whole stretch between ranges
+    at a time (a cut at the entries found there would separate dav1d's restores from their
+    `mov %rsp, REG`), with the closest direct-call or CALL-class target as the function entry.
+- **Why:** resuming needs a stack pointer binCFI recorded with its token, as CET's `rstorssp`
+  needs a token. A switch anywhere else (a pivot, a forged context) starts an empty region:
+  every return made there fails, as before, and the jump at the switch is checked by the
+  unlabelled-jump policy, as before. A jump to the top entry's return address does only what a
+  `ret` there would do. PHP's `jump_fcontext` is hooked in every root with PHP 8.1 to 8.6
+  (Ubuntu 22.04, 24.04 and 26.04, Debian 12 and 13, Leap 15.6, Amazon Linux 2023's stripped
+  one). Of the host's 131 modules with `%rsp` loads, none is hooked: OpenSSL's, gnutls's,
+  babeltrace's, libffi's, hwasan's, nongnu libunwind's, apt's, FLAC's and libcc1's loads stay
+  reported and unfollowed, as before (OpenSSL's, babeltrace's and libffi's are restores and run
+  as before); libasound's, libsystemd's and one of libcrypto's are now seen to come back, and
+  are no longer reported.
+- **Cost:** a switch makes two system calls (the signal mask around the registry update), where
+  boost's own makes none. The region to resume is found through a hint by the stack pointer
+  it recorded (checked against the registry; O(1) while no fiber comes or goes), the region
+  left by binary search; a first version that scanned the registry took 8 µs a switch with
+  10,000 fibers. PHP 8.3 (Ubuntu 24.04, JIT off), round-robin resumes: 0.49 µs a switch with
+  one fiber (35 ns natively), 0.62 µs with 1,000 (58 ns), 1.25 µs with 10,000 (148 ns).
+- **Not covered:** a context whose first resume is a `ret` into its function (Ruby's
+  coroutine start, libco: no entry was pushed for it, as under CET without the library's own
+  shadow-stack code); a switch back made by a load the rewriter does not hook (Go's runtime,
+  libco's `pop %rsp`); a context resumed by a thread other than the one whose first region it
+  left, after that thread exited.
+- **Test:** `test_shadow_stack` section `fibers` (a boost-style switch written for the test:
+  1000 switches back and forth with calls and returns on both stacks, eight coroutines in
+  turn, 3000 coroutines created and finished on freed and on reused stacks, one coroutine
+  resumed by four threads in turn, a call made on another stack), as the original under the
+  production and the debug loader, and the overwritten return address a violation after it;
+  `test_stack_pivot[forged]` (a forged context: its return is a violation; natively it reaches
+  the other return site); `test_anchors::test_which_stack_switches_are_followed`,
+  `test_stack_switch_in_stripped_assembly`. Without the fix the section fails as C22 does.
+- **Commit:** the commit "M5d: follow coroutine stack switches (SS-14)".
+
 ## Deployment: what deny mode caught
 
 ### DEP-1 glibc's own dlopen modules

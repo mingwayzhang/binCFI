@@ -688,7 +688,7 @@ f:  .cfi_startproc
 """
     r = check_violation(assemble, tmp_path, body, kind, "ret (return address changed; shadow stack)")
     f = next(s.value for s in r.analysis.image.static_symbols if s.name == "f")
-    assert r.anchors.switches == [f]
+    assert r.anchors.unfollowed == [f] and r.anchors.switches == []  # %r13: no stack pointer f's caller passed
     assert "1 stack switches binCFI does not follow" in r.summary()
 
 

@@ -31,7 +31,7 @@ VIOLATION = b"CFI violation: ret (return address changed; shadow stack)"
 OTHER_SITE = b"reached the other return site\n"
 SECTIONS = [
     "longjmp", "siglongjmp", "throw", "time", "setcontext", "swapcontext", "signals", "threads",
-    "processes", "deep", "xlongjmp", "migrate", "throw2", "cancel",
+    "processes", "deep", "xlongjmp", "migrate", "throw2", "cancel", "fibers",
 ]  # fmt: skip
 DEBUG_BANNER = b"binCFI: debug options: shadow stack events reported\n"
 
@@ -138,10 +138,15 @@ def test_overwritten_return_address(ss, section):
     assert r.returncode == -signal.SIGABRT and VIOLATION in r.stderr, r
 
 
-@pytest.mark.parametrize("what", ["pivot", "pivotbad"])
+@pytest.mark.parametrize("what", ["pivot", "pivotbad", "forged"])
 def test_stack_pivot(ss, what):
     # The return after a pivot finds pivot()'s own entry on top of the shadow stack: a
-    # violation, even to a valid return site (M5d D7; M5c checked it by table).
+    # violation, even to a valid return site (M5d D7; M5c checked it by table). `forged`: a
+    # coroutine switch (t_jump, followed: docs/cases.md SS-14) to a context no switch left
+    # starts an empty shadow stack, and the return made there is a violation; natively it
+    # reaches the other return site.
+    if what == "forged":
+        assert ss.original(what).stdout.endswith(OTHER_SITE)
     r = ss.run(what)
     assert r.returncode == -signal.SIGABRT and VIOLATION in r.stderr, r
 

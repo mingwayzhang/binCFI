@@ -5,7 +5,7 @@
 // address with another valid return site: always a violation, whatever ran in the frame
 // before ("reached the other return site", exit 3, natively). `shadow_stack all` runs every
 // section. `shadow_stack pivot` moves the stack pointer to a buffer holding that return site
-// and returns (`pivotbad`: one byte after it).
+// and returns (`pivotbad`: one byte after it); `shadow_stack forged` resumes a forged context.
 #include <atomic>
 #include <csetjmp>
 #include <csignal>
@@ -18,6 +18,7 @@
 #include <pthread.h>
 #include <spawn.h>
 #include <stdexcept>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -314,6 +315,171 @@ static long s_migrate() {
     return m_val;
 }
 
+// coroutines switched as boost.context switches them (PHP's fibers use its x86-64 code; this
+// switch is written for the test): t_jump saves the callee-saved registers on the stack it
+// leaves, passes that stack pointer on as the left side's handle (t.from), loads the handle it
+// resumes, and jumps to the return address saved there; a new context's first resume enters
+// its function through t_start. The shadow stack follows each switch (M5d D7, docs/cases.md
+// SS-14). t_on_stack runs a function on another stack and comes back (Rust's psm): calls and
+// returns nest there, nothing to follow. t_victim: a return site after a call to t_jump.
+struct transfer {
+    void *from;
+    void *data;
+};
+extern "C" transfer t_jump(void *to, void *data);
+extern "C" void *t_make(void *top, void (*fn)(transfer));
+extern "C" void t_on_stack(void *arg, void *top, void (*fn)(void *));
+extern "C" char t_victim[];
+__asm__(R"(
+    .text
+    .globl t_jump
+    .type t_jump, @function
+t_jump:
+    lea -0x30(%rsp), %rsp
+    mov %r12, 0x00(%rsp)
+    mov %r13, 0x08(%rsp)
+    mov %r14, 0x10(%rsp)
+    mov %r15, 0x18(%rsp)
+    mov %rbx, 0x20(%rsp)
+    mov %rbp, 0x28(%rsp)
+    mov %rsp, %rax
+    mov %rdi, %rsp
+    mov 0x30(%rsp), %r8
+    mov 0x00(%rsp), %r12
+    mov 0x08(%rsp), %r13
+    mov 0x10(%rsp), %r14
+    mov 0x18(%rsp), %r15
+    mov 0x20(%rsp), %rbx
+    mov 0x28(%rsp), %rbp
+    lea 0x38(%rsp), %rsp
+    mov %rsi, %rdx
+    mov %rax, %rdi
+    jmp *%r8
+    .size t_jump, .-t_jump
+
+    .globl t_make
+    .type t_make, @function
+t_make:
+    mov %rdi, %rax
+    and $-16, %rax
+    lea -0x38(%rax), %rax
+    mov %rsi, 0x20(%rax)
+    lea t_finish(%rip), %rcx
+    mov %rcx, 0x28(%rax)
+    lea t_start(%rip), %rcx
+    mov %rcx, 0x30(%rax)
+    ret
+    .size t_make, .-t_make
+t_start:
+    push %rbp
+    jmp *%rbx
+t_finish:
+    ud2
+
+    .globl t_on_stack
+    .type t_on_stack, @function
+t_on_stack:
+    push %rbp
+    push %rbx
+    mov %rsp, %rbx
+    mov %rsi, %rsp
+    call *%rdx
+    mov %rbx, %rsp
+    pop %rbx
+    pop %rbp
+    ret
+    .size t_on_stack, .-t_on_stack
+
+    .globl t_victim
+    .type t_victim, @function
+t_victim:
+    call t_jump
+    ret
+    .size t_victim, .-t_victim
+)");
+
+static void f_body(transfer t) {  // returns to its resumer with data + 1, until data < 0
+    for (;;) {
+        long n = (long)t.data;
+        if (n < 0) break;
+        sink = rec(n % 13);
+        t = t_jump(t.from, (void *)(n + 1));
+    }
+    t_jump(t.from, (void *)-1);  // finished: never resumed
+    abort();
+}
+static void on_stack_body(void *arg) { *(long *)arg = rec(50); }
+static const size_t F_STACK = 128 * 1024;
+static char f_pool[F_STACK];  // a stack reused by coroutine after coroutine, never freed
+static void *f_co;
+static std::atomic<int> f_turn;
+static void *f_thread(void *arg) {  // threads take turns resuming one coroutine
+    long id = (long)arg;
+    for (int round = 0; round < 50; round++) {
+        while (f_turn.load() != round * 4 + id) sched_yield();
+        transfer t = t_jump(f_co, (void *)(long)round);
+        f_co = t.from;
+        sink = sink + (long)t.data;
+        f_turn.store(round * 4 + id + 1);
+    }
+    return nullptr;
+}
+static long s_fibers() {
+    long sum = 0;
+    // ping-pong, then finish; the stack is freed
+    char *stk = (char *)mmap(nullptr, F_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void *c = t_make(stk + F_STACK, f_body);
+    for (int i = 0; i < 1000; i++) {
+        transfer t = t_jump(c, (void *)(long)i);
+        c = t.from;
+        sum += (long)t.data + rec(i % 5);
+    }
+    sum += (long)t_jump(c, (void *)-1).data;
+    munmap(stk, F_STACK);
+    // eight coroutines in turn
+    char *stks[8];
+    void *cs[8];
+    for (int k = 0; k < 8; k++) {
+        stks[k] = (char *)mmap(nullptr, F_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        cs[k] = t_make(stks[k] + F_STACK, f_body);
+    }
+    for (int i = 0; i < 200; i++)
+        for (int k = 0; k < 8; k++) {
+            transfer t = t_jump(cs[k], (void *)(long)(i + k));
+            cs[k] = t.from;
+            sum += (long)t.data;
+        }
+    for (int k = 0; k < 8; k++) {
+        t_jump(cs[k], (void *)-1);
+        munmap(stks[k], F_STACK);
+    }
+    // thousands created and finished, on stacks freed, and on one stack reused
+    for (int i = 0; i < 3000; i++) {
+        bool pool = i % 2;
+        char *s2 = pool ? f_pool : (char *)mmap(nullptr, F_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        void *c2 = t_make(s2 + F_STACK, f_body);
+        transfer t = t_jump(c2, (void *)(long)i);
+        sum += (long)t.data;
+        t_jump(t.from, (void *)-1);
+        if (!pool) munmap(s2, F_STACK);
+    }
+    // one coroutine resumed by four threads in turn
+    stk = (char *)mmap(nullptr, F_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    f_co = t_make(stk + F_STACK, f_body);
+    sink = 0;
+    f_turn.store(0);
+    pthread_t th[4];
+    for (long i = 0; i < 4; i++) pthread_create(&th[i], nullptr, f_thread, (void *)i);
+    for (int i = 0; i < 4; i++) pthread_join(th[i], nullptr);
+    sum += sink;
+    t_jump(f_co, (void *)-1);
+    munmap(stk, F_STACK);
+    // a call made on another stack
+    long r = 0;
+    t_on_stack(&r, f_pool + F_STACK, on_stack_body);
+    return (sum + r) & 0xffffff;
+}
+
 // exceptions, M5d P9's shapes: a catch in a recursive function (the deepest activation that
 // catches takes it, then a shallower one, rethrown), a frame holding a backtrace() buffer
 // between the throw and the catch, cleanups (destructors) that resume the unwinding
@@ -396,7 +562,7 @@ static const struct {
     {"longjmp", s_longjmp},   {"siglongjmp", s_siglongjmp}, {"throw", s_throw},     {"time", s_time},
     {"setcontext", s_setcontext}, {"swapcontext", s_swapcontext}, {"signals", s_signals}, {"threads", s_threads},
     {"processes", s_processes}, {"deep", s_deep},             {"xlongjmp", s_xlongjmp}, {"migrate", s_migrate},
-    {"throw2", s_throw2},     {"cancel", s_cancel},         {"setgs", s_setgs},
+    {"throw2", s_throw2},     {"cancel", s_cancel},         {"fibers", s_fibers},     {"setgs", s_setgs},
 };
 
 static void *other;  // a return address: a valid return target
@@ -417,6 +583,19 @@ NOINLINE static void landing() {
     other = x;
 }
 
+// A context forged for t_jump: saved registers (the frame pointer kept), then a return site
+// after t_victim's call to t_jump, then t_victim's own return address: the other return site.
+// A switch to a stack pointer no switch left starts an empty shadow stack: t_victim's return
+// is a violation.
+NOINLINE static void forged() {
+    static void *fake[64];
+    void **h = &fake[16];
+    h[5] = __builtin_frame_address(0);
+    h[6] = t_victim + 5;  // after `call t_jump` (5 bytes)
+    h[7] = other;
+    t_jump(h, nullptr);
+}
+
 // A stack pivot: the return address is read from memory the shadow stack has no entry for:
 // the shadow stack's top is pivot()'s own entry, and the return is a violation.
 NOINLINE static void pivot(void **to) {
@@ -434,6 +613,7 @@ NOINLINE static void outer(int k, bool attack) {
 int main(int argc, char **argv) {
     landing();
     const char *what = argc > 1 ? argv[1] : "all";
+    if (!strcmp(what, "forged")) forged();
     if (!strcmp(what, "pivot") || !strcmp(what, "pivotbad")) {
         static void *fake[4096];  // the program's frames grow down from fake[4000]
         fake[4000] = (char *)other + (what[5] ? 1 : 0);

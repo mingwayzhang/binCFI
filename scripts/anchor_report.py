@@ -14,8 +14,9 @@ binCFI finds libraries; libpthread only matters before glibc 2.34.
 
 Then, for those modules and every FILE, what the rewriter itself finds
 (`analysis/anchors.py`, the hooks `bincfi rewrite` inserts): the anchors found, the
-missing ones, and the stack switches it does not follow (D7; 0 expected in glibc, libgcc,
-libstdc++). Exit status 1 if anything is missing or a switch is reported in glibc or libgcc.
+missing ones, the stack switches it follows and those it does not (D7; 0 of each expected in
+glibc, libgcc, libstdc++). Exit status 1 if anything is missing or a switch is reported in
+glibc or libgcc.
 """
 
 from __future__ import annotations
@@ -134,6 +135,7 @@ def rewriter_anchors(path: str) -> dict:
         "missing": an.missing,
         "context_returns": len([r for r, k in an.rets.items() if k == "__bincfi_ret_ctx"]),
         "switches": [hex(x) for x in an.switches],
+        "unfollowed": [hex(x) for x in an.unfollowed],
     }
 
 
@@ -338,8 +340,8 @@ def main() -> int:
             continue
         x = r["rewriter"][str(path)] = rewriter_anchors(str(path))
         print(f"rewriter  {path}: found {json.dumps(x['found'])}, context returns {x['context_returns']},"
-              f" missing {x['missing']}, switches {x['switches']}")
-        bad |= bool(x["missing"]) or (glibc and bool(x["switches"]))
+              f" missing {x['missing']}, switches {x['switches']}, unfollowed {x['unfollowed']}")
+        bad |= bool(x["missing"]) or (glibc and bool(x["switches"] or x["unfollowed"]))
     if a.json:
         Path(a.json).write_text(json.dumps(r, indent=2) + "\n")
     return 1 if bad else 0

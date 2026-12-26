@@ -1442,6 +1442,7 @@ enum {
    has it. A restore token is (its address + 8) | 1, as CET's: where a stack was left. */
 #define SS_MARK (1UL << 63)
 #define SS_MAXREG 32768
+#define SS_HINTS (1 << 18) /* ss_stack's hints: 2 MiB, reserved (pages touched as hints are written) */
 /* ucontext_t: uc_stack.ss_sp, uc_stack.ss_size, gregs[REG_RSP], and binCFI's {SSP, region
    base, region size}: in __fpregs_mem's bytes 464-511, which the processor leaves to software
    and glibc never writes (getcontext stores only fnstenv and mxcsr there). Every glibc's
@@ -1460,20 +1461,22 @@ static inline u64 rd(u64 a) { return *(volatile u64 *)a; }
 static inline void wr(u64 a, u64 v) { *(volatile u64 *)a = v; }
 
 /* The registry of shadow stack regions (a mapping of its own; struct state holds its address):
-   every thread's first region (key 0) and makecontext's (key: the context's stack), sorted by
-   lo. Changed under its lock with signals blocked; read without the lock, by its sequence
-   count, as the modules are. */
+   every thread's first region (key 0), makecontext's (key: the context's stack) and those of
+   stacks a stack switch went to (key: the stack pointer it loaded, keysize 8), sorted by lo.
+   Changed under its lock with signals blocked; read without the lock, by its sequence count,
+   as the modules are. */
 struct region {
     u64 lo, hi;      /* the slots: [lo, hi); the last one holds 0 */
     i64 twin;        /* from a slot to its R' */
-    u64 key, keysize; /* makecontext's uc_stack, 0 for a thread's first region */
+    u64 key, keysize; /* makecontext's uc_stack, a switch's stack pointer, 0 for a thread's first region */
     u64 map, mapsize; /* the mapping, unmapped with the region (0: the thread's own, with its header) */
-    u64 pad;
+    u64 handle, ssp; /* left at a stack switch (ss_stack): the stack pointer it left, and SSP; else 0 */
 };
 struct registry {
     u32 seq, n, nctx, lock; /* lock: as the update lock (take), its own */
     u64 pad2[7];
     struct region r[SS_MAXREG];
+    u64 hint[SS_HINTS]; /* by a hash of a stack pointer a region recorded: lo | index << 48 (ss_stack) */
 };
 #define REGISTRY_SIZE (((sizeof(struct registry)) + PAGE - 1) & ~(u64)(PAGE - 1))
 
@@ -1527,6 +1530,26 @@ static void reg_insert(const struct region *r) {
     g->n++;
     g->nctx += r->key != 0;
 }
+
+/* The index of the region whose lo is `lo`, or g->n: `guess` first (an index a hint recorded,
+   right until a region is inserted or removed), then by binary search. */
+static u32 reg_at(struct registry *g, u64 lo, u64 guess) {
+    if (guess < g->n && g->r[guess].lo == lo) return (u32)guess;
+    u32 a = 0, b = g->n;
+    while (a < b) {
+        u32 m = (a + b) / 2;
+        if (g->r[m].lo < lo)
+            a = m + 1;
+        else
+            b = m;
+    }
+    return a < g->n && g->r[a].lo == lo ? a : g->n;
+}
+
+/* A hint: the region that recorded a stack pointer, by its lo and a guess of its index (a
+   region's lo is below 2^47: map_random); never trusted. */
+#define HINT_LO 0xffffffffffffUL
+static u64 *hint_of(struct registry *g, u64 sp) { return &g->hint[((sp >> 4) * 0x9e3779b97f4a7c15UL) >> (64 - 18)]; }
 
 static void reg_remove(u32 i) {
     struct registry *g = REG();
@@ -1609,7 +1632,7 @@ static int region_new(u64 bytes, int with_header, struct region *r) {
     r->key = r->keysize = 0;
     r->map = m;
     r->mapsize = total;
-    r->pad = 0;
+    r->handle = r->ssp = 0;
     return 1;
 }
 
@@ -1674,7 +1697,8 @@ static void ss_release(void) {
     sc2(SYS_munmap, base, size);
 }
 
-/* makecontext's regions whose stack a munmap of [lo, hi) removes go with it. */
+/* The regions of makecontext's and switched-to stacks that a munmap of [lo, hi) removes go
+   with them. */
 static void ss_unmapped(u64 lo, u64 hi) {
     struct registry *g = REG();
     if (!g || !__atomic_load_n(&g->nctx, __ATOMIC_RELAXED)) return;
@@ -1881,6 +1905,84 @@ static void ss_makecontext(u64 *ucp) {
     ucp[UC_SSP / 8 + 2] = r.hi - r.lo;
 }
 
+/* D7: before a `%rsp` load that leaves the stack (analysis/anchors.py; docs/cases.md SS-14),
+   `old` the stack pointer and `nsp` the value loaded: a coroutine switch (boost.context's
+   jump_fcontext), which saves the stack pointer it leaves and loads the one the
+   other side saved when it left. As boost's CET code does with its shadow stacks, the current
+   region is left with a restore token and records {old, SSP}, and a region that recorded `nsp`
+   is resumed through its token (consumed; the record cleared). A stack pointer no region
+   recorded gets an empty region (a coroutine's first run), sized as a thread's, keyed by `nsp`
+   so that a munmap of its stack removes it (ss_unmapped), and reused when a stack pointer is
+   switched to again (pools reuse stacks). Resuming needs a recorded stack pointer with its
+   token, as CET's rstorssp needs a token: a switch anywhere else starts an empty region, where
+   every return fails (#CP under CET). The coroutine's return into the side it resumes is a jump
+   to the top entry's return address (lookup.s BINCFI_TOP). One registry update, with signals
+   blocked until the header has changed. The region to resume is found through a hint (g->hint,
+   by the stack pointer it recorded; checked against the registry), in O(1) while no region comes
+   or goes, the one left by binary search: servers keep thousands of fibers. A new stack, or a
+   hint lost to a collision, scans the registry. */
+static void ss_stack(u64 old, u64 nsp) {
+    struct state *s = ST();
+    u64 cur = gs_get(SS_SSP), lo = gs_get(SS_LO), hi = gs_get(SS_HI);
+    struct region r = {0}; /* GCC 8 and 9: maybe-uninitialized (docs/cases.md TC-7) */
+    struct upd u;
+    reg_begin(&u);
+    struct registry *g = REG();
+    u64 h = *hint_of(g, nsp);
+    u32 from = reg_at(g, lo, g->n), to = reg_at(g, h & HINT_LO, h >> 48), keyed = g->n;
+    if (to == from || to == g->n || !nsp || g->r[to].handle != nsp) {
+        to = g->n;
+        for (u32 i = 0; i < g->n; i++)
+            if (i == from)
+                continue;
+            else if (nsp && g->r[i].handle == nsp)
+                to = i;
+            else if (g->r[i].key == nsp && g->r[i].keysize == 8)
+                keyed = i;
+    }
+    u64 target;
+    if (to < g->n) {
+        r = g->r[to];
+        target = r.ssp;
+        g->r[to].handle = g->r[to].ssp = 0;
+        if (target < r.lo + 8 || target >= r.hi || rd(target - 8) != (target | 1)) {
+            reg_end(&u); /* its token is gone: the stack was entered since (a longjmp) */
+            ss_event("stack switch not followed (no restore token): ", nsp);
+            return;
+        }
+        wr(target - 8, 0);
+    } else {
+        if (keyed < g->n) { /* the same stack pointer again: its region, emptied */
+            r = g->r[keyed];
+            if (r.ssp) wr(r.ssp - 8, 0);
+            g->r[keyed].handle = g->r[keyed].ssp = 0;
+        } else if (g->n >= SS_MAXREG || !region_new(ss_size(s->ss_bytes), 0, &r)) {
+            reg_end(&u);
+            say("WARNING: shadow stack: no region for a stack switch", "", "");
+            return;
+        }
+        target = r.hi - 8;
+        wr(target, 0);
+        wr(target + (u64)r.twin, 0);
+    }
+    if (from < g->n) {
+        g->r[from].handle = old;
+        g->r[from].ssp = cur;
+        *hint_of(g, old) = lo | (u64)from << 48;
+    }
+    if (cur - 8 >= lo && cur <= hi) wr(cur - 8, cur | 1);
+    if (to == g->n && keyed == g->n) {
+        r.key = nsp;
+        r.keysize = 8;
+        reg_insert(&r);
+    }
+    gs_set(SS_LO, r.lo);
+    gs_set(SS_HI, r.hi);
+    gs_set(SS_TWIN, (u64)r.twin);
+    gs_set(SS_SSP, target);
+    reg_end(&u);
+}
+
 /* The hooks of runtime/lookup.s (rt.s __bincfi_ss_entry): `op` (BINCFI_SS_HOOK), the hooked
    function's first two arguments, and the stack pointer at the hook's call site (at a
    function's entry, sp[0] is the function's return address). */
@@ -1913,6 +2015,9 @@ HID void rt_ss_hook(u64 op, u64 a1, u64 a2, u64 *sp) {
         break;
     case 9: /* a JIT gate's slow check (runtime/jit.s) */
         jit_gate_miss(a1, a2);
+        break;
+    case 10: /* D7: a stack switch; sp[0] = the value loaded, 128 bytes of red zone above */
+        ss_stack((u64)sp + 136, sp[0]);
         break;
     case 7: { /* P2: a longjmp to another stack, or to no shadow stack address */
         u64 pend = gs_get(SS_PEND);

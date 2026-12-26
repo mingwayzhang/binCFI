@@ -18,6 +18,12 @@ instructions; the emitter (rewrite/emit.py) inserts them into the instruction's 
     P6  makecontext:      at its entry (__bincfi_ss_mkctx) and its exits (__bincfi_ss_mkctx_exit)
     P9  eh_return:        right after libgcc's `mov REG, %rsp` that installs a landing pad's
                           context (__bincfi_ss_eh); its `ret` form calls __bincfi_ret_jump
+    D7  stack switches:   before a `%rsp` load that leaves the stack for one its caller passed
+                          (coroutines: boost.context's jump_fcontext), with the value it loads
+                          (__bincfi_ss_stack, emitted by rewrite/emit.py; docs/cases.md SS-14):
+                          the stack it leaves is resumed by a later switch to the stack pointer
+                          it left. Other loads that may leave the stack are reported, not
+                          followed (`unfollowed`): a return after one is a violation
 
 A `ret` right after a `push` in the same function (`push REG; ret`) jumps to the value pushed:
 it is checked as an indirect jump (__bincfi_ret_jump), not on the shadow stack.
@@ -37,8 +43,10 @@ the module is admitted, and such a control transfer fails closed at run time (a 
 
 from __future__ import annotations
 
+import bisect
 from dataclasses import dataclass, field
 
+from bincfi.analysis.targets import CALL_CLASS
 from bincfi.disasm import Flow, Insn
 
 SETJMP = ("__sigsetjmp", "setjmp", "_setjmp", "sigsetjmp", "__sigsetjmp_cancel")
@@ -55,6 +63,7 @@ HOOK_SWAPCTX = "__bincfi_ss_swapctx"
 HOOK_MKCTX = "__bincfi_ss_mkctx"
 HOOK_MKCTX_EXIT = "__bincfi_ss_mkctx_exit"
 HOOK_EH = "__bincfi_ss_eh"
+HOOK_STACK = "__bincfi_ss_stack"
 RET_CTX = "__bincfi_ret_ctx"
 RET_JUMP = "__bincfi_ret_jump"
 
@@ -66,7 +75,8 @@ class Anchors:
     rets: dict[int, str] = field(default_factory=dict)  # `ret` -> RET_CTX or RET_JUMP
     found: dict[str, list[int]] = field(default_factory=dict)  # what was found, for the summary
     missing: list[str] = field(default_factory=list)  # anchors looked for and not found
-    switches: list[int] = field(default_factory=list)  # %rsp loads binCFI does not follow (D7)
+    switches: list[int] = field(default_factory=list)  # %rsp loads that leave the stack (D7): HOOK_STACK
+    unfollowed: list[int] = field(default_factory=list)  # other %rsp loads that may leave it (D7)
 
     def _add(self, where: dict[int, list[str]], addr: int, hook: str, what: str) -> None:
         if hook not in where.setdefault(addr, []):
@@ -336,7 +346,7 @@ def find_anchors(analysis) -> Anchors:
         if any({0, 1} <= analysis.eh.saved_registers(u) for u in unwinders) and "eh_return" not in a.found:
             a.missing.append("eh_return (no exit found in libgcc's unwinder)")
 
-    # `push; ret` used as a jump, anywhere else; and %rsp loads binCFI does not follow (D7).
+    # `push; ret` used as a jump, anywhere else; and stack switches (D7).
     hooked_fns = {s for s in (syms.get("setcontext"), syms.get("swapcontext")) if s is not None}
     followed |= hooked_fns
     for start, end in ranges.items():
@@ -345,22 +355,71 @@ def find_anchors(analysis) -> Anchors:
         body = code(start, end)
         for r in context_returns(body, entered):
             a.rets.setdefault(r, RET_JUMP)
-        a.switches += _switches(body, cfa_is_rbp)
+        hooked, other = _switches(body, cfa_is_rbp)
+        a.switches += hooked
+        a.unfollowed += other
+    stretches = _uncovered(analysis, ranges)
+    if stretches:
+        calls = {i.target for i in dis.insns if i.flow is Flow.CALL and i.target is not None}
+        starts = frozenset(calls | analysis.targets.of_class(CALL_CLASS))
+        for start, end in stretches:
+            hooked, other = _switches(code(start, end), starts=starts)
+            a.switches += hooked
+            a.unfollowed += other
     eh = set(a.after)
-    a.switches = sorted(x for x in set(a.switches) if x not in eh and not any(s <= x < (ranges.get(s) or _symbol_end(analysis, s)) for s in followed))
+
+    def keep(xs: list[int]) -> list[int]:
+        return sorted(x for x in set(xs) if x not in eh and not any(s <= x < (ranges.get(s) or _symbol_end(analysis, s)) for s in followed))
+
+    a.switches, a.unfollowed = keep(a.switches), keep(a.unfollowed)
+    if a.switches:
+        a.found["stack_switch"] = list(a.switches)
     return a
 
 
-def _switches(code: list[Insn], cfa_is_rbp=lambda addr: False) -> list[int]:
-    """D7: loads of %rsp whose value does not come from %rsp in the same function (a stack
-    switch binCFI does not follow: admitted, failing closed if it runs), as opposed to
-    restores: from a frame pointer (`mov %rbp, %rsp`, `lea N(%rbp), %rsp` where the CFA is
-    %rbp-based or the function sets %rbp from %rsp), from a register the function sets from
-    %rsp (`mov %rsp, REG`, `lea N(%rsp), REG`, or a load of a slot `mov %rsp, SLOT` or such
-    a register wrote: VLAs), or from such a slot itself. Reported, never refused."""
-    out = []
+def _uncovered(analysis, ranges: dict[int, int]) -> list[tuple[int, int]]:
+    """The stretches of code between FDE and symbol ranges that hold a `%rsp` load (hand-written
+    assembly in a stripped module: boost.context's jump_fcontext, docs/cases.md SS-14), each
+    whole: from the end of the range before it to the start of the next. Not cut at the entries
+    found there: hand-written assembly calls into its own functions' bodies (dav1d), and a cut
+    would separate a restore from the `mov %rsp, REG` that makes it one."""
+    bounds = sorted(ranges.items())
+    starts = [s for s, _ in bounds]
+    insns = analysis.dis.insns
+    out = set()
+    for i in insns:
+        if not (loads_rsp(i) or (i.mnemonic == "lea" and i.op_str.startswith("rsp,"))):
+            continue
+        k = bisect.bisect_right(starts, i.addr) - 1
+        if k >= 0 and i.addr < bounds[k][1]:
+            continue
+        lo = max((e for _, e in bounds[: k + 1]), default=insns[0].addr)
+        out.add((lo, starts[k + 1] if k + 1 < len(starts) else insns[-1].end))
+    return sorted(out)
+
+
+def _switches(code: list[Insn], cfa_is_rbp=lambda addr: False, starts: frozenset[int] | None = None) -> tuple[list[int], list[int]]:
+    """D7: loads of %rsp whose value does not come from %rsp in the same function, as opposed
+    to restores: from a frame pointer (`mov %rbp, %rsp`, `lea N(%rbp), %rsp`, `leave` where
+    the CFA is %rbp-based or the function sets %rbp from %rsp), from a register the function
+    sets from %rsp (`mov %rsp, REG`, `lea N(%rsp), REG`, or a load of a slot `mov %rsp, SLOT`
+    or such a register wrote: VLAs), or from such a slot itself.
+
+    A load from which the function's own code reaches a restore visits another stack and
+    comes back (a call made on another stack: Rust's psm, `mov %rsp, %rbx; mov %rcx, %rsp;
+    call *%rdx; mov %rbx, %rsp; ret`): the calls and returns made there nest on the shadow
+    stack, as on CET's, and it needs nothing. Of the others, those that load a stack pointer
+    the caller passed and then leave at once (`_coroutine_switch`: boost.context's jump_fcontext) are
+    followed (the first list: hooked, docs/cases.md SS-14); the rest are not (the second:
+    reported; a return after one is a violation). This test of shape, not the restore
+    analysis, decides what is hooked: that analysis misses restores whose slot is read through
+    another base (OpenSSL's SHA-512 code: `mov %rax, 0x98(%rsp)` ... `lea (%rsp), %rbp; mov
+    0x98(%rbp), %rsi; lea (%rsi), %rsp`), which a hook would break. `code` is a function, or
+    with `starts` a stretch of code without FDEs or symbols, whose function entries are those
+    of `starts` (direct call targets, CALL-class targets)."""
+    switches, restores = [], set()
     if any(i.mnemonic in CET_INSNS for i in code):
-        return []  # glibc's own CET code: runs only with hardware CET, when binCFI's is off
+        return [], []  # glibc's own CET code: runs only with hardware CET, when binCFI's is off
     frame_pointer = any(
         i.op_str.split(",", 1)[0].strip() == "rbp" and ((i.mnemonic == "mov" and i.reg_ops == ("rbp", "rsp") and i.mem is None)
                                                          or (i.mnemonic == "lea" and i.mem is not None and i.mem.base == "rsp"))
@@ -388,7 +447,7 @@ def _switches(code: list[Insn], cfa_is_rbp=lambda addr: False) -> list[int]:
                 from_rsp.add(first)
         if (len(from_rsp), len(slots)) == before:
             break
-    for i in code:
+    for k, i in enumerate(code):
         first = i.op_str.split(",", 1)[0].strip()
         if loads_rsp(i) or (i.mnemonic == "lea" and first == "rsp" and i.mem is not None and i.mem.base not in ("rsp", None)):
             if i.mnemonic == "lea" or i.mem is None:
@@ -397,9 +456,79 @@ def _switches(code: list[Insn], cfa_is_rbp=lambda addr: False) -> list[int]:
                 restore = src in from_rsp or (src == "rbp" and cfa_is_rbp(i.addr))
             else:
                 restore = (i.mem.base, i.mem.disp) in slots
-            if not restore:
-                out.append(i.addr)
-    return out
+            if restore:
+                restores.add(k)
+            else:
+                switches.append(k)
+        elif i.mnemonic == "leave" and ("rbp" in from_rsp or cfa_is_rbp(i.addr)):
+            restores.add(k)
+    at = {i.addr: n for n, i in enumerate(code)} if switches and restores else {}
+    hooked, other = [], []
+    for k in switches:
+        if not (restores and _reaches(code, at, k, restores)):
+            (hooked if _coroutine_switch(code, k, starts) else other).append(code[k].addr)
+    return hooked, other
+
+
+_ARGS = frozenset({"rdi", "rsi", "rdx", "rcx", "r8", "r9"})
+
+
+def _coroutine_switch(code: list[Insn], k: int, starts: frozenset[int] | None) -> bool:
+    """`code[k]` is a coroutine switch: it loads into %rsp an argument register, or memory
+    through one (`mov (%rsi), %rsp`, `lea N(%rdi), %rsp`), reached from its function's entry
+    (code[0], or the closest of `starts` before it) straight-line by instructions that neither
+    branch nor write that register (a stack pointer the caller passed), and then leaves
+    straight-line, without a call or another load of %rsp, by `ret` or an indirect jump (it
+    resumes the other side). A call made on another stack calls after its load: libffi's
+    ffi_call_unix64 (its argument area, then `leave; ret` behind a jump table), Rust's psm."""
+    after = code[k + 1 :]
+    n = next((m for m, x in enumerate(after) if x.flow is not Flow.NONE), None)
+    if n is None or not (after[n].flow is Flow.RET or (after[n].flow is Flow.JMP and after[n].indirect)):
+        return False
+    tail = after[: n + 1]
+    if not all(x.end == y.addr for x, y in zip(code[k : k + n + 1], tail)):
+        return False
+    if any(x.mnemonic == "leave" or loads_rsp(x) or (x.mnemonic == "lea" and x.op_str.startswith("rsp,") and x.mem.base != "rsp")
+           for x in tail):
+        return False
+    i = code[k]
+    if i.mem is not None:
+        src = i.mem.base if i.mem.index is None and i.mem.segment is None else None
+    else:
+        src = i.reg_ops[1] if len(i.reg_ops) > 1 else None
+    if src not in _ARGS:
+        return False
+    e = 0
+    if starts is not None:
+        e = next((n for n in range(k, -1, -1) if code[n].addr in starts), None)
+        if e is None:
+            return False
+    before = code[e:k]
+    return (all(x.flow is Flow.NONE and x.mnemonic in _PLAIN for x in before)
+            and all(x.end == y.addr for x, y in zip(code[e:k], code[e + 1 : k + 1]))
+            and not _writes(before, src))
+
+
+# What may come before a passed-in switch: moves, saves, address arithmetic, control words
+# (boost's prologue); no instruction with implicit writes.
+_PLAIN = frozenset({"mov", "movq", "lea", "push", "stmxcsr", "fnstcw", "ldmxcsr", "fldcw", "endbr64", "nop"})
+
+
+def _reaches(code: list[Insn], at: dict[int, int], k: int, stops: set[int]) -> bool:
+    """Whether the function's code reaches an instruction of `stops` from the one after
+    `code[k]`, by falling through (calls return) and its direct jumps (`at`: index by address)."""
+    seen, todo = set(), [k]
+    while todo:
+        n = todo.pop()
+        if n in stops:
+            return True
+        i = code[n]
+        nxt = [at[i.target]] if i.flow in (Flow.JMP, Flow.JCC) and i.target in at else []
+        if i.flow not in (Flow.JMP, Flow.RET, Flow.HALT) and n + 1 < len(code) and code[n + 1].addr == i.end:
+            nxt.append(n + 1)
+        todo += [m for m in nxt if m not in seen]
+        seen.update(nxt)
+    return False
 
 
 _GPR64 = frozenset({"rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"})
