@@ -10,6 +10,7 @@ fallback."""
 from __future__ import annotations
 
 import shutil
+import resource
 import signal
 import subprocess
 import time
@@ -31,7 +32,7 @@ VIOLATION = b"CFI violation: ret (return address changed; shadow stack)"
 OTHER_SITE = b"reached the other return site\n"
 SECTIONS = [
     "longjmp", "siglongjmp", "throw", "time", "setcontext", "swapcontext", "signals", "threads",
-    "processes", "deep", "xlongjmp", "migrate", "throw2", "cancel",
+    "processes", "deep", "xlongjmp", "migrate", "throw2", "cancel", "fibers", "fibermaps",
 ]  # fmt: skip
 DEBUG_BANNER = b"binCFI: debug options: shadow stack events reported\n"
 
@@ -138,12 +139,42 @@ def test_overwritten_return_address(ss, section):
     assert r.returncode == -signal.SIGABRT and VIOLATION in r.stderr, r
 
 
-@pytest.mark.parametrize("what", ["pivot", "pivotbad"])
+@pytest.mark.parametrize("what", ["pivot", "pivotbad", "forged", "inuse"])
 def test_stack_pivot(ss, what):
     # The return after a pivot finds pivot()'s own entry on top of the shadow stack: a
-    # violation, even to a valid return site (M5d D7; M5c checked it by table).
+    # violation, even to a valid return site (M5d D7; M5c checked it by table). `forged`: a
+    # coroutine switch (t_jump, followed: docs/cases.md SS-14) to a context no switch left
+    # starts an empty shadow stack, and the return made there is a violation; natively it
+    # reaches the other return site. `inuse`: the same, forged at the first stack pointer of
+    # a coroutine running on another thread, whose region the switch does not get (the debug
+    # loader says so).
+    if what in ("forged", "inuse"):
+        assert ss.original(what).stdout.endswith(OTHER_SITE)
     r = ss.run(what)
     assert r.returncode == -signal.SIGABRT and VIOLATION in r.stderr, r
+    if what == "inuse":
+        r = ss.run(what, debug=True)
+        assert r.returncode == -signal.SIGABRT and VIOLATION in r.stderr, r
+        assert b"shadow stack: stack switch to a stack in use: a new region for " in r.stderr, r
+
+
+def test_fibers_under_unlimited_stack(ss):
+    # `ulimit -s unlimited` under an address-space limit (as SS-13's test below): a coroutine's
+    # region is at most 8 MiB (docs/cases.md SS-14), where the main thread's is 2 GiB (4 with
+    # its twin), so 64 coroutines fit in 7 GiB; at a thread's size, not one would.
+    if resource.getrlimit(resource.RLIMIT_STACK)[1] != resource.RLIM_INFINITY:
+        pytest.skip("the hard RLIMIT_STACK is not unlimited")
+
+    def limits():
+        resource.setrlimit(resource.RLIMIT_STACK, (resource.RLIM_INFINITY, resource.RLIM_INFINITY))
+        resource.setrlimit(resource.RLIMIT_AS, (7 << 30, 7 << 30))
+
+    native = subprocess.run([ss.program, "fibermaps"], capture_output=True, timeout=60, preexec_fn=limits)
+    assert native.returncode == 0 and native.stdout.startswith(b"fibermaps 3\n"), native
+    r = subprocess.run(
+        [ss.rt.loader, ss.program, "fibermaps"], env=ss.rt.env(BINCFI_UNINSTRUMENTED="deny"),
+        capture_output=True, timeout=60, preexec_fn=limits)
+    assert (r.returncode, r.stdout, r.stderr) == (0, native.stdout, b""), r
 
 
 def test_production_loader_ignores_the_debug_options(ss):

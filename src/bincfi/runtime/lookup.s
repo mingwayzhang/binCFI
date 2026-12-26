@@ -92,7 +92,9 @@
 # libgcc's eh_return go to rt.c (__bincfi_ss_* hooks below, through the link page); the
 # kernel's signal frames are rt.c's (the signal trampoline). Clone-family `syscall`s are
 # inline (BINCFI_CLONE): a thread gets its own shadow stack, a vfork child a copy of the top
-# entry, which its return from vfork pops.
+# entry, which its return from vfork pops. A `%rsp` load that leaves the stack (a coroutine
+# switch, D7) calls __bincfi_ss_stack first: the shadow stack follows it (rt.c ss_stack), and
+# a jump to the return address on top of the shadow stack pops it (BINCFI_TOP).
 	.set	BINCFI_SS_SSP, 0		# the top entry
 	.set	BINCFI_SS_TWIN, 8		# from an entry to its R'
 	.set	BINCFI_SS_PEND, 16		# the pending switch: jmp_buf | 1, a ucontext | 2 or 3
@@ -398,6 +400,8 @@ __bincfi_ss_commit:
 	BINCFI_SS_HOOK __bincfi_ss_eh, 6		# P9: libgcc's eh_return exit
 	BINCFI_SS_HOOK .Lbincfi_ss_commit_slow, 7	# P2: a longjmp __bincfi_ss_commit does not make
 	BINCFI_SS_HOOK .Lbincfi_ss_ctx_commit, 8	# P5: before a context return
+	BINCFI_SS_HOOK __bincfi_ss_stack, 10		# D7: before a stack switch, 128 bytes below
+						# %rsp, the value loaded pushed (rewrite/emit.py)
 
 .if __bincfi_jit_engine
 	BINCFI_JIT_ROUTINES			# runtime/jit.s: the JIT gate
@@ -405,6 +409,25 @@ __bincfi_ss_commit:
 
 	BINCFI_BOUNDARY __bincfi_plt, .Lbincfi_kind_plt, __bincfi_mtt_call, __bincfi_call_shift, __bincfi_call_mask, __bincfi_link_call
 	BINCFI_BOUNDARY __bincfi_icall, .Lbincfi_kind_icall, __bincfi_mtt_call, __bincfi_call_shift, __bincfi_call_mask, __bincfi_link_call, __bincfi_jit_engine
+
+# A jump to the return address on top of the shadow stack is a return made with a jump: the
+# resume of a coroutine switch (boost.context's `jmp *%r8`, docs/cases.md SS-14). It pops the
+# entry and goes to its R', as a `ret` there would; nothing else changes. Made by unlabelled
+# jumps whose target is no CALL-class target of their module. %rax = the absolute target;
+# on a match %rax := R' and it jumps to `found`. Clobbers %rcx, %rdx and the flags.
+.macro BINCFI_TOP found
+	test	%rax, %rax
+	jle	55f				# 0 (a region's last slot) or a marked word (bit 63)
+	mov	%gs:BINCFI_SS_SSP, %rcx
+	cmp	(%rcx), %rax
+	jne	55f
+	mov	%gs:BINCFI_SS_TWIN, %rdx
+	mov	(%rcx,%rdx), %rax		# R'
+	add	$8, %rcx
+	mov	%rcx, %gs:BINCFI_SS_SSP	# pop
+	jmp	\found
+55:
+.endm
 
 # An indirect-jump routine (the "jumps" protocol above), flags saved with lahf/seto. Looks
 # the target up in the CALL table and, with `both` = 1, then in the RET table; targets
@@ -445,10 +468,14 @@ __bincfi_ss_commit:
 .if \both
 .Ljret\@:					# not a CALL-class target: a return split into
 	mov	8(%rsp), %rax			# pop and jmp, longjmp, a context switch
+	BINCFI_TOP .Ljfound\@
 	BINCFI_LOOKUP __bincfi_mtt_ret, __bincfi_ret_shift, __bincfi_ret_mask, .Ljbad\@, .Ljinside\@
 	jmp	.Ljfound\@
 .endif
 .Ljother\@:					# another module: the dispatcher's translation
+.if \both
+	BINCFI_TOP .Ljfound\@
+.endif
 .if \jit
 	BINCFI_JIT_OTHER .Ljfound\@, .Ljgo\@, .Ljbad\@, 144
 .elseif \jjump

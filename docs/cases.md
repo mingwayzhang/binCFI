@@ -507,6 +507,38 @@ Open cases, and residue that was explained but not changed, are listed at the en
 - **Test:** `test_targets::test_table_base_held_for_the_whole_function`.
 - **Commit:** the commit "Analysis: a table base held in a callee-saved register for the whole function (JT-18)".
 
+### JT-19 A string instruction between a table's base and its dispatch (Oniguruma)
+- **Transfer:** a switch's jump table (`movslq (%rax,%rcx,4),%rcx; add %rax,%rcx; notrack jmp
+  *%rcx`), analysis/jumptables.py `_implicit_writes` and `_dest`.
+- **Where:** Oniguruma 6.9.9 (`libonig.so.5.4.0`, Ubuntu 24.04; the dispatch at 0x1dd2f in the
+  static function at 0x1dc60), the regular expression library of PHP's mbstring (and of jq):
+  `mb_ereg*` and `mb_split` paths stop under binCFI ("CFI violation: ijmp at … to …"): 63 of
+  the 386 tests of php-src's `ext/mbstring/tests` and `Zend/tests/arginfo_zpp_mismatch*.phpt`
+  (PHP 8.3, Ubuntu 24.04), and `arginfo_zpp_mismatch.phpt` on six of the eight roots with PHP
+  8 (RHEL 9, Ubuntu 22.04 and 24.04, Debian 12 and 13, Amazon Linux 2023; Leap 15.6 has no
+  libonig, and Ubuntu 26.04's build has no such shape).
+- **Shape:** GCC loads the table's base with `lea …(%rip),%rax`, then copies a structure with
+  `rep movsq`, and dispatches through %rax a few instructions later.
+- **Symptom:** the backward walk took every string instruction without a register operand
+  (`movs`, `cmps`) to write %rax as well as %rcx, %rsi and %rdi, so `rep movsq` "clobbered" the
+  base: the table was not resolved and its 11 cases were in no target class. The model was also
+  wrong in the other direction: `stos`, `lods` and `scas` (which name %rax as an operand) wrote
+  nothing, and `scas`, a comparison, wrote %rax.
+- **Fix:** each string instruction writes its own pointers: `movs` and `cmps` %rsi and %rdi;
+  `stos` and `scas` %rdi; `lods` %rsi and %rax; with a `rep` prefix also %rcx. `scas` has no
+  destination register. SSE's `movsd`/`cmpsd` (register operands) are not string instructions.
+- **Why:** the Intel SDM's definitions of these instructions. `compare_analysis.py`: libonig
+  gains this table (11 targets) in RHEL 9, Ubuntu 22.04 and 24.04, Debian 12 and 13 and Amazon
+  Linux 2023 (where stores between the bound check and the index load could alias the checked
+  slot, the bound is dropped and the table ends at its 11 entries, as before for such tables);
+  nothing else changes in libc, libstdc++, python3.12 and libpython3.12, perl and libperl,
+  Ubuntu's php8.3 and opcache.so, Ubuntu 26.04's libonig, ld.so, libcrypto, libssl, ICU,
+  sqlite, glib, gnutls, libbfd, bash, vim, git, gdb and ssh. Then `ext/mbstring/tests` pass
+  under binCFI (with the JIT off and in both JIT modes).
+- **Test:** `test_targets::test_string_instruction_between_base_and_dispatch` (`rep movsq`,
+  `movsq`, `rep cmpsb`, `repne scasb` failed before; `rep stosq` guards the other direction).
+- **Commit:** the commit "Analysis: string instructions write only their own registers (JT-19)".
+
 ## Targets
 
 ### TGT-1 Pointer to data inside code (corpus `datatext`)
@@ -2101,6 +2133,107 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   thread started before the process ended may report it too); fails without the fix (the
   main thread alone needed 8 GiB).
 - **Commit:** 3f2b8a2.
+
+### SS-14 Coroutine switches binCFI did not follow (PHP's fibers: boost.context's `jump_fcontext`)
+- **Transfer:** a `%rsp` load that leaves the stack (M5d D7): analysis/anchors.py `_switches`,
+  `_coroutine_switch`, `_uncovered`; rewrite/emit.py `_stack_switch`; rt.c `ss_stack`; lookup.s
+  `__bincfi_ss_stack` and `BINCFI_TOP` in `__bincfi_ij`.
+- **Where:** PHP 8.1 and later (`Fiber`; Zend/zend_fibers.c switches with boost.context's
+  x86-64 assembly, `Zend/asm/jump_x86_64_sysv_elf_gas.S`): 49 to 109 of php-src's tests per
+  version stopped with "CFI violation: ret (return address changed; shadow stack)" (eval C22),
+  and every application that uses fibers (Revolt, AMPHP, ReactPHP's async). The same switch is
+  in every boost.context user (Boost.Coroutine2, Boost.Fiber, folly's fibers) and in most
+  hand-written coroutine libraries (Ruby's `coroutine_transfer`). After the fix, on all seven
+  versions in their roots (8.1 to 8.6), `Zend/tests/fibers` (59 to 119 tests) gives the native
+  results with the function JIT, the tracing JIT and the JIT off, and php-src's whole run
+  (Zend, tests, ext/opcache, ext/standard) fails only what fails natively, with no violation.
+- **Shape:** `jump_fcontext(to, data)` saves the callee-saved registers on the current stack,
+  `mov %rsp,%rax` (the handle of the context it leaves), `mov %rdi,%rsp` (the handle of the one
+  it resumes, saved when that side left), restores, and `jmp *%r8` to the return address saved
+  there: the resumed side returns from its own call to `jump_fcontext` with a jump. A new
+  context's first resume enters its function through boost's trampoline. Amazon Linux 2023's
+  PHP has the function hidden, in a stripped module, and like all of boost's assembly without
+  an FDE.
+- **Symptom:** M5d followed glibc's and libgcc's switches only: the fiber's calls pushed onto
+  the main stack's shadow stack, and the first return of the side resumed next found the other
+  side's entry on top. The rewrite reported the load ("1 stack switches binCFI does not
+  follow") where it had a symbol, and not at all on Amazon Linux.
+- **Fix:** as boost's CET code does with its shadow stacks (`rdssp`, `rstorssp`, `saveprevssp`,
+  `incssp`). Each stack gets a shadow stack region. A switch leaves the current region with a
+  restore token, recording the stack pointer it leaves and SSP. A switch to a stack pointer a
+  region recorded resumes that region through its token (consumed, the record cleared). Any
+  other stack pointer gets an empty region (a context's first run), sized as a thread's but at
+  most 8 MiB (a coroutine's stack size is not known; PHP's are 2 MiB by default, Boost's
+  128 KiB, and under `ulimit -s unlimited` a thread's region reserves 4 GiB), in two mappings
+  ([guard][twin][shadow], where a thread's takes four: PHP's fibers take two each, so a server
+  with thousands of fibers stays within `vm.max_map_count`), keyed by that stack pointer so
+  that a munmap of the stack removes it. A region is reused when its stack pointer is switched
+  to again after the region was left (pools reuse stacks; a finished coroutine's region was
+  left at its last switch); one no switch left is in use on a thread and is never given to
+  another switch, which gets a new region instead (a forged switch to a running coroutine's
+  first stack pointer cannot make two threads share one). A switch that loads from memory
+  (`mov (%rsi), %rsp`, Ruby's) is made from the value the hook was given, read once. A jump to the return address
+  on top of the shadow stack pops it: the resume's `jmp *%r8`, checked against the entry
+  where CET's `incssp` pops without a check. Which loads are hooked is decided by shape, not
+  by the restore analysis (SS-7), which misses restores whose slot is read through another
+  base (OpenSSL's SHA-512 AVX2 code and gnutls's copy, `mov %rax, 0x98(%rsp)` ... `lea (%rsp),
+  %rbp; mov 0x98(%rbp), %rsi; lea (%rsi), %rsp`) or that sit behind a jump table (libffi's
+  `ffi_call_unix64` loads its caller's argument area, calls, and comes back by `leave`), where
+  a hook would break every return. So:
+  - a load from which the function reaches a restore (a call made on another stack and back,
+    Rust's psm) needs nothing: calls and returns nest on the shadow stack, as on CET's;
+  - a coroutine switch is hooked: a load of a stack pointer the caller passed (an argument
+    register, or memory through one, reached from the function's entry straight-line without
+    writing it), after which the function leaves straight-line, without a call or another
+    `%rsp` load, by `ret` or an indirect jump. The hook is called before the load, below the
+    red zone, with every register and the flags kept;
+  - any other load is reported and not followed, as before: a return after it is a violation;
+  - code outside every FDE and symbol range is searched too, a whole stretch between ranges
+    at a time (a cut at the entries found there would separate dav1d's restores from their
+    `mov %rsp, REG`), with the closest direct-call or CALL-class target as the function entry.
+- **Why:** resuming needs a stack pointer binCFI recorded with its token, as CET's `rstorssp`
+  needs a token. A switch anywhere else (a pivot, a forged context) starts an empty region:
+  every return made there fails, as before, and the jump at the switch is checked by the
+  unlabelled-jump policy, as before. A jump to the top entry's return address does only what a
+  `ret` there would do. PHP's `jump_fcontext` is hooked in every root with PHP 8.1 to 8.6
+  (Ubuntu 22.04, 24.04 and 26.04, Debian 12 and 13, Leap 15.6, Amazon Linux 2023's stripped
+  one). Of the host's 131 modules with `%rsp` loads, none is hooked: OpenSSL's, gnutls's,
+  babeltrace's, libffi's, hwasan's, nongnu libunwind's, apt's, FLAC's and libcc1's loads stay
+  reported and unfollowed, as before (OpenSSL's, babeltrace's and libffi's are restores and run
+  as before); libasound's, libsystemd's and one of libcrypto's are now seen to come back, and
+  are no longer reported.
+- **Cost:** a switch makes two system calls (the signal mask around the registry update), where
+  boost's own makes none. The region to resume is found through a hint by the stack pointer
+  it recorded (checked against the registry; O(1) while no fiber comes or goes), the region
+  left by binary search; a first version that scanned the registry took 8 µs a switch with
+  10,000 fibers. PHP 8.3 (Ubuntu 24.04, JIT off), round-robin resumes: 0.49 µs a switch with
+  one fiber (35 ns natively), 0.62 µs with 1,000 (58 ns), 1.25 µs with 10,000 (148 ns).
+- **Not covered:** a context whose first resume is a `ret` into its function (Ruby's
+  coroutine start, libco: no entry was pushed for it, as under CET without the library's own
+  shadow-stack code); a switch back made by a load the rewriter does not hook (Go's runtime,
+  libco's `pop %rsp`); a context resumed by a thread other than the one whose first region it
+  left, after that thread exited. A stack freed without munmap keeps its region until a
+  coroutine starts at the same stack pointer: Boost's default `fixedsize_stack` uses malloc,
+  which after its first large free serves later stacks from the heap, so coroutines created
+  and finished at ever new addresses add a region each (the heap's reuse of the same blocks
+  bounds them in practice); at 32,768 regions, or the mapping limit, a further switch is not
+  followed (a warning) and its returns fail. `protected_fixedsize_stack` and
+  `pooled_fixedsize_stack` (mmap), and PHP's fibers (mmap), are not affected. A coroutine
+  stack over 8 MiB with more than a million calls nested on it overflows its shadow stack
+  first (a fault at the guard page).
+- **Test:** `test_shadow_stack` section `fibers` (a boost-style switch written for the test:
+  1000 switches back and forth with calls and returns on both stacks, eight coroutines in
+  turn, 3000 coroutines created and finished on freed and on reused stacks, one coroutine
+  resumed by four threads in turn, a call made on another stack), as the original under the
+  production and the debug loader, and the overwritten return address a violation after it;
+  `test_stack_pivot[forged]` (a forged context: its return is a violation; natively it reaches
+  the other return site); `test_stack_pivot[inuse]` (the same, forged at the first stack
+  pointer of a coroutine running on another thread: a new region, the debug loader says so);
+  section `fibermaps` (64 coroutines suspended at once add at most three mappings each);
+  `test_fibers_under_unlimited_stack` (the same under `ulimit -s unlimited` and a 7 GiB
+  address-space limit); `fibers` also switches with the handle loaded from memory; `test_anchors::test_which_stack_switches_are_followed`,
+  `test_stack_switch_in_stripped_assembly`. Without the fix the section fails as C22 does.
+- **Commit:** the commit "M5d: follow coroutine stack switches (SS-14)".
 
 ## Deployment: what deny mode caught
 

@@ -40,7 +40,7 @@ class RewriteResult:
     unwind_bytes: int = 0  # the new .eh_frame, LSDAs excluded, and .eh_frame_hdr
     rseq_sections: int = 0  # rseq critical sections given translated descriptors (rewrite/rseq.py)
     stray_signatures: list[int] = field(default_factory=list)  # RSEQ_SIG elsewhere than before an abort handler
-    anchors: object = None  # M5d: analysis/anchors.py Anchors (hooks found, missing, unfollowed switches)
+    anchors: object = None  # M5d: analysis/anchors.py Anchors (hooks found, missing, stack switches followed and not)
     jit: object = None  # jit.JitModule: a JIT engine's module, with entries at its allowed targets
     jit_lines: tuple[str, ...] = ()  # the JIT package's lines for the summary (jit.plan)
     seconds: dict[str, float] = field(default_factory=dict)
@@ -78,9 +78,9 @@ class RewriteResult:
                 lines.append("  shadow stack anchors: " + ", ".join(f"{k} {len(v)}" for k, v in sorted(an.found.items())))
             for m in an.missing:
                 lines.append(f"  WARNING: shadow stack: {m} (not followed: fails closed if it runs)")
-            if an.switches:
+            if an.unfollowed:
                 lines.append(
-                    f"  WARNING: {len(an.switches)} stack switches binCFI does not follow (first at {an.switches[0]:#x}):"
+                    f"  WARNING: {len(an.unfollowed)} stack switches binCFI does not follow (first at {an.unfollowed[0]:#x}):"
                     " a return after one is a violation"
                 )
         if s.unsupported_unreachable or s.bad_direct_targets or s.fallthrough_into_data:
