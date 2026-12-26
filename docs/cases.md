@@ -2162,9 +2162,17 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   `incssp`). Each stack gets a shadow stack region. A switch leaves the current region with a
   restore token, recording the stack pointer it leaves and SSP. A switch to a stack pointer a
   region recorded resumes that region through its token (consumed, the record cleared). Any
-  other stack pointer gets an empty region (a context's first run), sized as a thread's,
-  keyed by that stack pointer so that a munmap of the stack removes it, and reused when the
-  same stack pointer is switched to again (pools reuse stacks). A jump to the return address
+  other stack pointer gets an empty region (a context's first run), sized as a thread's but at
+  most 8 MiB (a coroutine's stack size is not known; PHP's are 2 MiB by default, Boost's
+  128 KiB, and under `ulimit -s unlimited` a thread's region reserves 4 GiB), in two mappings
+  ([guard][twin][shadow], where a thread's takes four: PHP's fibers take two each, so a server
+  with thousands of fibers stays within `vm.max_map_count`), keyed by that stack pointer so
+  that a munmap of the stack removes it. A region is reused when its stack pointer is switched
+  to again after the region was left (pools reuse stacks; a finished coroutine's region was
+  left at its last switch); one no switch left is in use on a thread and is never given to
+  another switch, which gets a new region instead (a forged switch to a running coroutine's
+  first stack pointer cannot make two threads share one). A switch that loads from memory
+  (`mov (%rsi), %rsp`, Ruby's) is made from the value the hook was given, read once. A jump to the return address
   on top of the shadow stack pops it: the resume's `jmp *%r8`, checked against the entry
   where CET's `incssp` pops without a check. Which loads are hooked is decided by shape, not
   by the restore analysis (SS-7), which misses restores whose slot is read through another
@@ -2204,14 +2212,26 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   coroutine start, libco: no entry was pushed for it, as under CET without the library's own
   shadow-stack code); a switch back made by a load the rewriter does not hook (Go's runtime,
   libco's `pop %rsp`); a context resumed by a thread other than the one whose first region it
-  left, after that thread exited.
+  left, after that thread exited. A stack freed without munmap keeps its region until a
+  coroutine starts at the same stack pointer: Boost's default `fixedsize_stack` uses malloc,
+  which after its first large free serves later stacks from the heap, so coroutines created
+  and finished at ever new addresses add a region each (the heap's reuse of the same blocks
+  bounds them in practice); at 32,768 regions, or the mapping limit, a further switch is not
+  followed (a warning) and its returns fail. `protected_fixedsize_stack` and
+  `pooled_fixedsize_stack` (mmap), and PHP's fibers (mmap), are not affected. A coroutine
+  stack over 8 MiB with more than a million calls nested on it overflows its shadow stack
+  first (a fault at the guard page).
 - **Test:** `test_shadow_stack` section `fibers` (a boost-style switch written for the test:
   1000 switches back and forth with calls and returns on both stacks, eight coroutines in
   turn, 3000 coroutines created and finished on freed and on reused stacks, one coroutine
   resumed by four threads in turn, a call made on another stack), as the original under the
   production and the debug loader, and the overwritten return address a violation after it;
   `test_stack_pivot[forged]` (a forged context: its return is a violation; natively it reaches
-  the other return site); `test_anchors::test_which_stack_switches_are_followed`,
+  the other return site); `test_stack_pivot[inuse]` (the same, forged at the first stack
+  pointer of a coroutine running on another thread: a new region, the debug loader says so);
+  section `fibermaps` (64 coroutines suspended at once add at most three mappings each);
+  `test_fibers_under_unlimited_stack` (the same under `ulimit -s unlimited` and a 7 GiB
+  address-space limit); `fibers` also switches with the handle loaded from memory; `test_anchors::test_which_stack_switches_are_followed`,
   `test_stack_switch_in_stripped_assembly`. Without the fix the section fails as C22 does.
 - **Commit:** the commit "M5d: follow coroutine stack switches (SS-14)".
 

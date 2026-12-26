@@ -5,7 +5,8 @@
 // address with another valid return site: always a violation, whatever ran in the frame
 // before ("reached the other return site", exit 3, natively). `shadow_stack all` runs every
 // section. `shadow_stack pivot` moves the stack pointer to a buffer holding that return site
-// and returns (`pivotbad`: one byte after it); `shadow_stack forged` resumes a forged context.
+// and returns (`pivotbad`: one byte after it); `shadow_stack forged` resumes a forged context,
+// `shadow_stack inuse` one forged on a stack another thread runs on.
 #include <atomic>
 #include <csetjmp>
 #include <csignal>
@@ -327,6 +328,7 @@ struct transfer {
     void *data;
 };
 extern "C" transfer t_jump(void *to, void *data);
+extern "C" transfer t_jumpm(void **to, void *data);  // t_jump, the handle loaded from *to
 extern "C" void *t_make(void *top, void (*fn)(transfer));
 extern "C" void t_on_stack(void *arg, void *top, void (*fn)(void *));
 extern "C" char t_victim[];
@@ -356,6 +358,31 @@ t_jump:
     mov %rax, %rdi
     jmp *%r8
     .size t_jump, .-t_jump
+
+    .globl t_jumpm
+    .type t_jumpm, @function
+t_jumpm:
+    lea -0x30(%rsp), %rsp
+    mov %r12, 0x00(%rsp)
+    mov %r13, 0x08(%rsp)
+    mov %r14, 0x10(%rsp)
+    mov %r15, 0x18(%rsp)
+    mov %rbx, 0x20(%rsp)
+    mov %rbp, 0x28(%rsp)
+    mov %rsp, %rax
+    mov (%rdi), %rsp
+    mov 0x30(%rsp), %r8
+    mov 0x00(%rsp), %r12
+    mov 0x08(%rsp), %r13
+    mov 0x10(%rsp), %r14
+    mov 0x18(%rsp), %r15
+    mov 0x20(%rsp), %rbx
+    mov 0x28(%rsp), %rbp
+    lea 0x38(%rsp), %rsp
+    mov %rsi, %rdx
+    mov %rax, %rdi
+    jmp *%r8
+    .size t_jumpm, .-t_jumpm
 
     .globl t_make
     .type t_make, @function
@@ -434,6 +461,11 @@ static long s_fibers() {
         c = t.from;
         sum += (long)t.data + rec(i % 5);
     }
+    for (int i = 0; i < 100; i++) {  // the handle loaded from memory
+        transfer t = t_jumpm(&c, (void *)(long)i);
+        c = t.from;
+        sum += (long)t.data;
+    }
     sum += (long)t_jump(c, (void *)-1).data;
     munmap(stk, F_STACK);
     // eight coroutines in turn
@@ -478,6 +510,37 @@ static long s_fibers() {
     long r = 0;
     t_on_stack(&r, f_pool + F_STACK, on_stack_body);
     return (sum + r) & 0xffffff;
+}
+
+// many coroutines started and suspended at once: the mappings they add (binCFI: a stack's
+// region is two, docs/cases.md SS-14; a stack mapped next to another may merge with it). 1 if
+// at most three for each.
+static long maps_count() {
+    int fd = open("/proc/self/maps", O_RDONLY);
+    char buf[65536];
+    long n = 0, k;
+    while ((k = read(fd, buf, sizeof buf)) > 0)
+        for (long i = 0; i < k; i++) n += buf[i] == '\n';
+    close(fd);
+    return n;
+}
+static long s_fibermaps() {
+    const int N = 64;
+    static char *stks[N];
+    static void *cs[N];
+    long before = maps_count(), sum = 0;
+    for (int k = 0; k < N; k++) {
+        stks[k] = (char *)mmap(nullptr, F_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        transfer t = t_jump(t_make(stks[k] + F_STACK, f_body), (void *)(long)k);
+        cs[k] = t.from;
+        sum += (long)t.data;
+    }
+    long added = maps_count() - before;
+    for (int k = 0; k < N; k++) {
+        t_jump(cs[k], (void *)-1);
+        munmap(stks[k], F_STACK);
+    }
+    return (added <= 3 * N) + (sum == N * (N + 1) / 2) * 2;
 }
 
 // exceptions, M5d P9's shapes: a catch in a recursive function (the deepest activation that
@@ -562,7 +625,8 @@ static const struct {
     {"longjmp", s_longjmp},   {"siglongjmp", s_siglongjmp}, {"throw", s_throw},     {"time", s_time},
     {"setcontext", s_setcontext}, {"swapcontext", s_swapcontext}, {"signals", s_signals}, {"threads", s_threads},
     {"processes", s_processes}, {"deep", s_deep},             {"xlongjmp", s_xlongjmp}, {"migrate", s_migrate},
-    {"throw2", s_throw2},     {"cancel", s_cancel},         {"fibers", s_fibers},     {"setgs", s_setgs},
+    {"throw2", s_throw2},     {"cancel", s_cancel},         {"fibers", s_fibers},     {"fibermaps", s_fibermaps},
+    {"setgs", s_setgs},
 };
 
 static void *other;  // a return address: a valid return target
@@ -596,6 +660,36 @@ NOINLINE static void forged() {
     t_jump(h, nullptr);
 }
 
+// A switch forged to the first stack pointer of a coroutine running on another thread: its
+// shadow stack region is in use there, and is not shared: the switch gets an empty one
+// (docs/cases.md SS-14), where t_victim's return is a violation. The coroutine waits on a
+// second stack (t_on_stack): the forged side runs below that first stack pointer.
+static std::atomic<int> iu_state;
+static char iu_stack2[F_STACK];
+static void iu_wait(void *) {
+    iu_state.store(1);
+    for (;;) sched_yield();
+}
+static void iu_body(transfer) {
+    t_on_stack(nullptr, iu_stack2 + F_STACK, iu_wait);
+    abort();
+}
+static void *iu_thread(void *c) {
+    t_jump(c, nullptr);
+    return nullptr;
+}
+NOINLINE static void inuse() {
+    static char stk[F_STACK];
+    void **c0 = (void **)t_make(stk + F_STACK - 64, iu_body);  // room for c0[7] above it
+    pthread_t th;
+    pthread_create(&th, nullptr, iu_thread, c0);
+    while (iu_state.load() != 1) sched_yield();
+    c0[5] = __builtin_frame_address(0);
+    c0[6] = t_victim + 5;
+    c0[7] = other;
+    t_jump(c0, nullptr);
+}
+
 // A stack pivot: the return address is read from memory the shadow stack has no entry for:
 // the shadow stack's top is pivot()'s own entry, and the return is a violation.
 NOINLINE static void pivot(void **to) {
@@ -614,6 +708,7 @@ int main(int argc, char **argv) {
     landing();
     const char *what = argc > 1 ? argv[1] : "all";
     if (!strcmp(what, "forged")) forged();
+    if (!strcmp(what, "inuse")) inuse();
     if (!strcmp(what, "pivot") || !strcmp(what, "pivotbad")) {
         static void *fake[4096];  // the program's frames grow down from fake[4000]
         fake[4000] = (char *)other + (what[5] ? 1 : 0);

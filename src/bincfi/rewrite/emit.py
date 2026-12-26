@@ -533,21 +533,34 @@ class Emitter:
         SS-14): __bincfi_ss_stack with the value it loads pushed, below the red zone, which
         the function may be using. The hook preserves every register and the flags; the
         operand is read before anything moves: a push computes its address first, and `lea
-        N(%reg), %rsp` (never %rsp-based here) is computed in %rax, swapped into its slot."""
+        N(%reg), %rsp` (never %rsp-based here) is computed in %rax, swapped into its slot. A
+        load from memory (`mov (%rsi), %rsp`) is made from that slot, replacing the original:
+        memory read once, %rsp gets what the hook followed whatever another thread writes."""
         self.stats.kinds["ss_stack"] += 1
         a, fr = insn.addr, self.frames
         out = ["\tlea -128(%rsp), %rsp", *fr.save(a), *fr.move(a, 128)]
         if insn.mnemonic == "lea":
             out += ["\tpushq %rax", *fr.move(a, 136), f"\tlea {_mem_operand(insn)}, %rax", "\txchg %rax, (%rsp)"]
+        elif self._loads_from_slot(insn):
+            out += [f"\tpushq {_mem_operand(insn, 128)}", *fr.move(a, 136), f"\tcall {HOOK_STACK}", "\tmov (%rsp), %rsp"]
+            return out + fr.restore(a)
         elif insn.mem is not None:
             out += [f"\tpushq {_mem_operand(insn, 128)}", *fr.move(a, 136)]
         else:
             out += [f"\tpushq %{insn.reg_ops[1]}", *fr.move(a, 136)]
         return out + [f"\tcall {HOOK_STACK}", "\tlea 136(%rsp), %rsp", *fr.restore(a)]
 
+    def _loads_from_slot(self, insn: Insn) -> bool:
+        """A switch from memory whose load _stack_switch makes: a `mov` with no other hook at
+        that instruction (those run between the switch's hook and the original)."""
+        return (insn.mnemonic == "mov" and insn.mem is not None
+                and insn.addr not in self.anchors.before and insn.addr not in self.anchors.after)
+
     def _one(self, insn: Insn, nxt: Insn | None) -> None:
         if insn.addr in self.stack_switches:
             self.out += self._stack_switch(insn)
+            if self._loads_from_slot(insn):
+                return
         if insn.flow is not Flow.RET and insn.addr in self.anchors.before:
             a, fr = insn.addr, self.frames
             dead = fr.dead_slots(a)

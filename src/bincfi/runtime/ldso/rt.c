@@ -1608,27 +1608,33 @@ static u64 map_random(u64 total) {
     return (u64)r > (u64)-4096 ? 0 : (u64)r;
 }
 
-/* A new region of `bytes` slots (page-rounded): [guard][shadow][header][guard][twin], the
-   header page only with_header (a thread's: right above its first region, which grows down,
-   away from it). Four mappings in the kernel's count (vm.max_map_count): an overflow of the
-   shadow stack, or of its twin, meets a guard page. Fills *r (map/mapsize: the whole
-   mapping); 0 if it cannot. */
+/* A new region of `bytes` slots (page-rounded). A thread's (with_header): [guard][shadow]
+   [header][guard][twin], the header right above its first region, which grows down, away from
+   it; four mappings in the kernel's count (vm.max_map_count). Any other (makecontext's, a
+   stack switch's: a process may have thousands): [guard][twin][shadow], two mappings, the
+   twin right below. Either way an overflow meets a guard page: every push writes a slot's twin
+   (__bincfi_ss_push, jit.s, a signal frame), and the twin of a slot below the shadow stack is
+   in the guard page; the slot itself, written first by some, is then the top of the twin:
+   the twin of the last slot, which holds 0 and is never a return's. Fills *r (map/mapsize: the
+   whole mapping); 0 if it cannot. */
 static int region_new(u64 bytes, int with_header, struct region *r) {
     bytes = (bytes + PAGE - 1) & ~(u64)(PAGE - 1);
     if (bytes < PAGE) bytes = PAGE;
     u64 head = with_header ? PAGE : 0;
-    u64 total = PAGE + bytes + head + PAGE + bytes;
+    u64 total = with_header ? PAGE + bytes + head + PAGE + bytes : PAGE + bytes + bytes;
     u64 m = map_random(total);
     if (!m) return 0;
-    u64 lo = m + PAGE, twin = bytes + head + PAGE;
-    if (sc3(SYS_mprotect, lo, bytes + head, PROT_READ | PROT_WRITE) != 0 ||
-        sc3(SYS_mprotect, lo + twin, bytes, PROT_READ | PROT_WRITE) != 0) {
+    u64 lo = with_header ? m + PAGE : m + PAGE + bytes;
+    i64 twin = with_header ? (i64)(bytes + head + PAGE) : -(i64)bytes;
+    if (with_header ? sc3(SYS_mprotect, lo, bytes + head, PROT_READ | PROT_WRITE) != 0 ||
+                          sc3(SYS_mprotect, lo + (u64)twin, bytes, PROT_READ | PROT_WRITE) != 0
+                    : sc3(SYS_mprotect, m + PAGE, 2 * bytes, PROT_READ | PROT_WRITE) != 0) {
         sc2(SYS_munmap, m, total);
         return 0;
     }
     r->lo = lo;
     r->hi = lo + bytes;
-    r->twin = (i64)twin;
+    r->twin = twin;
     r->key = r->keysize = 0;
     r->map = m;
     r->mapsize = total;
@@ -1643,6 +1649,12 @@ static int region_new(u64 bytes, int with_header, struct region *r) {
    address-space limit works as under CET (docs/cases.md SS-13). 2 GiB holds 256M nested calls;
    an overflow meets the guard page. */
 #define SS_MAX (2UL << 30)
+/* A stack switch's region (ss_stack), for a stack whose size binCFI does not see: as a
+   thread's, but at most 8 MiB, the usual thread stack. Coroutine stacks are smaller (2 MiB
+   and 128 KiB by default in the libraries docs/cases.md SS-14 names), and under `ulimit -s
+   unlimited` thousands of coroutines would each reserve 4 GiB. A coroutine stack larger than 8 MiB, with more than a
+   million calls nested on it, overflows the shadow stack first: a fault at the guard page. */
+#define SS_COROUTINE (8UL << 20)
 static u64 ss_size(u64 stack) {
     if (!stack || stack > SS_MAX) stack = SS_MAX;
     return stack;
@@ -1911,9 +1923,13 @@ static void ss_makecontext(u64 *ucp) {
    other side saved when it left. As boost's CET code does with its shadow stacks, the current
    region is left with a restore token and records {old, SSP}, and a region that recorded `nsp`
    is resumed through its token (consumed; the record cleared). A stack pointer no region
-   recorded gets an empty region (a coroutine's first run), sized as a thread's, keyed by `nsp`
-   so that a munmap of its stack removes it (ss_unmapped), and reused when a stack pointer is
-   switched to again (pools reuse stacks). Resuming needs a recorded stack pointer with its
+   recorded gets an empty region (a coroutine's first run), sized as a thread's up to 8 MiB
+   (SS_COROUTINE), keyed by `nsp` so that a munmap of its stack removes it (ss_unmapped), and
+   reused when that stack pointer is switched to again after its region was left (pools reuse
+   stacks; a finished coroutine's region was left at its last switch). A region no switch left
+   is in use on a thread (handle 0): never given to another switch, which gets a new region.
+   A stack freed without munmap (a malloc'd one) keeps its region until a coroutine starts at
+   the same stack pointer (docs/cases.md SS-14). Resuming needs a recorded stack pointer with its
    token, as CET's rstorssp needs a token: a switch anywhere else starts an empty region, where
    every return fails (#CP under CET). The coroutine's return into the side it resumes is a jump
    to the top entry's return address (lookup.s BINCFI_TOP). One registry update, with signals
@@ -1923,7 +1939,7 @@ static void ss_makecontext(u64 *ucp) {
    hint lost to a collision, scans the registry. */
 static void ss_stack(u64 old, u64 nsp) {
     struct state *s = ST();
-    u64 cur = gs_get(SS_SSP), lo = gs_get(SS_LO), hi = gs_get(SS_HI);
+    u64 cur = gs_get(SS_SSP), lo = gs_get(SS_LO), hi = gs_get(SS_HI), size = ss_size(s->ss_bytes);
     struct region r = {0}; /* GCC 8 and 9: maybe-uninitialized (docs/cases.md TC-7) */
     struct upd u;
     reg_begin(&u);
@@ -1937,8 +1953,10 @@ static void ss_stack(u64 old, u64 nsp) {
                 continue;
             else if (nsp && g->r[i].handle == nsp)
                 to = i;
-            else if (g->r[i].key == nsp && g->r[i].keysize == 8)
+            else if (g->r[i].key == nsp && g->r[i].keysize == 8 && g->r[i].handle)
                 keyed = i;
+            else if (g->r[i].key == nsp && g->r[i].keysize == 8)
+                ss_event("stack switch to a stack in use: a new region for ", nsp);
     }
     u64 target;
     if (to < g->n) {
@@ -1956,7 +1974,7 @@ static void ss_stack(u64 old, u64 nsp) {
             r = g->r[keyed];
             if (r.ssp) wr(r.ssp - 8, 0);
             g->r[keyed].handle = g->r[keyed].ssp = 0;
-        } else if (g->n >= SS_MAXREG || !region_new(ss_size(s->ss_bytes), 0, &r)) {
+        } else if (g->n >= SS_MAXREG || !region_new(size < SS_COROUTINE ? size : SS_COROUTINE, 0, &r)) {
             reg_end(&u);
             say("WARNING: shadow stack: no region for a stack switch", "", "");
             return;
