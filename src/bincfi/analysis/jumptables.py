@@ -39,6 +39,8 @@ FLAG_NEUTRAL_GAP = 4
 BOUND_SEARCH = 16  # instructions to keep walking back for a bound once a form resolves
 
 CALLER_SAVED = frozenset({"rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11"})
+CALLEE_SAVED = frozenset({"rbx", "rbp", "r12", "r13", "r14", "r15"})
+EPILOGUE = frozenset({"pop", "add", "lea", "leave", "endbr64"})  # between a callee-saved restore and its return
 
 _ALIASES: dict[str, str] = {}
 for _r in "abcd":
@@ -273,6 +275,9 @@ class Walker:
     # register on paths that end in `call croak`, and the fall-through made those reach the
     # dispatch).
     noreturn: frozenset[int] = frozenset()
+    # Function bounds (FDE ranges, sorted): where a register's function-wide constant is
+    # looked for (JT-18).
+    frames: tuple[tuple[int, int], ...] = ()
     preds: dict[int, list[int]] = field(default_factory=dict)
     # TLS descriptor calls, `lea slot(%rip),%rax; call *(%rax)` with an R_X86_64_TLSDESC
     # slot: the resolver preserves every register but %rax, and compilers keep values live
@@ -280,6 +285,7 @@ class Walker:
     tlsdesc: frozenset[int] = field(default=frozenset(), init=False)
     # Resolved tables as edges (JT-11): target address -> the indices of the jumps to it.
     table_edges: dict[int, set[int]] = field(default_factory=dict, init=False)
+    function_constants: dict[tuple, int | None] = field(default_factory=dict, init=False)
 
     def __post_init__(self) -> None:
         insns = self.dis.insns
@@ -538,7 +544,71 @@ class Walker:
                         return None
                     continue
                 work.append(p)
+        if not values and reg in CALLEE_SAVED:
+            return self._function_constant(pos, reg)
         return values.pop() if len(values) == 1 else None
+
+    def _function_constant(self, pos: int, reg: str) -> int | None:
+        """A callee-saved `reg` that the function holding instruction `pos` (its FDE, and the
+        other FDEs its direct jumps enter: GCC's cold parts) writes only with one RIP-relative
+        `lea` or immediate `mov`, but for the `pop` that restores it on the way out: the value
+        it holds wherever no backward path finds its definition. A block reached only through
+        the function's own indirect jumps (an interpreter's handlers,
+        docs/cases.md JT-18) has no path back to the `lea` that the compiler hoisted to the
+        function's start."""
+        frames = self.frames
+        starts = [lo for lo, _ in frames]
+
+        def frame(addr: int) -> tuple[int, int] | None:
+            k = bisect.bisect_right(starts, addr) - 1
+            return frames[k] if k >= 0 and frames[k][0] <= addr < frames[k][1] else None
+
+        first = frame(self.dis.insns[pos].addr)
+        if first is None:
+            return None
+        if (first, reg) not in self.function_constants:
+            self.function_constants[(first, reg)] = self._scan_function_constant(first, reg, frame)
+        return self.function_constants[(first, reg)]
+
+    def _scan_function_constant(self, first: tuple[int, int], reg: str, frame) -> int | None:
+        todo, parts = [first], set()
+        while todo:
+            f = todo.pop()
+            if f in parts:
+                continue
+            parts.add(f)
+            for insn in self.dis.between(*f):
+                if insn.target is not None and insn.flow in (Flow.JMP, Flow.JCC) and not f[0] <= insn.target < f[1]:
+                    g = frame(insn.target)
+                    if g is not None:
+                        todo.append(g)
+        values: set[int] = set()
+        for f in parts:
+            insns = self.dis.between(*f)
+            for k, insn in enumerate(insns):
+                if reg in self._writes(insn):
+                    return None
+                if _dest(insn) != reg:
+                    continue
+                if insn.mnemonic == "lea" and insn.rip_ref is not None:
+                    values.add(insn.rip_ref)
+                elif insn.mnemonic in ("mov", "movabs") and insn.imms and insn.mem is None:
+                    values.add(insn.imms[0] & MASK)
+                elif insn.mnemonic == "pop" and self._leaves(insns, k + 1):
+                    continue
+                else:
+                    return None
+        return values.pop() if len(values) == 1 else None
+
+    def _leaves(self, insns: list[Insn], k: int) -> bool:
+        """The straight-line code from insns[k] is an epilogue: restores and stack
+        adjustments, then a return or a tail jump, with nothing landing in between."""
+        for insn in insns[k : k + 8]:
+            if insn.flow in (Flow.RET, Flow.JMP):
+                return True
+            if insn.flow is not Flow.NONE or insn.mnemonic not in EPILOGUE or insn.addr in self.preds:
+                return False
+        return False
 
     def _constant_bases(self, st: _State) -> Lin:
         """At the end of the window, replace registers other than the index with their
@@ -711,9 +781,9 @@ def _read(image: ElfImage, addr: int, size: int, signed: bool) -> int | None:
 
 def find_jump_tables(
     image: ElfImage, dis: Disassembly, sites: list[Insn], entries: frozenset[int] = frozenset(),
-    noreturn: frozenset[int] = frozenset(),
+    noreturn: frozenset[int] = frozenset(), frames: tuple[tuple[int, int], ...] = (),
 ) -> list[JumpTable]:
-    walker = Walker(image, dis, entries, noreturn)
+    walker = Walker(image, dis, entries, noreturn, tuple(frames))
     # Where an unbounded table ends: the next address code names, but an indexed load's only
     # where a resolved table starts there (clang -O0 loads the entry first: `mov
     # T(,%rax,8),%rcx; jmp *%rcx`), not a lookup array read from index 1 (JT-12).

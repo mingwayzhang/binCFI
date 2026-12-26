@@ -480,6 +480,33 @@ Open cases, and residue that was explained but not changed, are listed at the en
   tables, classes, labels and reachable code under four hash seeds.
 - **Commit:** b2910dd.
 
+### JT-18 A table base held in a callee-saved register for the whole function (PHP 8.0's VM, RHEL 9)
+- **Transfer:** a switch's jump table inside a VM handler (`movslq (%r13,%rax,4),%rax; add
+  %r13,%rax; notrack jmp *%rax`), analysis/jumptables.py `Walker._function_constant`.
+- **Where:** PHP 8.0.30 on Rocky 9 (`/usr/bin/php`, `execute_ex` at 0x43dc70; the dispatch at
+  0x440908): with or without opcache's JIT, the first PHP script that reaches that handler
+  stops ("CFI violation: ijmp at … to …"), the run-tests harness included.
+- **Shape:** GCC loads the table's base into %r13 once, at the start of the 40 KB function
+  (`lea 0x2154f7(%rip),%r13`, twice on two paths), and the dispatch sits in a handler that only
+  the VM's own computed goto reaches. %r13 is written nowhere else in the function but by the
+  `pop %r13` of its epilogue.
+- **Symptom:** the backward walk from the dispatch finds no predecessor (an indirect jump is no
+  edge), so no definition of %r13: the table was not resolved, its 8 cases were in no target
+  class, and the site was an unlabelled jump whose targets are no CALL or RET target.
+- **Fix:** when no backward path finds a register's definition, a callee-saved register that
+  the function (its FDE, and the FDEs its direct jumps enter: cold parts) writes only with one
+  RIP-relative `lea` or immediate `mov`, apart from a `pop` followed by an epilogue
+  (restores, stack adjustments, then `ret` or a tail jump), holds that constant there.
+- **Why:** a callee-saved register keeps its value across calls, and nothing in the function
+  writes another value into it; the only way into the function's blocks after its start runs
+  through the `lea`. `compare_analysis.py`: rocky9's php gains this table (8 targets); libc,
+  libstdc++, python3.12, perl, Ubuntu's php8.3 and libgcc 8 (Fedora 29) are unchanged; libgcc
+  10 (Debian 11) keeps its targets, and JT-11's second dispatch in `execute_stack_op` (0xfb86,
+  0xfbc2) is now resolved directly, so its sites are labelled jtab instead of ijmp. The JT-11
+  test gives its base register a second value, to keep testing the walk across a table.
+- **Test:** `test_targets::test_table_base_held_for_the_whole_function`.
+- **Commit:** the commit "Analysis: a table base held in a callee-saved register for the whole function (JT-18)".
+
 ## Targets
 
 ### TGT-1 Pointer to data inside code (corpus `datatext`)
