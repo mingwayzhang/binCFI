@@ -101,6 +101,7 @@ def analyze(image: ElfImage, extra_anchors: frozenset[int] = frozenset()) -> Ana
         for i in dis.insns[_first_at_or_after(dis, f.code_start) : _first_at_or_after(dis, f.end)]
     }
     noreturn = noreturn_callees(dis, eh.frame_entries)
+    frames = tuple(sorted((f.code_start, f.end) for f in eh.frame_entries if f.end > f.code_start))
     while True:
         roots = set(dis.anchors) | set(targets.classes) | fde_code
         new_reach = dis.reachable_from(roots)
@@ -113,14 +114,13 @@ def analyze(image: ElfImage, extra_anchors: frozenset[int] = frozenset()) -> Ana
         todo = [i for i in ij_sites if i.addr in reachable and i.addr not in done]
         done.update(i.addr for i in todo)
         entries = frozenset(call_targets | targets.of_class(TargetClass.ES | TargetClass.CK))
-        new_tables = find_jump_tables(image, dis, todo, entries, noreturn)
+        new_tables = find_jump_tables(image, dis, todo, entries, noreturn, frames)
         tables += new_tables
         targets.add(dis, (t for jt in new_tables for t in jt.targets), TargetClass.CC)
 
     if not extra_anchors:
         resolved = {jt.site for jt in tables}
         left = [i for i in ij_sites if i.addr in reachable and i.addr not in resolved]
-        frames = sorted((f.code_start, f.end) for f in eh.frame_entries if f.end > f.code_start)
         more = gap_table_targets(image, dis, left, frames, entries, noreturn) if left else set()
         if more:
             return analyze(image, frozenset(more))

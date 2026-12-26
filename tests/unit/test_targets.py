@@ -108,6 +108,7 @@ def test_dispatch_reached_only_through_another_table(assemble):
 outer_dispatch:
     notrack jmp *%rax
 .Ldef: xor %eax, %eax
+    lea .Louter(%rip), %r13  # another value: %r13 holds no constant for the whole function (JT-18)
     .cfi_remember_state
     pop %r13
     .cfi_adjust_cfa_offset -8
@@ -164,6 +165,59 @@ inner3: mov $23, %eax
     assert set(second.targets) == inner and second.through_tables
     assert a.branches[second.site] is BranchKind.IJ
 
+
+
+def test_table_base_held_for_the_whole_function(assemble):
+    """docs/cases.md JT-18: PHP 8.0's execute_ex (RHEL 9) loads a switch table's base into a
+    callee-saved register once, at its start, and dispatches through it inside a VM handler
+    that only the function's own computed goto reaches: no backward path finds the `lea`. The
+    register is written nowhere else in the function but by the `pop` of its epilogue, so it
+    holds that base everywhere."""
+    src = (
+        "    .text\n"
+        + labels("handler", "switch_dispatch", "case0", "case1", "case2", "case3")
+        + FUNC.format("f_interp")
+        + """
+    push %r13
+    .cfi_adjust_cfa_offset 8
+    lea .Lsw(%rip), %r13
+    mov (%rdx), %rax             # the next handler, from the interpreter's data: unknown here
+    jmp *%rax
+handler:                         # reached only by that jump (its address is in .Lhandlers)
+    cmp $3, %esi
+    ja .Ldone
+    movslq (%r13,%rsi,4), %rax
+    add %r13, %rax
+switch_dispatch:
+    notrack jmp *%rax
+case0: mov $10, %eax
+    jmp .Ldone
+case1: mov $11, %eax
+    jmp .Ldone
+case2: mov $12, %eax
+    jmp .Ldone
+case3: mov $13, %eax
+.Ldone:
+    pop %r13
+    .cfi_adjust_cfa_offset -8
+    ret
+"""
+        + END
+        + """
+    .section .data.rel.ro
+    .p2align 3
+.Lhandlers: .quad handler
+    .section .rodata
+    .p2align 2
+.Lsw: .long case0-.Lsw, case1-.Lsw, case2-.Lsw, case3-.Lsw
+    .text
+"""
+    )
+    a = analyze(ElfImage.from_path(assemble(src)))
+    img = a.image
+    site = sym(img, "switch_dispatch")
+    (jt,) = [jt for jt in a.jump_tables if jt.site == site]
+    assert set(jt.targets) == cases(img) and a.branches[site] is BranchKind.JTAB
 
 def test_jump_through_the_register_a_table_set(assemble):
     """docs/cases.md JT-16: glibc 2.28 to 2.35's __memmove_ssse3 enters each shl_N block

@@ -5,16 +5,18 @@
   mprotect and pkey_mprotect through the PLT or the GOT, and raw `syscall`s 9, 10 and 329,
   with a constant protection holding PROT_EXEC or a computed one. For any module a report
   only; an engine's facts (jit/engines/) pick its allocation sites among them.
-- `check`: an engine module's allowed set A must hold code-pointer constants only, and each
-  member must take a 5-byte entry (`entry_problem`).
-- `with_entries`: the copy's bytes with `jmp G_T` over the first 5 bytes of each T in A: the
-  only change to a copy's original code.
+- `plan_entries`: which members of an engine module's allowed set A get a 5-byte entry, and
+  how (functions through a gate, labels straight to their translation); docs/design.md "JIT
+  engines" item 2 and cases.md JIT-8 to JIT-12 for the rule.
+- `with_entries`: the copy's bytes with a `jmp` over the first 5 bytes of each entry: the only
+  change to a copy's original code.
 
 Engines and their facts are in jit/catalog.py and jit/engines/; nothing here names one.
 """
 
 from __future__ import annotations
 
+import bisect
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -51,10 +53,18 @@ class ExecRequest:
         return self.prot is not None and bool(self.prot & PROT_EXEC)
 
 
-# An engine's facts: (the module's analysis, its requests of executable memory) -> (the
-# return addresses of its verified allocation calls, the allowed set A); JitError if a fact
-# does not hold.
-Facts = Callable[[Analysis, list[ExecRequest]], tuple[tuple[int, ...], tuple[int, ...]]]
+@dataclass(frozen=True)
+class Allowed:
+    """An engine's facts for one module: its verified allocation calls and its allowed set A."""
+
+    requesters: tuple[int, ...]  # return addresses of the allocation calls
+    functions: tuple[int, ...]  # members of A that JIT code calls (FDE starts): entries with a gate
+    labels: tuple[int, ...] = ()  # members of A that JIT code jumps to (inside a function)
+
+
+# An engine's facts: (the module's analysis, its requests of executable memory) -> Allowed;
+# JitError if a fact does not hold.
+Facts = Callable[[Analysis, list[ExecRequest]], Allowed]
 
 
 @dataclass(frozen=True)
@@ -65,18 +75,31 @@ class Engine:
     programs: str | None  # executables' file names, likewise
     rwx: bool  # memory may be writable and executable at once
     facts: Facts
+    # modules the engine names by other facts than a soname or a program's name (an image ->
+    # bool; jit/engines/<engine>.py)
+    member: Callable[[object], bool] | None = None
 
 
 @dataclass(frozen=True)
 class JitModule:
     engine: Engine
     requesters: tuple[int, ...]  # return addresses of the verified allocation calls
-    entries: tuple[int, ...]  # the allowed set A, sorted
+    entries: tuple[int, ...]  # function entries (a gate): A's functions and forwarded targets, sorted
+    labels: tuple[int, ...] = ()  # label entries (a jump to the translation), sorted
+    forwarded: tuple[tuple[int, int], ...] = ()  # (T, X): T's own 2-byte jmp goes to X's entry
+    unentered: tuple[tuple[int, str], ...] = ()  # labels of A left without an entry, and why
+    native: tuple[int, ...] = ()  # members of A that are a lone `ret`, run natively
+
+    @property
+    def opened(self) -> tuple[int, ...]:
+        """The addresses whose bytes run natively: the entries, the forwarded targets (their own
+        short jump) and the lone returns."""
+        return tuple(sorted({*self.entries, *self.labels, *(t for t, _ in self.forwarded), *self.native}))
 
     @property
     def pages(self) -> tuple[int, ...]:
-        """The pages the entries' bytes are on (an entry may cross into the next page)."""
-        return tuple(sorted({p for t in self.entries for p in (t & ~0xFFF, (t + ENTRY_SIZE - 1) & ~0xFFF)}))
+        """The pages those bytes are on (an entry may cross into the next page)."""
+        return tuple(sorted({p for t in self.opened for p in (t & ~0xFFF, (t + ENTRY_SIZE - 1) & ~0xFFF)}))
 
 
 # -- requests of executable memory --------------------------------------------------------
@@ -198,60 +221,187 @@ def taken_functions(a: Analysis) -> tuple[int, ...]:
     return tuple(sorted(t for t, c in a.targets.classes.items() if c & TargetClass.CK and t in starts and t in taken))
 
 
-# -- the allowed set and its entries ------------------------------------------------------
+def exported_functions(a: Analysis) -> tuple[int, ...]:
+    """The module's exported functions that start an FDE: the addresses any other module can
+    take (by a GOT slot read as a value)."""
+    starts = a.eh.function_starts
+    return tuple(sorted({s.value for s in a.image.dynamic_symbols if s.defined and s.is_function and s.value in starts}))
 
 
-def entry_problem(a: Analysis, t: int, data_refs: set[int], rip_refs: dict[int, list], landing: set[int]) -> str | None:
-    """Why a 5-byte entry cannot be written over the first bytes of t, or None: the bytes
-    must be decoded instructions of t's FDE that nothing transfers into (`landing`: targets
-    of every class and of direct branches) or reads (`data_refs`, `rip_refs`)."""
-    fde = next((f for f in a.eh.frame_entries if f.code_start == t and f.end > t), None)
-    if fde is None:
-        return "not the start of an FDE"
-    k = a.dis.index_of(t) if a.dis.is_boundary(t) else -1
-    if k < 0 or t not in a.reachable:
-        return "not a decoded instruction"
-    insns, end = a.dis.insns, t
-    while end < t + ENTRY_SIZE:
-        if k >= len(insns) or insns[k].addr != end or insns[k].addr not in a.reachable:
-            return "its first 5 bytes are not decoded instructions"
-        end = insns[k].end
-        k += 1
-    if t + ENTRY_SIZE > fde.end:
-        return "its first 5 bytes leave its FDE"
-    inside = range(t + 1, t + ENTRY_SIZE)
-    if any(x in landing for x in inside):
-        return "a branch target lies in its first 5 bytes"
-    if any(x in data_refs for x in inside):
-        return "a data pointer points into its first 5 bytes"
-    for x in range(t, t + ENTRY_SIZE):
-        for insn in rip_refs.get(x, ()):
-            if x != t or insn.mnemonic != "lea":
-                return f"the instruction at {insn.addr:#x} reads its first 5 bytes"
-    return None
+def code_labels(a: Analysis) -> tuple[int, ...]:
+    """Code-pointer constants the module materializes itself that lie inside a function, not
+    at its start: computed-goto labels (an interpreter's handlers), and the like."""
+    taken = relocation_code_pointers(a.image) | instruction_code_pointers(a.image, a.dis, a.reachable)[0]
+    if not a.image.is_position_independent:
+        taken |= scanned_code_pointers(a.image, a.dis)
+    fdes = sorted((f.code_start, f.end) for f in a.eh.frame_entries if f.end > f.code_start)
+    starts = [lo for lo, _ in fdes]
+    out = []
+    for t, c in a.targets.classes.items():
+        if not c & TargetClass.CK or t not in taken:
+            continue
+        k = bisect.bisect_right(starts, t) - 1
+        if k >= 0 and fdes[k][0] < t < fdes[k][1]:
+            out.append(t)
+    return tuple(sorted(out))
 
 
-def check(a: Analysis, allowed: tuple[int, ...]) -> None:
-    """JitError unless every member of A is a code-pointer constant that takes an entry."""
-    if not allowed:
+# -- the entries --------------------------------------------------------------------------
+
+
+PADDING = frozenset({"nop", "int3"})
+
+
+class _Rules:
+    """The entry rule (docs/design.md "JIT engines" item 2). An entry over T needs:
+    1. known bytes: [T, T+5) are reachable decoded instructions of T's FDE; where the FDE ends
+       sooner, the rest is alignment padding: nop or int3, in no FDE, never reached
+       (functions of 1 to 4 bytes in builds without endbr64; cases.md JIT-8);
+    2. no other entry starting in T+1..T+4. Direct branch targets and targets of other classes
+       there do not matter: only translated code transfers to them, and translated code never
+       runs original bytes (cases.md JIT-9);
+    3. nothing reading the bytes: no relocated data pointer into T+1..T+4 (in a
+       position-independent module a word without a relocation is not an address, cases.md
+       JIT-10; scanned words count in position-dependent modules), no RIP-relative operand
+       reading [T, T+5) but a `lea T`;
+    4. forwarding: T starting with a 2-byte `jmp X` that fails rule 1 gets no bytes; X gets the
+       entry instead, with T's kind, and T's own jump runs natively (cases.md JIT-11);
+    5. a lone return: T starting with a `ret` that fails rule 1 (a 1-byte function with the next
+       FDE right after it) gets no bytes and runs natively: it returns to its caller as the
+       original does, and touches no shadow stack entry (cases.md JIT-15)."""
+
+    def __init__(self, a: Analysis):
+        self.a = a
+        self.fdes = sorted((f.code_start, f.end) for f in a.eh.frame_entries if f.end > f.code_start)
+        self.starts = [lo for lo, _ in self.fdes]
+        self.refs = set(relocation_code_pointers(a.image))
+        if not a.image.is_position_independent:
+            self.refs |= scanned_code_pointers(a.image, a.dis)
+        self.rip: dict[int, list] = {}
+        for insn in a.dis.insns:
+            if insn.rip_ref is not None:
+                self.rip.setdefault(insn.rip_ref, []).append(insn)
+
+    def fde(self, x: int) -> tuple[int, int] | None:
+        k = bisect.bisect_right(self.starts, x) - 1
+        return self.fdes[k] if k >= 0 and self.fdes[k][0] <= x < self.fdes[k][1] else None
+
+    def known_bytes(self, t: int) -> str | None:
+        """Rule 1: None if [t, t+5) is code of t's FDE or padding after it, else why."""
+        a, f = self.a, self.fde(t)
+        if f is None:
+            return "not inside an FDE"
+        if not a.dis.is_boundary(t) or t not in a.reachable:
+            return "not a decoded instruction"
+        k, end, insns = a.dis.index_of(t), t, a.dis.insns
+        while end < t + ENTRY_SIZE and end < f[1]:
+            if k >= len(insns) or insns[k].addr != end or end not in a.reachable:
+                return "its first 5 bytes are not decoded instructions"
+            end = insns[k].end
+            k += 1
+        if end > f[1]:
+            return "an instruction crosses its FDE's end"
+        while end < t + ENTRY_SIZE:  # alignment padding after the FDE
+            if self.fde(end) is not None:
+                return f"its first 5 bytes leave its FDE (another starts at {end:#x})"
+            insn = a.dis.at(end)
+            if insn is None or insn.mnemonic not in PADDING or end in a.reachable:
+                return f"the bytes after its FDE are not padding ({insn.mnemonic if insn else 'not decoded'})"
+            end = insn.end
+        return None
+
+    def read(self, t: int) -> str | None:
+        """Rule 3: None if nothing reads [t, t+5), else why."""
+        for x in range(t + 1, t + ENTRY_SIZE):
+            if x in self.refs:
+                return f"a data pointer points into its first 5 bytes ({x:#x})"
+        for x in range(t, t + ENTRY_SIZE):
+            for insn in self.rip.get(x, ()):
+                if x != t or insn.mnemonic != "lea":
+                    return f"the instruction at {insn.addr:#x} reads its first 5 bytes ({x:#x})"
+        return None
+
+    def returns(self, t: int) -> bool:
+        """Rule 5: t starts with a `ret`."""
+        insn = self.a.dis.at(t)
+        return insn is not None and insn.flow == Flow.RET and insn.mnemonic == "ret" and t in self.a.reachable
+
+    def forward(self, t: int) -> int | None:
+        """Rule 4: X if t starts with a 2-byte `jmp X`."""
+        insn = self.a.dis.at(t)
+        if insn is not None and insn.flow == Flow.JMP and not insn.indirect and insn.size == 2 and insn.target is not None:
+            return insn.target
+        return None
+
+
+@dataclass(frozen=True)
+class EntryPlan:
+    functions: tuple[int, ...]  # entries with a gate
+    labels: tuple[int, ...]  # entries jumping straight to the translation
+    forwarded: tuple[tuple[int, int], ...]  # (T, X): rule 4
+    unentered: tuple[tuple[int, str], ...]  # labels without an entry, and why
+    native: tuple[int, ...]  # rule 5
+
+
+def plan_entries(a: Analysis, allowed: Allowed) -> EntryPlan:
+    """How each member of A is entered; JitError if a function of A can take no entry (the
+    module is then no engine module). Every member of A must be a code-pointer constant or an
+    exported function."""
+    if not allowed.functions and not allowed.labels:
         raise JitError("no allowed target")
-    base = a.targets.of_class(TargetClass.CK)
-    outside = [t for t in allowed if t not in base]
+    base = a.targets.of_class(TargetClass.CK) | set(exported_functions(a))
+    outside = [t for t in (*allowed.functions, *allowed.labels) if t not in base]
     if outside:
         raise JitError(f"allowed target {outside[0]:#x} is no code-pointer constant")
-    data_refs = relocation_code_pointers(a.image) | scanned_code_pointers(a.image, a.dis)
-    rip_refs: dict[int, list] = {}
-    landing = set(a.targets.classes)  # and direct branch targets, below (docs/cases.md JIT-1)
-    lo, hi = allowed[0], allowed[-1] + ENTRY_SIZE
-    for insn in a.dis.insns:
-        if insn.rip_ref is not None and lo <= insn.rip_ref < hi:
-            rip_refs.setdefault(insn.rip_ref, []).append(insn)
-        if insn.target is not None and lo <= insn.target < hi:
-            landing.add(insn.target)
-    for t in allowed:
-        why = entry_problem(a, t, data_refs, rip_refs, landing)
-        if why is not None:
+    rules = _Rules(a)
+    kind: dict[int, str] = {}  # entry -> "function" or "label"
+    forwarded: dict[int, int] = {}
+    unentered: dict[int, str] = {}
+    native: set[int] = set()
+
+    def fail(t: int, k: str, why: str) -> None:
+        if k == "function":
             raise JitError(f"no entry at {t:#x}: {why}")
+        unentered[t] = why
+
+    for k, ts in (("function", allowed.functions), ("label", allowed.labels)):
+        for t in ts:
+            why = rules.known_bytes(t)
+            if why is None:
+                kind[t] = "function" if k == "function" or kind.get(t) == "function" else k
+                continue
+            x = rules.forward(t)
+            if x is not None:
+                forwarded[t] = x
+                continue
+            if rules.returns(t):
+                native.add(t)
+                continue
+            fail(t, k, why)
+    for t, x in forwarded.items():
+        k = "function" if t in allowed.functions else "label"
+        why = rules.known_bytes(x)
+        if why is not None:
+            fail(t, k, f"forwarded to {x:#x}, which fails: {why}")
+            continue
+        kind[x] = "function" if k == "function" or kind.get(x) == "function" else kind.get(x, k)
+    entries = sorted(kind)
+    taken: set[int] = set(entries)
+    for t in entries:
+        why = rules.read(t)
+        if why is None and any(y in taken for y in range(t + 1, t + ENTRY_SIZE)):
+            why = "another entry starts in its first 5 bytes"
+        if why is not None:
+            sources = [s for s, x in forwarded.items() if x == t] or [t]
+            for src in sources:
+                fail(src, "function" if src in allowed.functions or kind[t] == "function" else "label", why)
+            taken.discard(t)
+            del kind[t]
+            for src in [s for s, x in forwarded.items() if x == t]:
+                del forwarded[src]
+    functions = tuple(t for t in sorted(kind) if kind[t] == "function")
+    labels = tuple(t for t in sorted(kind) if kind[t] == "label")
+    return EntryPlan(functions, labels, tuple(sorted(forwarded.items())), tuple(sorted(unentered.items())), tuple(sorted(native)))
 
 
 def with_entries(image, data: bytes, stubs: dict[int, int]) -> bytes:

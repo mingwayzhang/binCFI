@@ -3,8 +3,10 @@
 
 A name list says which modules get the JIT-style rewrite: libraries by DT_SONAME, executables
 by file name. Sonames come from upstream and are the same on every distribution, unlike
-package names. The rewriter then verifies the engine's facts (jit/engines/) on the binary; a
-listed module that fails is rewritten strictly, and the summary says which fact failed.
+package names. An engine made of modules no name list can cover (PHP's extension modules)
+names them by facts of its own (Engine.member; jit/engines/opcache.py, docs/cases.md JIT-14).
+The rewriter then verifies the engine's facts (jit/engines/) on the binary; a listed module
+that fails is rewritten strictly, and the summary says which fact failed.
 """
 
 from __future__ import annotations
@@ -14,11 +16,12 @@ import re
 from pathlib import Path
 
 from bincfi.jit.core import Engine
-from bincfi.jit.engines import cpython, pcre2
+from bincfi.jit.engines import cpython, opcache, pcre2
 
 ENGINES = (
     Engine(1, "pcre2", pcre2.SONAMES, None, rwx=True, facts=pcre2.facts),  # its 8-, 16- and 32-bit libraries
     Engine(2, "cpython-perf", cpython.SONAMES, cpython.PROGRAMS, rwx=False, facts=cpython.facts),
+    Engine(3, "opcache", None, None, rwx=True, facts=opcache.facts, member=opcache.member),  # PHP 8's JIT
 )
 ENGINE_BY_NAME = {e.name: e for e in ENGINES}
 
@@ -29,6 +32,7 @@ ENGINE_BY_NAME = {e.name: e for e in ENGINES}
 NOTES = (
     (r"haproxy", "pcre2", "a regex in its configuration (path_reg, map_reg, ...) is a fatal error"),
     (r"php(-fpm|-cgi)?[0-9.]*", "pcre2", "preg_* functions warn once, then run without JIT, several times slower"),
+    (opcache.PROGRAMS, "opcache", "with opcache.jit on, its JIT memory is refused (PHP 8.6 stops at start-up, earlier versions at their first JIT code)"),
     (r"python3\.1[2-9]", "cpython-perf", "`python3 -X perf` and PYTHONPERFSUPPORT=1 fail at start-up"),
 )
 
@@ -41,13 +45,10 @@ def engine_word(names) -> int:
     return word
 
 
-def note_for(program: str | os.PathLike) -> tuple[str, str] | None:
-    """(engine, what fails) if `program` is known to need a JIT engine."""
+def notes_for(program: str | os.PathLike) -> list[tuple[str, str]]:
+    """(engine, what fails) for each JIT engine `program` is known to need."""
     name = Path(os.path.realpath(program)).name
-    for pattern, engine, what in NOTES:
-        if re.fullmatch(pattern, name):
-            return engine, what
-    return None
+    return [(engine, what) for pattern, engine, what in NOTES if re.fullmatch(pattern, name)]
 
 
 def listed(image) -> Engine | None:
@@ -58,6 +59,8 @@ def listed(image) -> Engine | None:
     soname = image.soname
     name = Path(os.path.realpath(image.path)).name if image.path else None
     for e in ENGINES:
+        if e.member is not None and e.member(image):
+            return e
         if soname is not None and e.sonames and re.fullmatch(e.sonames, soname):
             return e
         if soname is None and image.interp is not None and name and e.programs and re.fullmatch(e.programs, name):

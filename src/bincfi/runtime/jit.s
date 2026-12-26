@@ -42,6 +42,18 @@
 	jmp	\go
 .endm
 
+# A jump routine's (ijmp) target in another module, in an engine module: the dispatcher may
+# answer a zone of its engine (rt.c rt_dispatch, CLS_JIJMP), which the site enters natively,
+# on the jumping function's frame: nothing on the stack changes (an interpreter's dispatch
+# into the code its JIT compiled). Any other answer is a translation, at `found`.
+.macro BINCFI_JIT_JUMP found, go, bad
+	BINCFI_OTHER __bincfi_link_jijmp, \bad
+	btr	$63, %rax
+	jnc	\found
+	mov	%rax, 8(%rsp)
+	jmp	\go
+.endm
+
 # The gate and its slow check (op 9 of the shadow stack hooks, rt.c -> runtime/ldso/jit.c).
 .macro BINCFI_JIT_ROUTINES
 	BINCFI_SS_HOOK .Lbincfi_jit_zone, 9		# %rdi = R, %rsi = engine

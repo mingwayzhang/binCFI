@@ -86,11 +86,13 @@ outside the module calls the dispatcher of its class; a null pointer means the m
 not loaded by the binCFI loader: the target is let through, after a warning the first time
 (the byte at offset 24 records that it was given; the page is writable in that case).
 Offset 32 holds the loader's system-call handler (rt.c rt_syscall), which the module's hooked
-`syscall` sites reach through __bincfi_syscall; null: a plain `syscall`. Offset 40 is
-unused (was: the return mode), offset 48 the handler a clone-family child runs first (rt.s
+`syscall` sites reach through __bincfi_syscall; null: a plain `syscall`. Offset 40 holds the
+dispatcher of a JIT engine module's indirect calls and tail calls (runtime/jit.s; until JIT
+engines: the return mode), offset 48 the handler a clone-family child runs first (rt.s
 __bincfi_child_init), offsets 56, 64 and 72 the loader's code range and load base (zero in a
-static program), which libc's `_dl_find_object` uses (docs/cases.md LDR-19), and offset 80 the
-shadow stack hooks' entry (rt.s __bincfi_ss_entry). From offset 2048: the translated rseq
+static program), which libc's `_dl_find_object` uses (docs/cases.md LDR-19), offset 80 the
+shadow stack hooks' entry (rt.s __bincfi_ss_entry), offset 88 the dispatcher of a JIT engine
+module's indirect jumps (runtime/jit.s). From offset 2048: the translated rseq
 descriptors (rewrite/rseq.py), written module-relative by the rewriter; the loader adds the
 load base.
 """
@@ -731,6 +733,7 @@ class Emitter:
             f"\t.set __bincfi_link_rtld_hi, __bincfi_base+{self.layout.data + 64:#x}",
             f"\t.set __bincfi_link_rtld_base, __bincfi_base+{self.layout.data + 72:#x}",
             f"\t.set __bincfi_link_ss, __bincfi_base+{self.layout.data + 80:#x}",
+            f"\t.set __bincfi_link_jijmp, __bincfi_base+{self.layout.data + 88:#x}",
             f"\t.set __bincfi_ret_shift, {ret_table.shift}",
             f"\t.set __bincfi_ret_mask, {ret_table.mask}",
             f"\t.set __bincfi_call_shift, {call_table.shift}",

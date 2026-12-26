@@ -7,13 +7,13 @@ from __future__ import annotations
 from bincfi.analysis.module import Analysis
 from bincfi.disasm import Flow
 from bincfi.elf import constants as C
-from bincfi.jit.core import ExecRequest, JitError, export, found, function_of
+from bincfi.jit.core import Allowed, ExecRequest, JitError, export, found, function_of
 
 SONAMES = r"libpython3\.1[2-9]\.so\.1\.0"
 PROGRAMS = r"python3\.1[2-9]"
 
 
-def facts(a: Analysis, requests: list[ExecRequest]) -> tuple[tuple[int, ...], tuple[int, ...]]:
+def facts(a: Analysis, requests: list[ExecRequest]) -> Allowed:
     for name in ("_Py_trampoline_func_start", "_Py_trampoline_func_end"):
         if export(a, name) is None:
             raise JitError(f"no export {name}")
@@ -43,4 +43,4 @@ def facts(a: Analysis, requests: list[ExecRequest]) -> tuple[tuple[int, ...], tu
     evaluator = export(a, "_PyEval_EvalFrameDefault")
     if evaluator is None:
         raise JitError("no export _PyEval_EvalFrameDefault")
-    return (reqs[0].ret,), (evaluator,)
+    return Allowed((reqs[0].ret,), (evaluator,))

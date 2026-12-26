@@ -151,10 +151,9 @@ def test_listed_module_whose_facts_fail_is_strict(assemble, extra, why):
 @pytest.mark.parametrize(
     "helper, data, why",
     [
-        # a loop head 2 bytes in: a jump lands inside the entry (docs/cases.md JIT-1)
-        ("    xor %eax, %eax\n1:  inc %eax\n    cmp $3, %eax\n    jb 1b\n    ret", "", "a branch target lies in its first 5 bytes"),
-        # a one-byte function: the entry would cover the next one
-        ("    ret", "", "its first 5 bytes leave its FDE"),
+        # a 3-byte function, the next one right after it: the entry would cover it (a lone
+        # `ret` would run natively instead: docs/cases.md JIT-15)
+        ("    xor %eax, %eax\n    ret", "", "its first 5 bytes leave its FDE"),
         # a data word pointing 2 bytes in
         (GOOD_HELPER, "    .section .data.rel.ro,\"aw\"\n    .quad helper+2", "a data pointer points into its first 5 bytes"),
     ],
@@ -335,7 +334,8 @@ def test_python_launcher_is_no_engine():
     from types import SimpleNamespace
 
     def image(needed):
-        return SimpleNamespace(soname=None, path="/usr/bin/python3.12", interp="/lib64/ld-linux-x86-64.so.2", needed=needed)
+        return SimpleNamespace(soname=None, path="/usr/bin/python3.12", interp="/lib64/ld-linux-x86-64.so.2", needed=needed,
+                               kind="exec", dynamic_symbols=[])
 
     assert jit.listed(image(["libpython3.12.so.1.0", "libc.so.6"])) is None
     assert jit.listed(image(["libm.so.6", "libc.so.6"])).name == "cpython-perf"

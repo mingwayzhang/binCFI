@@ -36,6 +36,7 @@ extern char __bincfi_dispatch_ret[] HID;  /* rt.s wrappers around rt_dispatch */
 extern char __bincfi_dispatch_call[] HID;
 extern char __bincfi_dispatch_ijmp[] HID;
 extern char __bincfi_dispatch_jcall[] HID;
+extern char __bincfi_dispatch_jijmp[] HID;
 extern char __bincfi_sys_generic[] HID;   /* rt.s wrapper around rt_syscall */
 extern char __bincfi_rt_start[] HID;      /* ld.so's new entry point (rt.s) */
 extern char __bincfi_rt_orig_entry[] HID; /* ld.so's original entry point, absolute */
@@ -113,8 +114,9 @@ enum { K_FREE, K_REWRITTEN, K_ORIGINAL, K_VDSO, K_ANON, K_FFI, K_JIT };
 /* CLS_IJMP: an indirect jump the analysis could not label (not a tail call, not a jump-table
    dispatch) may reach either class: CALL first, then RET (docs/design.md, "Policy"). Tail
    calls and jump-table dispatches use CLS_CALL. CLS_JCALL: an engine module's indirect call
-   or tail call, CLS_CALL that may also enter its engine's zones. */
-enum { CLS_RET = 0, CLS_CALL = 1, CLS_IJMP = 2, CLS_JCALL = 3 };
+   or tail call, CLS_CALL that may also enter its engine's zones; CLS_JIJMP: an engine
+   module's indirect jump, CLS_IJMP that may also enter them (jit.c). */
+enum { CLS_RET = 0, CLS_CALL = 1, CLS_IJMP = 2, CLS_JCALL = 3, CLS_JIJMP = 4 };
 #define JIT_MARK (1UL << 63) /* rt_dispatch's result for a zone: go there natively */
 enum { MODE_WARN = 0, MODE_QUIET = 1, MODE_DENY = 2 };
 enum { FOLLOW_ON = 0, FOLLOW_WARN = 1, FOLLOW_OFF = 2 }; /* BINCFI_FOLLOW_EXEC */
@@ -176,7 +178,8 @@ struct state {
     i64 argc;                /* and environment, for a static program run as glibc 2.34 */
     char **envp;             /* and later run one (rt_openat, static_main; LDR-15) */
     u32 jit_engines;         /* the main program's opt-in (its header's jit_engines): engines */
-    u32 pad2;                /* whose modules may make and use JIT code in this process */
+                             /* whose modules may make and use JIT code in this process */
+    u32 jit_noted;           /* jit.c said once that an engine's request was not opted in */
     i32 logto, pad3;         /* where messages go: LOG_AUTO, LOG_STDERR, LOG_SYSLOG, LOG_FILE (log) */
     char syslog[108];        /* BINCFI_SYSLOG: the syslog socket; empty for /dev/log */
 };
@@ -583,6 +586,7 @@ static void fill_link(struct state *s, u64 page, u64 base) {
     p[2] = (u64)__bincfi_dispatch_ijmp;
     p[4] = (u64)__bincfi_sys_generic;
     p[5] = (u64)__bincfi_dispatch_jcall;
+    p[11] = (u64)__bincfi_dispatch_jijmp;
     p[6] = (u64)__bincfi_child_init;
     p[10] = (u64)__bincfi_ss_entry;
     if (!(((const struct hdr *)__bincfi_header)->flags & FLAG_STATIC)) {
@@ -671,6 +675,7 @@ HID u64 rt_dispatch(u64 target, i64 cls, u64 *r10, u64 caller) {
     if (!find_mod(ST(), target, &m)) return 0; /* not in any module: heap, stack, unmapped */
     if (m.kind == K_JIT) return jit_dispatch(&m, target, cls, caller);
     if (cls == CLS_JCALL) cls = CLS_CALL;
+    if (cls == CLS_JIJMP) cls = CLS_IJMP;
     if (m.kind == K_ORIGINAL || m.kind == K_ANON) return target; /* not instrumented; reported when mapped */
     if (m.kind == K_VDSO) return cls != CLS_RET ? vdso_tramp(ST(), target) : 0;
     if (m.kind == K_FFI) return cls != CLS_RET ? ffi_target(ST(), target, m.hi, r10) : 0;
@@ -2392,7 +2397,7 @@ HID u64 *rt_init(u64 *sp) {
     s->main[0] = 0;
     s->follow = FOLLOW_ON;
     s->main_pending = s->anon_warned = s->nanon = 0;
-    s->jit_engines = 0;
+    s->jit_engines = s->jit_noted = 0;
     s->nvdso = 0;
     s->vdso_lo = s->vdso_hi = 0;
     s->argv0_slot = 0;

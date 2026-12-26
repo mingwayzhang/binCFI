@@ -7,12 +7,12 @@ import re
 
 from bincfi.analysis.module import Analysis
 from bincfi.disasm import Flow
-from bincfi.jit.core import ExecRequest, JitError, export, found, function_of, taken_functions
+from bincfi.jit.core import Allowed, ExecRequest, JitError, export, found, function_of, taken_functions
 
 SONAMES = r"libpcre2-(8|16|32)\.so\.0"
 
 
-def facts(a: Analysis, requests: list[ExecRequest]) -> tuple[tuple[int, ...], tuple[int, ...]]:
+def facts(a: Analysis, requests: list[ExecRequest]) -> Allowed:
     width = re.fullmatch(SONAMES, a.image.soname or "").group(1)
     for name in (f"pcre2_jit_compile_{width}", f"pcre2_jit_match_{width}"):
         if export(a, name) is None:
@@ -31,4 +31,4 @@ def facts(a: Analysis, requests: list[ExecRequest]) -> tuple[tuple[int, ...], tu
         raise JitError(f"its mprotect(prot=7) at {mprotects[0].site:#x} is not in the function of its mmap")
     # A: the functions whose address the module itself takes (sljit embeds function addresses
     # only; docs/cases.md JIT-6).
-    return tuple(r.ret for r in mmaps + mprotects), taken_functions(a)
+    return Allowed(tuple(r.ret for r in mmaps + mprotects), taken_functions(a))

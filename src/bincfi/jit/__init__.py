@@ -35,13 +35,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from bincfi.jit import emit
-from bincfi.jit.catalog import ENGINE_BY_NAME, ENGINES, engine_word, listed, note_for
+from bincfi.jit.catalog import ENGINE_BY_NAME, ENGINES, engine_word, listed, notes_for
 from bincfi.jit.core import ENTRY_SIZE, ExecRequest, JitError, JitModule, exec_requests, request_summary, with_entries
 from bincfi.jit.engines import v8
 
 __all__ = [
     "ENGINES", "ENGINE_BY_NAME", "ENTRY_SIZE", "ExecRequest", "JitError", "JitModule", "Plan",
-    "engine_word", "exec_requests", "identify", "listed", "note_for", "patch", "plan",
+    "engine_word", "exec_requests", "identify", "listed", "notes_for", "patch", "plan",
     "report_json", "report_lines", "request_summary",
 ]
 
@@ -57,13 +57,25 @@ def identify(a) -> tuple[JitModule | None, str | None]:
     try:
         if a.image.interp is None and a.image.kind != "shared":
             raise JitError("a static program")
-        requesters, allowed = engine.facts(a, exec_requests(a))
-        core.check(a, allowed)
+        allowed = engine.facts(a, exec_requests(a))
+        ep = core.plan_entries(a, allowed)
     except JitError as e:
         return None, f"{engine.name} engine not supported here ({e}); its JIT stays denied"
-    jm = JitModule(engine, tuple(requesters), tuple(allowed))
-    sites = f"{len(requesters)} allocation site{'s' if len(requesters) > 1 else ''}"
-    return jm, f"{engine.name} engine: {len(allowed)} entries on {len(jm.pages)} pages, {sites}"
+    functions, labels, forwarded, unentered = ep.functions, ep.labels, ep.forwarded, ep.unentered
+    jm = JitModule(engine, tuple(allowed.requesters), functions, labels, forwarded, unentered, ep.native)
+    n = len(functions) + len(labels)
+    sites = f"{len(jm.requesters)} allocation site{'s' if len(jm.requesters) != 1 else ''}"
+    line = f"{engine.name} engine: {n} entries on {len(jm.pages)} pages, {sites}"
+    if labels:
+        line += f"; {len(functions)} functions, {len(labels)} labels"
+    if forwarded:
+        line += f"; {len(forwarded)} forwarded by their own jump"
+    if ep.native:
+        line += f"; {len(ep.native)} lone returns run natively"
+    if unentered:
+        t, why = unentered[0]
+        line += f"; {len(unentered)} labels without an entry (JIT code reaching one faults; {t:#x}: {why})"
+    return jm, line
 
 
 @dataclass(frozen=True)
@@ -94,7 +106,7 @@ def patch(image, data: bytes, jm: JitModule | None, symbols: dict[str, int], cod
     `symbols`, the assembled binCFI section's symbols, at `code_base`."""
     if jm is None:
         return data
-    return with_entries(image, data, {t: code_base + symbols[emit.gate_symbol(t)] for t in jm.entries})
+    return with_entries(image, data, {t: code_base + symbols[name] for t, name in emit.entry_symbols(jm).items()})
 
 
 def report_json(a) -> dict:
